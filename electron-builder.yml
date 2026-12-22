@@ -8,11 +8,14 @@ files:
   - dist/**/*
   - electron/**/*
   - public/pwa-512x512.png
+  - LICENSE.txt
   - LICENSE.md
   - package.json
 extraMetadata:
   main: electron/main.cjs
+forceCodeSigning: false
 win:
+  signAndEditExecutable: false
   target:
     - target: nsis
       arch:
@@ -21,21 +24,20 @@ win:
       arch:
         - x64
   icon: public/pwa-512x512.png
-  artifactName: CastFlowJT-Setup-${version}-${arch}.${ext}
   fileAssociations:
     - ext: cfjt
       name: Projet CastFlowJT
       description: Fichier de projet studio CastFlowJT
       role: Editor
 nsis:
+  artifactName: CastFlowJT-Setup-${version}-${arch}.${ext}
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: CastFlowJT Studio
-  license: LICENSE.md
-  language: 1036
+  license: LICENSE.txt
   installerLanguages:
     - fr_FR
 portable:

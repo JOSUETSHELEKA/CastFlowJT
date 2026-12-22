@@ -1,0 +1,58 @@
+name: Build Windows EXE (CastFlowJT)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-exe:
+    name: Générer CastFlowJT Windows (.exe)
+    runs-on: windows-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - name: Récupérer le code source
+        uses: actions/checkout@v4
+
+      - name: Installer Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Installer les dépendances web
+        run: npm install --legacy-peer-deps
+
+      - name: Compiler l’application web (dist/)
+        run: npm run build
+
+      - name: Installer Electron et electron-builder
+        run: npm install --no-save --legacy-peer-deps electron electron-builder
+
+      - name: Générer les fichiers Windows (.exe)
+        run: npx electron-builder --config electron-builder.yml --win --x64 --publish never
+
+      - name: Vérifier les fichiers .exe générés
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "release/windows/*.exe")) {
+            Write-Error "Aucun fichier .exe n'a été généré."
+            exit 1
+          }
+          Get-ChildItem -Path "release/windows/*.exe" | Format-Table Name, Length
+
+      - name: Mettre à disposition les fichiers .exe (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: CastFlowJT-Windows-exe
+          if-no-files-found: error
+          path: |
+            release/windows/*.exe
+            LICENSE.txt

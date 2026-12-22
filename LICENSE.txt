@@ -1,0 +1,33 @@
+CONTRAT DE LICENCE UTILISATEUR FINAL (CLUF / EULA) — CastFlowJT
+Version : 1.0.0
+Dernière mise à jour : 22 décembre 2026
+Contact : josuetsheleka@gmail.com
+
+En installant ou en utilisant CastFlowJT (Windows .exe, Android .apk/.aab, iOS .ipa ou Web), vous acceptez les présentes conditions.
+
+1. Octroi de licence
+L'éditeur vous accorde une licence non exclusive, non transférable et révocable pour installer et utiliser CastFlowJT à des fins personnelles, associatives, éducatives ou professionnelles de réalisation et de diffusion en direct.
+
+2. Propriété intellectuelle
+Le logiciel, son code source, son interface, ses icônes et sa documentation demeurent la propriété exclusive de l'éditeur.
+
+3. Restrictions
+Il est interdit de revendre, sous-licencier, louer ou redistribuer des copies modifiées du logiciel à des fins commerciales sans autorisation écrite, de supprimer les mentions de licence ou d'utiliser le logiciel à des fins illégales.
+
+4. Responsabilité des contenus
+Vous êtes seul responsable des flux audio, vidéo, images, présentations, textes, fichiers MP3 et liens diffusés ou enregistrés via CastFlowJT.
+
+5. Vie privée et stockage local
+Les caméras mobiles fonctionnent sans compte ni adresse e-mail. Les scènes, clés RTMP, médias locaux et projets .cfjt sont stockés localement sur votre appareil et ne sont vendus à aucun tiers.
+
+6. Services tiers
+Les plateformes tierces (YouTube, Facebook, Twitch, TikTok, Kick, X ou serveurs RTMP) restent soumises à leurs propres conditions d'utilisation.
+
+7. Limitation de responsabilité
+Le logiciel est fourni « en l'état », sans garantie expresse ou implicite d'absence totale d'interruption ou de perte de données.
+
+8. Résiliation
+Cette licence prend fin automatiquement en cas de non-respect substantiel des présentes clauses.
+
+9. Contact
+Pour toute question ou support : josuetsheleka@gmail.com
