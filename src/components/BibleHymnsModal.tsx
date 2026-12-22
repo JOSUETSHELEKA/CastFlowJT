@@ -1,0 +1,1558 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BookOpen,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Eye,
+  EyeOff,
+  Loader2,
+  Mic,
+  MicOff,
+  Music,
+  Pencil,
+  Plus,
+  Radio,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
+  BIBLE_BOOKS,
+  ParsedBibleRef,
+  getBibleBookByNr,
+  parseBibleReference,
+} from '../data/bibleBooks';
+import {
+  BibleVersionDefinition,
+  DEFAULT_BIBLE_VERSIONS,
+  loadCustomBibleVersions,
+  parseBulkHymnsFile,
+  parseLocalBibleJson,
+  saveCustomBibleVersions,
+} from '../data/bibleVersions';
+import { Hymn, HymnSlide } from '../data/hymns';
+import {
+  ScriptureLayoutMode,
+  ScriptureOverlayState,
+  TextFontFamily,
+} from '../types/studio';
+
+interface BibleVerse {
+  verse: number;
+  text: string;
+}
+
+interface BibleChapterData {
+  translation: string;
+  bookNr: number;
+  bookName: string;
+  chapter: number;
+  verses: BibleVerse[];
+}
+
+interface BibleHymnsModalProps {
+  hymns: Hymn[];
+  onSaveHymns: (next: Hymn[]) => void;
+  liveScripture: ScriptureOverlayState | null;
+  previewScripture: ScriptureOverlayState | null;
+  onSetPreview: (overlay: ScriptureOverlayState | null) => void;
+  onGoLive: (overlay: ScriptureOverlayState) => void;
+  onClearLive: () => void;
+  voiceEnabled: boolean;
+  voiceSupported: boolean;
+  voiceListening: boolean;
+  lastTranscript: string;
+  onToggleVoice: () => void;
+  pendingVoiceRef: ParsedBibleRef | null;
+  onDismissPendingVoice: () => void;
+  onClose: () => void;
+}
+
+const ACCENT_SWATCHES = ['#22C55E', '#3B82F6', '#F59E0B', '#E11D48', '#E2E8F0'];
+
+const chapterClientCache = new Map<string, BibleChapterData>();
+
+function formatHymnSlidesText(slides: HymnSlide[]): string {
+  return slides.map((s) => `[${s.label}]\n${s.lines}`).join('\n\n');
+}
+
+function parseHymnSlidesText(raw: string): HymnSlide[] {
+  const blocks = raw
+    .split(/\n{2,}/)
+    .map((b) => b.trim())
+    .filter(Boolean);
+  return blocks.map((block, idx) => {
+    const lines = block.split('\n');
+    const headerMatch = lines[0]?.match(/^\[(.+)\]$/);
+    if (headerMatch) {
+      return {
+        label: headerMatch[1].trim() || `Slide ${idx + 1}`,
+        lines: lines.slice(1).join('\n').trim(),
+      };
+    }
+    return {
+      label: `Couplet ${idx + 1}`,
+      lines: block,
+    };
+  });
+}
+
+export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
+  hymns,
+  onSaveHymns,
+  liveScripture,
+  previewScripture,
+  onSetPreview,
+  onGoLive,
+  onClearLive,
+  voiceEnabled,
+  voiceSupported,
+  voiceListening,
+  lastTranscript,
+  onToggleVoice,
+  pendingVoiceRef,
+  onDismissPendingVoice,
+  onClose,
+}) => {
+  const [tab, setTab] = useState<'bible' | 'hymns'>('bible');
+
+  // Projection style controls
+  const [layout, setLayout] = useState<ScriptureLayoutMode>(
+    liveScripture?.layout || previewScripture?.layout || 'lowerThird'
+  );
+  const [fontFamily, setFontFamily] = useState<TextFontFamily>(
+    liveScripture?.fontFamily || previewScripture?.fontFamily || 'Manrope'
+  );
+  const [fontSize, setFontSize] = useState<number>(
+    liveScripture?.fontSize || previewScripture?.fontSize || 42
+  );
+  const [bgOpacity, setBgOpacity] = useState<number>(
+    liveScripture?.bgOpacity ?? previewScripture?.bgOpacity ?? 0.88
+  );
+  const [accentColor, setAccentColor] = useState<string>(
+    liveScripture?.accentColor || previewScripture?.accentColor || '#22C55E'
+  );
+
+  // Bible versions state (8 built-in online versions + user-added API or local JSON versions)
+  const [customVersions, setCustomVersions] = useState<BibleVersionDefinition[]>(
+    () => loadCustomBibleVersions()
+  );
+  const allVersions = useMemo(
+    () => [...DEFAULT_BIBLE_VERSIONS, ...customVersions],
+    [customVersions]
+  );
+  const [selectedVersionId, setSelectedVersionId] = useState<string>('ls1910');
+  const activeVersion =
+    allVersions.find((v) => v.id === selectedVersionId) || allVersions[0];
+  const [showAddVersion, setShowAddVersion] = useState(false);
+  const [newVersionMode, setNewVersionMode] = useState<'api' | 'local'>('api');
+  const [newVersionName, setNewVersionName] = useState('');
+  const [newVersionShort, setNewVersionShort] = useState('');
+  const [newVersionLang, setNewVersionLang] = useState('Français');
+  const [newVersionSlug, setNewVersionSlug] = useState('');
+  const [newVersionError, setNewVersionError] = useState<string | null>(null);
+  const bibleFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Bible state
+  const [bookNr, setBookNr] = useState<number>(43); // Jean
+  const [chapter, setChapter] = useState<number>(3);
+  const [verseStart, setVerseStart] = useState<number>(16);
+  const [verseEnd, setVerseEnd] = useState<number>(16);
+  const [quickRef, setQuickRef] = useState<string>('');
+  const [quickRefError, setQuickRefError] = useState<string | null>(null);
+  const [chapterData, setChapterData] = useState<BibleChapterData | null>(null);
+  const [loadingBible, setLoadingBible] = useState(false);
+  const [bibleError, setBibleError] = useState<string | null>(null);
+  const verseListRef = useRef<HTMLDivElement | null>(null);
+
+  // Hymns state
+  const [hymnSearch, setHymnSearch] = useState('');
+  const [hymnNotice, setHymnNotice] = useState<string | null>(null);
+  const hymnFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [selectedHymnId, setSelectedHymnId] = useState<string>(hymns[0]?.id || '');
+  const [selectedSlideIdx, setSelectedSlideIdx] = useState<number>(0);
+  const [editingHymn, setEditingHymn] = useState<{
+    id?: string;
+    number: string;
+    title: string;
+    author: string;
+    rawSlides: string;
+  } | null>(null);
+
+  const currentBook = getBibleBookByNr(bookNr);
+
+  // Load chapter from local custom Bible OR backend cached proxy
+  const fetchChapter = useCallback(
+    async (
+      targetBook: number,
+      targetChapter: number,
+      version: BibleVersionDefinition
+    ) => {
+      const key = `${version.id}:${targetBook}:${targetChapter}`;
+
+      if (version.source === 'local') {
+        const localVerses = version.localChapters?.[`${targetBook}:${targetChapter}`];
+        if (localVerses && localVerses.length > 0) {
+          setChapterData({
+            translation: version.name,
+            bookNr: targetBook,
+            bookName: getBibleBookByNr(targetBook).name,
+            chapter: targetChapter,
+            verses: localVerses,
+          });
+          setBibleError(null);
+        } else {
+          setChapterData(null);
+          setBibleError(
+            `Ce chapitre (${getBibleBookByNr(targetBook).name} ${targetChapter}) n’est pas présent dans la version importée « ${version.shortLabel} ».`
+          );
+        }
+        setLoadingBible(false);
+        return;
+      }
+
+      const cached = chapterClientCache.get(key);
+      if (cached) {
+        setChapterData(cached);
+        setBibleError(null);
+        setLoadingBible(false);
+        return;
+      }
+
+      setLoadingBible(true);
+      setBibleError(null);
+      try {
+        const slug = encodeURIComponent(version.apiSlug || 'ls1910');
+        const res = await fetch(
+          `/api/bible/${targetBook}/${targetChapter}?translation=${slug}`
+        );
+        if (!res.ok) {
+          const err = (await res.json().catch(() => null)) as {
+            error?: string;
+          } | null;
+          throw new Error(err?.error || 'Chapitre introuvable.');
+        }
+        const data = (await res.json()) as BibleChapterData;
+        chapterClientCache.set(key, data);
+        setChapterData(data);
+      } catch (e) {
+        setBibleError(
+          e instanceof Error
+            ? e.message
+            : 'Impossible de charger la Bible pour le moment.'
+        );
+        setChapterData(null);
+      } finally {
+        setLoadingBible(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    void fetchChapter(bookNr, chapter, activeVersion);
+  }, [bookNr, chapter, activeVersion, fetchChapter]);
+
+  const handleAddApiBibleVersion = (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = newVersionName.trim();
+    const shortLabel = newVersionShort.trim() || name.slice(0, 12);
+    const apiSlug = newVersionSlug.trim().toLowerCase();
+    if (!name || !/^[a-z0-9_-]{2,24}$/.test(apiSlug)) {
+      setNewVersionError(
+        'Indiquez un nom et un identifiant API valide (ex. martin, darby, kjv, schlachter).'
+      );
+      return;
+    }
+    const created: BibleVersionDefinition = {
+      id: `custom-${apiSlug}-${Date.now()}`,
+      shortLabel,
+      name,
+      language: newVersionLang.trim() || 'Autre',
+      source: 'api',
+      apiSlug,
+      custom: true,
+    };
+    const next = [...customVersions, created];
+    setCustomVersions(next);
+    saveCustomBibleVersions(next);
+    setSelectedVersionId(created.id);
+    setShowAddVersion(false);
+    setNewVersionName('');
+    setNewVersionShort('');
+    setNewVersionSlug('');
+    setNewVersionError(null);
+  };
+
+  const handleImportBibleJson = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const raw = await file.text();
+      const localChapters = parseLocalBibleJson(raw);
+      const count = Object.keys(localChapters).length;
+      if (count === 0) {
+        setNewVersionError(
+          'Format JSON non reconnu. Utilisez {"43:3":[{"verse":16,"text":"..."}]} ou {"books":[...]}.'
+        );
+        return;
+      }
+      const baseName =
+        newVersionName.trim() || file.name.replace(/\.[^.]+$/, '');
+      const created: BibleVersionDefinition = {
+        id: `local-${Date.now()}`,
+        shortLabel: newVersionShort.trim() || baseName.slice(0, 12),
+        name: baseName,
+        language: newVersionLang.trim() || 'Français',
+        source: 'local',
+        custom: true,
+        localChapters,
+      };
+      const next = [...customVersions, created];
+      setCustomVersions(next);
+      saveCustomBibleVersions(next);
+      setSelectedVersionId(created.id);
+      setShowAddVersion(false);
+      setNewVersionName('');
+      setNewVersionShort('');
+      setNewVersionError(null);
+    } catch {
+      setNewVersionError('Impossible de lire ce fichier JSON de Bible.');
+    }
+  };
+
+  const handleDeleteCustomVersion = (id: string) => {
+    const next = customVersions.filter((v) => v.id !== id);
+    setCustomVersions(next);
+    saveCustomBibleVersions(next);
+    if (selectedVersionId === id) {
+      setSelectedVersionId('ls1910');
+    }
+  };
+
+  const handleImportHymnsFile = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const raw = await file.text();
+      const startNum = Math.max(0, ...hymns.map((h) => h.number)) + 1;
+      const imported = parseBulkHymnsFile(raw, file.name, startNum);
+      if (imported.length === 0) {
+        setHymnNotice('Aucun cantique valide trouvé dans ce fichier.');
+        return;
+      }
+      const newEntries: Hymn[] = imported.map((item, i) => ({
+        id: `hymn-imp-${Date.now()}-${i}`,
+        number: item.number,
+        title: item.title,
+        author: item.author,
+        slides: item.slides,
+        custom: true,
+      }));
+      const merged = [...hymns, ...newEntries].sort(
+        (a, b) => a.number - b.number
+      );
+      onSaveHymns(merged);
+      setSelectedHymnId(newEntries[0].id);
+      setSelectedSlideIdx(0);
+      setHymnNotice(
+        `${newEntries.length} cantique${newEntries.length > 1 ? 's' : ''} importé${newEntries.length > 1 ? 's' : ''} avec succès.`
+      );
+    } catch (err) {
+      setHymnNotice(
+        err instanceof Error ? err.message : 'Erreur lors de l’import.'
+      );
+    }
+  };
+
+  const handleExportHymnsJson = () => {
+    const blob = new Blob([JSON.stringify(hymns, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `CastFlowJT-Cantiques-${hymns.length}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  // Whenever the voice listener detects a spoken Bible reference,
+  // OPEN the exact book, chapter, and verse immediately (for operator verification — NOT live yet!)
+  useEffect(() => {
+    if (!pendingVoiceRef) return;
+    setTab('bible');
+    setBookNr(pendingVoiceRef.bookNr);
+    setChapter(pendingVoiceRef.chapter);
+    setVerseStart(pendingVoiceRef.verseStart);
+    setVerseEnd(pendingVoiceRef.verseEnd || pendingVoiceRef.verseStart);
+  }, [pendingVoiceRef]);
+
+  // Scroll highlighted verse into view once chapter loads
+  useEffect(() => {
+    if (!chapterData || !verseListRef.current) return;
+    const el = verseListRef.current.querySelector(`[data-verse="${verseStart}"]`);
+    if (el instanceof HTMLElement) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [chapterData, verseStart]);
+
+  const stagedBibleOverlay = useMemo<ScriptureOverlayState | null>(() => {
+    if (!chapterData || chapterData.verses.length === 0) return null;
+    const start = Math.max(1, Math.min(verseStart, chapterData.verses.length));
+    const end = Math.max(start, Math.min(verseEnd, chapterData.verses.length));
+    const picked = chapterData.verses.filter((v) => v.verse >= start && v.verse <= end);
+    if (picked.length === 0) return null;
+    const refLabel =
+      start === end
+        ? `${currentBook.name} ${chapter}:${start}`
+        : `${currentBook.name} ${chapter}:${start}-${end}`;
+    const body =
+      picked.length === 1
+        ? picked[0].text
+        : picked.map((v) => `${v.verse}. ${v.text}`).join(' ');
+    return {
+      mode: 'bible',
+      title: refLabel,
+      subtitle: activeVersion.name,
+      body,
+      layout,
+      fontFamily,
+      fontSize,
+      bgOpacity,
+      accentColor,
+    };
+  }, [
+    chapterData,
+    verseStart,
+    verseEnd,
+    currentBook.name,
+    chapter,
+    activeVersion.name,
+    layout,
+    fontFamily,
+    fontSize,
+    bgOpacity,
+    accentColor,
+  ]);
+
+  const filteredHymns = useMemo(() => {
+    const q = hymnSearch.trim().toLowerCase();
+    if (!q) return hymns;
+    return hymns.filter(
+      (h) =>
+        String(h.number).includes(q) ||
+        h.title.toLowerCase().includes(q) ||
+        h.slides.some((s) => s.lines.toLowerCase().includes(q))
+    );
+  }, [hymns, hymnSearch]);
+
+  const activeHymn =
+    hymns.find((h) => h.id === selectedHymnId) || filteredHymns[0] || null;
+  const activeSlide =
+    activeHymn?.slides[
+      Math.min(selectedSlideIdx, Math.max(0, (activeHymn?.slides.length || 1) - 1))
+    ] || null;
+
+  const stagedHymnOverlay = useMemo<ScriptureOverlayState | null>(() => {
+    if (!activeHymn || !activeSlide) return null;
+    return {
+      mode: 'hymn',
+      title: `Cantique #${activeHymn.number} — ${activeHymn.title}`,
+      subtitle: activeSlide.label,
+      body: activeSlide.lines,
+      layout,
+      fontFamily,
+      fontSize,
+      bgOpacity,
+      accentColor,
+    };
+  }, [activeHymn, activeSlide, layout, fontFamily, fontSize, bgOpacity, accentColor]);
+
+  const stagedOverlay = tab === 'bible' ? stagedBibleOverlay : stagedHymnOverlay;
+
+  // Keep Preview monitor gently synchronized whenever operator stages content inside this modal
+  useEffect(() => {
+    if (stagedOverlay) {
+      onSetPreview(stagedOverlay);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    stagedOverlay?.title,
+    stagedOverlay?.subtitle,
+    stagedOverlay?.body,
+    layout,
+    fontFamily,
+    fontSize,
+    bgOpacity,
+    accentColor,
+  ]);
+
+  const handleQuickRefSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsed = parseBibleReference(quickRef);
+    if (!parsed) {
+      setQuickRefError('Format attendu : ex. Jean 3:16, Ps 23:1-4, Rom 8:28');
+      return;
+    }
+    setQuickRefError(null);
+    setBookNr(parsed.bookNr);
+    setChapter(parsed.chapter);
+    setVerseStart(parsed.verseStart);
+    setVerseEnd(parsed.verseEnd || parsed.verseStart);
+  };
+
+  const handleStepVerse = (delta: number) => {
+    if (!chapterData || chapterData.verses.length === 0) return;
+    const nextV = Math.max(
+      1,
+      Math.min(chapterData.verses.length, verseStart + delta)
+    );
+    // Strictly update PREVIEW only — nothing changes live until operator presses Transition
+    setVerseStart(nextV);
+    setVerseEnd(nextV);
+  };
+
+  const handleStepSlide = (delta: number) => {
+    if (!activeHymn || activeHymn.slides.length === 0) return;
+    const nextIdx = Math.max(
+      0,
+      Math.min(activeHymn.slides.length - 1, selectedSlideIdx + delta)
+    );
+    // Strictly update PREVIEW only — nothing changes live until operator presses Transition
+    setSelectedSlideIdx(nextIdx);
+  };
+
+  const handleSaveHymnForm = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingHymn) return;
+    const num = Math.max(1, parseInt(editingHymn.number, 10) || hymns.length + 1);
+    const title = editingHymn.title.trim();
+    const slides = parseHymnSlidesText(editingHymn.rawSlides);
+    if (!title || slides.length === 0) return;
+
+    if (editingHymn.id) {
+      const next = hymns.map((h) =>
+        h.id === editingHymn.id
+          ? {
+              ...h,
+              number: num,
+              title,
+              author: editingHymn.author.trim() || undefined,
+              slides,
+            }
+          : h
+      );
+      onSaveHymns(next.sort((a, b) => a.number - b.number));
+      setSelectedHymnId(editingHymn.id);
+    } else {
+      const newId = `hymn-custom-${Date.now()}`;
+      const next = [
+        ...hymns,
+        {
+          id: newId,
+          number: num,
+          title,
+          author: editingHymn.author.trim() || undefined,
+          slides,
+          custom: true,
+        },
+      ].sort((a, b) => a.number - b.number);
+      onSaveHymns(next);
+      setSelectedHymnId(newId);
+    }
+    setSelectedSlideIdx(0);
+    setEditingHymn(null);
+  };
+
+  const handleDeleteHymn = (id: string) => {
+    if (hymns.length <= 1) return;
+    const next = hymns.filter((h) => h.id !== id);
+    onSaveHymns(next);
+    if (selectedHymnId === id) {
+      setSelectedHymnId(next[0].id);
+      setSelectedSlideIdx(0);
+    }
+  };
+
+  const handleGoLiveConfirmed = () => {
+    if (!stagedOverlay) return;
+    onGoLive(stagedOverlay);
+    if (pendingVoiceRef) {
+      onDismissPendingVoice();
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4">
+      <div className="flex max-h-[94vh] w-full max-w-5xl flex-col overflow-hidden rounded-t-2xl border border-[#262B34] bg-[#13161B] text-[#F1F5F9] sm:rounded-xl">
+        {/* Header */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#232830] px-4 py-3 sm:px-5">
+          <div className="flex items-center gap-3">
+            <div className="flex rounded-lg border border-[#2C333F] bg-[#0D0F12] p-0.5">
+              <button
+                type="button"
+                onClick={() => setTab('bible')}
+                className={`flex min-h-[34px] items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition-colors ${
+                  tab === 'bible'
+                    ? 'bg-[#3B82F6] text-white'
+                    : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                <BookOpen className="h-3.5 w-3.5" />
+                <span>Bible</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('hymns')}
+                className={`flex min-h-[34px] items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition-colors ${
+                  tab === 'hymns'
+                    ? 'bg-[#3B82F6] text-white'
+                    : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                <Music className="h-3.5 w-3.5" />
+                <span>Cantiques ({hymns.length})</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {/* Voice Auto-Detection Toggle */}
+            <button
+              type="button"
+              onClick={onToggleVoice}
+              disabled={!voiceSupported}
+              className={`flex min-h-[34px] items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-50 ${
+                voiceEnabled && voiceListening
+                  ? 'border-[#22C55E] bg-[#16A34A]/20 text-[#86EFAC]'
+                  : 'border-[#2C333F] bg-[#1A1E24] text-[#CBD5E1] hover:text-white'
+              }`}
+              title="Détecter automatiquement les références bibliques annoncées à la voix (validation manuelle requise avant passage en direct)"
+            >
+              {voiceEnabled && voiceListening ? (
+                <Mic className="h-3.5 w-3.5 text-[#22C55E] animate-pulse" />
+              ) : (
+                <MicOff className="h-3.5 w-3.5 text-[#94A3B8]" />
+              )}
+              <span>
+                {voiceEnabled && voiceListening
+                  ? 'Écoute Bible active'
+                  : 'Écoute vocale auto'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="flex h-9 w-9 items-center justify-center rounded-md text-[#94A3B8] hover:bg-[#232830] hover:text-white"
+              aria-label="Fermer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Pending Voice Confirmation Banner (NEVER auto-broadcasts!) */}
+        {pendingVoiceRef && (
+          <div className="flex flex-col gap-2 border-b border-[#22C55E]/50 bg-[#0F2417] px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-xs font-bold text-[#86EFAC]">
+                <span className="h-2 w-2 rounded-full bg-[#22C55E] animate-pulse" />
+                <span>
+                  Référence biblique détectée : {pendingVoiceRef.bookName}{' '}
+                  {pendingVoiceRef.chapter}:{pendingVoiceRef.verseStart}
+                  {pendingVoiceRef.verseEnd ? `-${pendingVoiceRef.verseEnd}` : ''}
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11px] text-[#CBD5E1]">
+                Ouverte uniquement en aperçu. Rien ne passe en direct tant que vous n’appuyez pas sur <strong>Transition</strong>.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleGoLiveConfirmed}
+                disabled={!stagedOverlay}
+                className="flex min-h-[34px] items-center gap-1.5 rounded-md bg-[#3B82F6] px-3.5 text-xs font-semibold text-white hover:bg-[#2563EB] disabled:opacity-50 whitespace-nowrap"
+              >
+                <Check className="h-3.5 w-3.5" />
+                <span>Valider en aperçu</span>
+              </button>
+              <button
+                type="button"
+                onClick={onDismissPendingVoice}
+                className="flex min-h-[34px] items-center rounded-md border border-[#2C333F] bg-[#13161B] px-3 text-xs text-[#CBD5E1] hover:text-white"
+              >
+                Ignorer
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Subtle live speech transcript line while listening */}
+        {voiceEnabled && !pendingVoiceRef && (
+          <div className="flex items-center gap-2 border-b border-[#232830] bg-[#0F1319] px-4 py-1.5 text-[11px] text-[#94A3B8]">
+            <span className="h-1.5 w-1.5 rounded-full bg-[#22C55E] animate-pulse shrink-0" />
+            <span className="truncate font-mono">
+              {lastTranscript
+                ? `Entendu : « ${lastTranscript} »`
+                : 'Dites par exemple : « Nous lisons la Bible dans Jean chapitre 3 verset 16 »'}
+            </span>
+          </div>
+        )}
+
+        {/* Main 2-column Body */}
+        <div className="grid flex-1 min-h-0 grid-cols-1 divide-y divide-[#232830] overflow-y-auto lg:grid-cols-12 lg:divide-x lg:divide-y-0 lg:overflow-hidden">
+          {/* LEFT: Browser / Verses / Hymns */}
+          <div className="flex flex-col min-h-0 lg:col-span-7 lg:overflow-hidden">
+            {tab === 'bible' ? (
+              <div className="flex flex-1 flex-col min-h-0">
+                {/* Quick Reference & Book/Chapter Selector */}
+                <div className="space-y-2 border-b border-[#232830] bg-[#161A20] p-3 shrink-0">
+                  <form onSubmit={handleQuickRefSubmit} className="flex gap-2">
+                    <div className="relative flex-1">
+                      <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B]" />
+                      <input
+                        type="text"
+                        value={quickRef}
+                        onChange={(e) => {
+                          setQuickRef(e.target.value);
+                          if (quickRefError) setQuickRefError(null);
+                        }}
+                        placeholder="Accès rapide : Jean 3:16, Ps 23:1-4, Rom 8:28..."
+                        className="min-h-[36px] w-full rounded-md border border-[#2C333F] bg-[#0D0F12] pl-8 pr-3 text-xs text-white placeholder:text-[#64748B] outline-none focus:border-[#3B82F6]"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="min-h-[36px] rounded-md bg-[#3B82F6] px-3.5 text-xs font-semibold text-white hover:bg-[#2563EB] whitespace-nowrap"
+                    >
+                      Ouvrir
+                    </button>
+                  </form>
+                  {quickRefError && (
+                    <p className="text-[11px] text-[#FCA5A5]">{quickRefError}</p>
+                  )}
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                    <select
+                      value={bookNr}
+                      onChange={(e) => {
+                        setBookNr(Number(e.target.value));
+                        setChapter(1);
+                        setVerseStart(1);
+                        setVerseEnd(1);
+                      }}
+                      className="min-h-[36px] rounded-md border border-[#2C333F] bg-[#0D0F12] px-2.5 text-xs text-white outline-none focus:border-[#3B82F6] sm:col-span-6"
+                      aria-label="Livre de la Bible"
+                    >
+                      <optgroup label="Ancien Testament">
+                        {BIBLE_BOOKS.filter((b) => b.testament === 'AT').map((b) => (
+                          <option key={b.nr} value={b.nr}>
+                            {b.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                      <optgroup label="Nouveau Testament">
+                        {BIBLE_BOOKS.filter((b) => b.testament === 'NT').map((b) => (
+                          <option key={b.nr} value={b.nr}>
+                            {b.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    </select>
+
+                    <div className="flex items-center gap-1 sm:col-span-4">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChapter((c) => Math.max(1, c - 1));
+                          setVerseStart(1);
+                          setVerseEnd(1);
+                        }}
+                        className="flex h-9 w-9 items-center justify-center rounded-md border border-[#2C333F] bg-[#0D0F12] text-[#CBD5E1] hover:text-white"
+                        aria-label="Chapitre précédent"
+                      >
+                        <ChevronLeft className="h-4 w-4" />
+                      </button>
+                      <select
+                        value={chapter}
+                        onChange={(e) => {
+                          setChapter(Number(e.target.value));
+                          setVerseStart(1);
+                          setVerseEnd(1);
+                        }}
+                        className="min-h-[36px] flex-1 rounded-md border border-[#2C333F] bg-[#0D0F12] px-2 text-center font-mono text-xs text-white outline-none"
+                        aria-label="Chapitre"
+                      >
+                        {Array.from(
+                          { length: currentBook.chapters },
+                          (_, idx) => idx + 1
+                        ).map((chNum) => (
+                          <option key={chNum} value={chNum}>
+                            Ch. {chNum}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChapter((c) =>
+                            Math.min(currentBook.chapters, c + 1)
+                          );
+                          setVerseStart(1);
+                          setVerseEnd(1);
+                        }}
+                        className="flex h-9 w-9 items-center justify-center rounded-md border border-[#2C333F] bg-[#0D0F12] text-[#CBD5E1] hover:text-white"
+                        aria-label="Chapitre suivant"
+                      >
+                        <ChevronRight className="h-4 w-4" />
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-1 sm:col-span-2">
+                      <select
+                        value={activeVersion.id}
+                        onChange={(e) => setSelectedVersionId(e.target.value)}
+                        aria-label="Version de la Bible"
+                        className="min-h-[36px] min-w-0 flex-1 rounded-md border border-[#2C333F] bg-[#0D0F12] px-1.5 text-[11px] text-white outline-none focus:border-[#3B82F6]"
+                      >
+                        {allVersions.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.shortLabel}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Version quick bar: show active full name + add/manage custom versions */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px]">
+                    <div className="flex items-center gap-1.5 text-[#94A3B8] min-w-0">
+                      <span className="truncate">
+                        Version :{' '}
+                        <strong className="text-[#E2E8F0]">
+                          {activeVersion.name}
+                        </strong>{' '}
+                        ({activeVersion.language})
+                      </span>
+                      {activeVersion.custom && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleDeleteCustomVersion(activeVersion.id)
+                          }
+                          className="text-[#FCA5A5] hover:text-[#EF4444]"
+                          title="Supprimer cette version personnalisée"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowAddVersion((v) => !v);
+                        setNewVersionError(null);
+                      }}
+                      className="flex items-center gap-1 rounded border border-[#3B82F6]/40 bg-[#3B82F6]/10 px-2 py-0.5 text-[10px] font-semibold text-[#93C5FD] hover:bg-[#3B82F6]/20 whitespace-nowrap"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>Ajouter une version</span>
+                    </button>
+                  </div>
+
+                  {showAddVersion && (
+                    <div className="rounded-lg border border-[#2C333F] bg-[#101318] p-2.5 space-y-2 text-xs">
+                      <div className="flex items-center justify-between">
+                        <div className="flex gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setNewVersionMode('api')}
+                            className={`rounded px-2 py-1 text-[10px] font-semibold ${
+                              newVersionMode === 'api'
+                                ? 'bg-[#3B82F6] text-white'
+                                : 'bg-[#181C22] text-[#94A3B8]'
+                            }`}
+                          >
+                            Version en ligne (API)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setNewVersionMode('local')}
+                            className={`rounded px-2 py-1 text-[10px] font-semibold ${
+                              newVersionMode === 'local'
+                                ? 'bg-[#3B82F6] text-white'
+                                : 'bg-[#181C22] text-[#94A3B8]'
+                            }`}
+                          >
+                            Importer fichier JSON
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowAddVersion(false)}
+                          className="text-[10px] text-[#94A3B8] hover:text-white"
+                        >
+                          Fermer
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                        <input
+                          type="text"
+                          value={newVersionName}
+                          onChange={(e) => setNewVersionName(e.target.value)}
+                          placeholder="Nom (ex. Semeur / Darby)"
+                          className="rounded border border-[#2C333F] bg-[#0D0F12] px-2 py-1.5 text-[11px] text-white outline-none focus:border-[#3B82F6]"
+                        />
+                        <input
+                          type="text"
+                          value={newVersionShort}
+                          onChange={(e) => setNewVersionShort(e.target.value)}
+                          placeholder="Sigle (ex. BDS / DRB)"
+                          className="rounded border border-[#2C333F] bg-[#0D0F12] px-2 py-1.5 text-[11px] text-white outline-none focus:border-[#3B82F6]"
+                        />
+                        <input
+                          type="text"
+                          value={newVersionLang}
+                          onChange={(e) => setNewVersionLang(e.target.value)}
+                          placeholder="Langue (Français…)"
+                          className="rounded border border-[#2C333F] bg-[#0D0F12] px-2 py-1.5 text-[11px] text-white outline-none focus:border-[#3B82F6]"
+                        />
+                      </div>
+
+                      {newVersionMode === 'api' ? (
+                        <form
+                          onSubmit={handleAddApiBibleVersion}
+                          className="flex flex-wrap items-center gap-1.5"
+                        >
+                          <input
+                            type="text"
+                            value={newVersionSlug}
+                            onChange={(e) => setNewVersionSlug(e.target.value)}
+                            placeholder="Code getbible.net (ex. schlachter, asv, luther1912)"
+                            className="min-w-[180px] flex-1 rounded border border-[#2C333F] bg-[#0D0F12] px-2 py-1.5 font-mono text-[11px] text-white outline-none focus:border-[#3B82F6]"
+                          />
+                          <button
+                            type="submit"
+                            className="rounded bg-[#16A34A] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#15803D]"
+                          >
+                            Ajouter
+                          </button>
+                        </form>
+                      ) : (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[10px] text-[#94A3B8]">
+                            JSON : <code className="text-[#CBD5E1]">{`{"43:3":[{"verse":16,"text":"..."}]}`}</code>
+                          </span>
+                          <input
+                            ref={bibleFileInputRef}
+                            type="file"
+                            accept=".json,application/json"
+                            onChange={(e) => void handleImportBibleJson(e)}
+                            className="hidden"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => bibleFileInputRef.current?.click()}
+                            className="flex items-center gap-1 rounded bg-[#3B82F6] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#2563EB]"
+                          >
+                            <Upload className="h-3 w-3" />
+                            <span>Choisir JSON</span>
+                          </button>
+                        </div>
+                      )}
+                      {newVersionError && (
+                        <p className="text-[10px] text-[#FCA5A5]">
+                          {newVersionError}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Verses list */}
+                <div
+                  ref={verseListRef}
+                  className="flex-1 overflow-y-auto p-3 space-y-1.5 max-h-[340px] lg:max-h-none"
+                >
+                  {loadingBible ? (
+                    <div className="flex h-40 items-center justify-center gap-2 text-xs text-[#94A3B8]">
+                      <Loader2 className="h-4 w-4 animate-spin text-[#3B82F6]" />
+                      <span>
+                        Chargement de {currentBook.name} {chapter}...
+                      </span>
+                    </div>
+                  ) : bibleError ? (
+                    <div className="rounded-lg border border-[#E53935]/40 bg-[#1F1214] p-4 text-xs text-[#FCA5A5]">
+                      {bibleError}
+                    </div>
+                  ) : (
+                    chapterData?.verses.map((v) => {
+                      const selected =
+                        v.verse >= Math.min(verseStart, verseEnd) &&
+                        v.verse <= Math.max(verseStart, verseEnd);
+                      return (
+                        <button
+                          key={v.verse}
+                          data-verse={v.verse}
+                          type="button"
+                          onClick={(ev) => {
+                            if (ev.shiftKey) {
+                              setVerseEnd(v.verse);
+                            } else {
+                              setVerseStart(v.verse);
+                              setVerseEnd(v.verse);
+                            }
+                          }}
+                          className={`flex w-full items-start gap-2.5 rounded-lg border px-3 py-2 text-left text-xs leading-relaxed transition-colors ${
+                            selected
+                              ? 'border-[#22C55E]/70 bg-[#0F2417] text-white'
+                              : 'border-[#232830] bg-[#181C22] text-[#CBD5E1] hover:border-[#3A4352] hover:text-white'
+                          }`}
+                        >
+                          <span
+                            className={`mt-0.5 font-mono text-[11px] font-bold shrink-0 ${
+                              selected ? 'text-[#4ADE80]' : 'text-[#60A5FA]'
+                            }`}
+                          >
+                            {v.verse}
+                          </span>
+                          <span>{v.text}</span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* Verse Stepper */}
+                <div className="flex items-center justify-between gap-2 border-t border-[#232830] bg-[#111419] px-3 py-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleStepVerse(-1)}
+                    className="flex min-h-[34px] items-center gap-1 rounded-md border border-[#2C333F] bg-[#1A1E24] px-3 text-xs font-medium text-[#E2E8F0] hover:bg-[#232830]"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                    <span>Verset préc.</span>
+                  </button>
+                  <span className="text-[11px] text-[#64748B]">
+                    Astuce : Maj+Clic pour sélectionner plusieurs versets
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleStepVerse(1)}
+                    className="flex min-h-[34px] items-center gap-1 rounded-md border border-[#2C333F] bg-[#1A1E24] px-3 text-xs font-medium text-[#E2E8F0] hover:bg-[#232830]"
+                  >
+                    <span>Verset suiv.</span>
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ) : (
+              /* HYMNS TAB */
+              <div className="flex flex-1 flex-col min-h-0">
+                {editingHymn ? (
+                  <form
+                    onSubmit={handleSaveHymnForm}
+                    className="flex flex-1 flex-col gap-3 overflow-y-auto p-4"
+                  >
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-sm font-semibold text-white">
+                        {editingHymn.id
+                          ? 'Modifier le cantique'
+                          : 'Nouveau cantique'}
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => setEditingHymn(null)}
+                        className="text-xs text-[#94A3B8] hover:text-white"
+                      >
+                        Annuler
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-4 gap-2">
+                      <input
+                        type="number"
+                        min={1}
+                        required
+                        value={editingHymn.number}
+                        onChange={(e) =>
+                          setEditingHymn({ ...editingHymn, number: e.target.value })
+                        }
+                        placeholder="N°"
+                        className="min-h-[38px] rounded-md border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                      />
+                      <input
+                        type="text"
+                        required
+                        value={editingHymn.title}
+                        onChange={(e) =>
+                          setEditingHymn({ ...editingHymn, title: e.target.value })
+                        }
+                        placeholder="Titre du cantique"
+                        className="col-span-3 min-h-[38px] rounded-md border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      value={editingHymn.author}
+                      onChange={(e) =>
+                        setEditingHymn({ ...editingHymn, author: e.target.value })
+                      }
+                      placeholder="Auteur / compositeur (optionnel)"
+                      className="min-h-[38px] rounded-md border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                    />
+                    <div className="flex-1 flex flex-col">
+                      <label className="mb-1 text-[11px] text-[#94A3B8]">
+                        Paroles (séparez chaque couplet ou refrain par une ligne vide)
+                      </label>
+                      <textarea
+                        required
+                        rows={8}
+                        value={editingHymn.rawSlides}
+                        onChange={(e) =>
+                          setEditingHymn({
+                            ...editingHymn,
+                            rawSlides: e.target.value,
+                          })
+                        }
+                        placeholder={'[Couplet 1]\nLigne 1...\nLigne 2...\n\n[Refrain]\nLigne 1...'}
+                        className="flex-1 rounded-md border border-[#2C333F] bg-[#0D0F12] p-3 font-sans text-xs text-white outline-none focus:border-[#3B82F6]"
+                      />
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setEditingHymn(null)}
+                        className="min-h-[36px] rounded-md border border-[#2C333F] px-3 text-xs text-[#CBD5E1]"
+                      >
+                        Annuler
+                      </button>
+                      <button
+                        type="submit"
+                        className="min-h-[36px] rounded-md bg-[#3B82F6] px-4 text-xs font-semibold text-white hover:bg-[#2563EB]"
+                      >
+                        Enregistrer
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <>
+                    <div className="space-y-2 border-b border-[#232830] bg-[#161A20] p-3 shrink-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative min-w-[160px] flex-1">
+                          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B]" />
+                          <input
+                            type="text"
+                            value={hymnSearch}
+                            onChange={(e) => setHymnSearch(e.target.value)}
+                            placeholder="Rechercher par numéro, titre ou paroles..."
+                            className="min-h-[36px] w-full rounded-md border border-[#2C333F] bg-[#0D0F12] pl-8 pr-3 text-xs text-white placeholder:text-[#64748B] outline-none focus:border-[#3B82F6]"
+                          />
+                        </div>
+                        <input
+                          ref={hymnFileInputRef}
+                          type="file"
+                          accept=".json,.txt,application/json,text/plain"
+                          onChange={(e) => void handleImportHymnsFile(e)}
+                          className="hidden"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => hymnFileInputRef.current?.click()}
+                          className="flex min-h-[36px] items-center gap-1 rounded-md border border-[#2C333F] bg-[#1A1E24] px-2.5 text-xs font-medium text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white whitespace-nowrap"
+                          title="Importer des cantiques (.txt séparés par === ou .json)"
+                        >
+                          <Upload className="h-3.5 w-3.5" />
+                          <span>Importer</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleExportHymnsJson}
+                          className="flex min-h-[36px] w-9 items-center justify-center rounded-md border border-[#2C333F] bg-[#1A1E24] text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white"
+                          title="Exporter tous les cantiques (.json)"
+                          aria-label="Exporter les cantiques"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditingHymn({
+                              number: String(
+                                Math.max(0, ...hymns.map((h) => h.number)) + 1
+                              ),
+                              title: '',
+                              author: '',
+                              rawSlides: '[Couplet 1]\n\n\n[Refrain]\n',
+                            })
+                          }
+                          className="flex min-h-[36px] items-center gap-1 rounded-md bg-[#3B82F6] px-3 text-xs font-semibold text-white hover:bg-[#2563EB] whitespace-nowrap"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          <span>Nouveau</span>
+                        </button>
+                      </div>
+                      {hymnNotice && (
+                        <div className="flex items-center justify-between rounded border border-[#3B82F6]/30 bg-[#131C2B] px-2.5 py-1 text-[11px] text-[#93C5FD]">
+                          <span>{hymnNotice}</span>
+                          <button
+                            type="button"
+                            onClick={() => setHymnNotice(null)}
+                            className="text-[#94A3B8] hover:text-white"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid flex-1 min-h-0 grid-cols-1 divide-y divide-[#232830] sm:grid-cols-12 sm:divide-x sm:divide-y-0">
+                      {/* Hymn titles list */}
+                      <div className="overflow-y-auto p-2 space-y-1 max-h-44 sm:col-span-5 sm:max-h-none">
+                        {filteredHymns.map((h) => {
+                          const active = h.id === activeHymn?.id;
+                          return (
+                            <div
+                              key={h.id}
+                              onClick={() => {
+                                setSelectedHymnId(h.id);
+                                setSelectedSlideIdx(0);
+                              }}
+                              role="button"
+                              tabIndex={0}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  setSelectedHymnId(h.id);
+                                  setSelectedSlideIdx(0);
+                                }
+                              }}
+                              className={`group flex cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-xs transition-colors ${
+                                active
+                                  ? 'border-[#3B82F6]/70 bg-[#3B82F6]/15 text-white'
+                                  : 'border-transparent text-[#CBD5E1] hover:bg-[#1C2128]'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <span className="font-mono text-[11px] font-bold text-[#60A5FA] mr-1.5">
+                                  #{h.number}
+                                </span>
+                                <span className="truncate font-medium">
+                                  {h.title}
+                                </span>
+                              </div>
+                              <div className="hidden items-center gap-0.5 group-hover:flex shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setEditingHymn({
+                                      id: h.id,
+                                      number: String(h.number),
+                                      title: h.title,
+                                      author: h.author || '',
+                                      rawSlides: formatHymnSlidesText(h.slides),
+                                    });
+                                  }}
+                                  className="flex h-6 w-6 items-center justify-center rounded text-[#94A3B8] hover:text-white"
+                                  title="Modifier"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                </button>
+                                {hymns.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleDeleteHymn(h.id);
+                                    }}
+                                    className="flex h-6 w-6 items-center justify-center rounded text-[#94A3B8] hover:text-[#F87171]"
+                                    title="Supprimer"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {/* Slides for selected hymn */}
+                      <div className="flex-1 overflow-y-auto p-3 space-y-2 sm:col-span-7">
+                        {activeHymn?.slides.map((s, idx) => {
+                          const selected = idx === selectedSlideIdx;
+                          return (
+                            <button
+                              key={`${activeHymn.id}-${idx}`}
+                              type="button"
+                              onClick={() => setSelectedSlideIdx(idx)}
+                              className={`w-full rounded-lg border p-3 text-left transition-colors ${
+                                selected
+                                  ? 'border-[#22C55E]/70 bg-[#0F2417] text-white'
+                                  : 'border-[#232830] bg-[#181C22] text-[#CBD5E1] hover:border-[#3A4352]'
+                              }`}
+                            >
+                              <div
+                                className={`text-[10px] font-bold uppercase tracking-wider mb-1 ${
+                                  selected ? 'text-[#4ADE80]' : 'text-[#60A5FA]'
+                                }`}
+                              >
+                                {s.label}
+                              </div>
+                              <pre className="whitespace-pre-wrap font-sans text-xs leading-relaxed">
+                                {s.lines}
+                              </pre>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Slide Stepper */}
+                    <div className="flex items-center justify-between gap-2 border-t border-[#232830] bg-[#111419] px-3 py-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleStepSlide(-1)}
+                        className="flex min-h-[34px] items-center gap-1 rounded-md border border-[#2C333F] bg-[#1A1E24] px-3 text-xs font-medium text-[#E2E8F0] hover:bg-[#232830]"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                        <span>Slide préc.</span>
+                      </button>
+                      <span className="font-mono text-[11px] text-[#94A3B8]">
+                        {activeHymn
+                          ? `${selectedSlideIdx + 1} / ${activeHymn.slides.length}`
+                          : ''}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleStepSlide(1)}
+                        className="flex min-h-[34px] items-center gap-1 rounded-md border border-[#2C333F] bg-[#1A1E24] px-3 text-xs font-medium text-[#E2E8F0] hover:bg-[#232830]"
+                      >
+                        <span>Slide suiv.</span>
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* RIGHT: Aperçu, Styles & Approval Controls */}
+          <div className="flex flex-col gap-4 bg-[#111419] p-4 lg:col-span-5 lg:overflow-y-auto">
+            <div>
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-xs font-semibold text-[#CBD5E1]">
+                  Aperçu avant passage en direct
+                </span>
+                {liveScripture && (
+                  <span className="flex items-center gap-1.5 font-mono text-[10px] font-bold text-[#4ADE80]">
+                    <span className="h-2 w-2 rounded-full bg-[#22C55E] animate-pulse" />
+                    EN DIRECT : {liveScripture.title}
+                  </span>
+                )}
+              </div>
+
+              <div
+                className={`relative flex min-h-[140px] flex-col justify-center rounded-xl border border-[#262B34] p-4 ${
+                  layout === 'fullscreen'
+                    ? 'bg-gradient-to-br from-[#090D16] to-[#111827]'
+                    : 'bg-[#090B0E]'
+                }`}
+              >
+                {stagedOverlay ? (
+                  <div
+                    className={`rounded-lg border border-white/10 p-3 ${
+                      layout === 'glass'
+                        ? 'text-center bg-[#0B0F17]/90'
+                        : 'bg-[#0A0E16]/90'
+                    }`}
+                    style={{
+                      borderLeft:
+                        layout === 'lowerThird'
+                          ? `4px solid ${accentColor}`
+                          : undefined,
+                    }}
+                  >
+                    <div
+                      className="text-[11px] font-bold"
+                      style={{ color: accentColor }}
+                    >
+                      {stagedOverlay.title}
+                      {stagedOverlay.subtitle
+                        ? ` · ${stagedOverlay.subtitle}`
+                        : ''}
+                    </div>
+                    <p
+                      className="mt-1.5 whitespace-pre-wrap text-sm leading-snug text-white"
+                      style={{
+                        fontFamily:
+                          fontFamily === 'Georgia'
+                            ? 'Georgia, serif'
+                            : `"${fontFamily}", sans-serif`,
+                      }}
+                    >
+                      {stagedOverlay.body}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="text-center text-xs text-[#64748B]">
+                    Sélectionnez un verset ou un couplet à projeter
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Style Controls */}
+            <div className="space-y-3 rounded-lg border border-[#232830] bg-[#161A20] p-3">
+              <div>
+                <label className="mb-1.5 block text-[11px] text-[#94A3B8]">
+                  Mise en page
+                </label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'lowerThird', label: 'Bandeau bas' },
+                      { id: 'glass', label: 'Carte centrée' },
+                      { id: 'fullscreen', label: 'Plein écran' },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setLayout(item.id)}
+                      className={`min-h-[32px] rounded-md border text-[11px] font-medium transition-colors ${
+                        layout === item.id
+                          ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                          : 'border-[#2C333F] bg-[#13161B] text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-[11px] text-[#94A3B8]">
+                    Police
+                  </label>
+                  <select
+                    value={fontFamily}
+                    onChange={(e) =>
+                      setFontFamily(e.target.value as TextFontFamily)
+                    }
+                    className="min-h-[34px] w-full rounded-md border border-[#2C333F] bg-[#0D0F12] px-2 text-xs text-white outline-none"
+                  >
+                    <option value="Manrope">Manrope</option>
+                    <option value="Plus Jakarta Sans">Plus Jakarta Sans</option>
+                    <option value="Georgia">Georgia (Classique)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] text-[#94A3B8]">
+                    Accent
+                  </label>
+                  <div className="flex items-center gap-1.5 pt-1">
+                    {ACCENT_SWATCHES.map((hex) => (
+                      <button
+                        key={hex}
+                        type="button"
+                        onClick={() => setAccentColor(hex)}
+                        className={`h-6 w-6 rounded-full border-2 ${
+                          accentColor === hex ? 'border-white' : 'border-transparent'
+                        }`}
+                        style={{ backgroundColor: hex }}
+                        aria-label={`Couleur ${hex}`}
+                      />
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-[11px] text-[#94A3B8]">
+                    Taille ({fontSize}px)
+                  </label>
+                  <input
+                    type="range"
+                    min={28}
+                    max={64}
+                    value={fontSize}
+                    onChange={(e) => setFontSize(Number(e.target.value))}
+                    className="studio-slider w-full"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-[#94A3B8]">
+                    Opacité fond ({Math.round(bgOpacity * 100)}%)
+                  </label>
+                  <input
+                    type="range"
+                    min={0.4}
+                    max={1}
+                    step={0.05}
+                    value={bgOpacity}
+                    onChange={(e) => setBgOpacity(Number(e.target.value))}
+                    className="studio-slider w-full"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Action Buttons (Strict Preview-first — only main Transition sends to Direct) */}
+            <div className="mt-auto space-y-2">
+              <button
+                type="button"
+                disabled={!stagedOverlay}
+                onClick={handleGoLiveConfirmed}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-[#3B82F6] text-sm font-semibold text-white transition-colors hover:bg-[#2563EB] disabled:opacity-50"
+              >
+                <Radio className="h-4 w-4" />
+                <span>Valider en aperçu (attente Transition)</span>
+              </button>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={!stagedOverlay}
+                  onClick={() => stagedOverlay && onSetPreview(stagedOverlay)}
+                  className="flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-[#2C333F] bg-[#1A1E24] text-xs font-medium text-[#E2E8F0] hover:bg-[#232830] disabled:opacity-50"
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                  <span>Mettre à jour l’aperçu</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!liveScripture}
+                  onClick={onClearLive}
+                  className="flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-[#E53935]/50 bg-[#1F1214] text-xs font-medium text-[#FCA5A5] hover:bg-[#E53935] hover:text-white disabled:cursor-not-allowed disabled:border-[#262B34] disabled:bg-[#171B21] disabled:text-[#64748B]"
+                >
+                  <EyeOff className="h-3.5 w-3.5" />
+                  <span>Retirer du direct</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

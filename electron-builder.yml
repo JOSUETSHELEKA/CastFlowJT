@@ -1,0 +1,42 @@
+appId: com.castflow.studio
+productName: CastFlowJT
+copyright: Copyright © 2026 CastFlowJT Studio
+asar: true
+directories:
+  output: release/windows
+files:
+  - dist/**/*
+  - electron/**/*
+  - public/pwa-512x512.png
+  - LICENSE.md
+  - package.json
+extraMetadata:
+  main: electron/main.cjs
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: public/pwa-512x512.png
+  artifactName: CastFlowJT-Setup-${version}-${arch}.${ext}
+  fileAssociations:
+    - ext: cfjt
+      name: Projet CastFlowJT
+      description: Fichier de projet studio CastFlowJT
+      role: Editor
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: CastFlowJT Studio
+  license: LICENSE.md
+  language: 1036
+  installerLanguages:
+    - fr_FR
+portable:
+  artifactName: CastFlowJT-Portable-${version}-${arch}.${ext}

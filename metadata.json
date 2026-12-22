@@ -1,0 +1,6 @@
+{
+  "name": "CastFlowJT",
+  "description": "Studio de diffusion en direct multiplateforme compatible ordinateur, Android et iOS, avec capture d'écran et caméra, scènes personnalisables et filtres audio en temps réel.",
+  "requestFramePermissions": ["camera", "microphone", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

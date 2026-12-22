@@ -1,0 +1,289 @@
+name: Build & Publish CastFlowJT (.exe, .apk, Play Store .aab, .ipa)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  windows-exe:
+    name: Windows (.exe Installateur & Portable)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Installer les dépendances web
+        run: npm install --legacy-peer-deps
+
+      - name: Compiler l’application web (dist/)
+        run: npm run build
+
+      - name: Installer Electron et electron-builder
+        run: npm install --no-save electron electron-builder
+
+      - name: Générer les installateurs Windows (.exe)
+        run: npx electron-builder --config electron-builder.yml --win --x64 --publish never
+
+      - name: Publier les artefacts Windows (.exe)
+        uses: actions/upload-artifact@v4
+        with:
+          name: CastFlowJT-Windows-exe
+          path: |
+            release/windows/*.exe
+            LICENSE.md
+
+  android-apk-playstore:
+    name: Android (.apk & Google Play .aab)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Lire la version depuis package.json
+        id: meta
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          CODE=$((10000 + GITHUB_RUN_NUMBER))
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Installer les dépendances web
+        run: npm install --legacy-peer-deps
+
+      - name: Compiler l’application web (dist/)
+        run: npm run build
+
+      - name: Installer Capacitor et générer le projet Android
+        run: |
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npx cap add android
+          npx cap sync android
+
+      - name: Générer les icônes Android depuis pwa-512x512.png
+        continue-on-error: true
+        run: |
+          mkdir -p resources
+          cp public/pwa-512x512.png resources/icon.png
+          cp public/pwa-512x512.png resources/splash.png
+          npx --yes @capacitor/assets generate --android --iconBackgroundColor '#0D0F12' --splashBackgroundColor '#0D0F12'
+
+      - name: Configurer AndroidManifest.xml (permissions & features optionnelles)
+        run: |
+          node -e '
+            const fs = require("fs");
+            const p = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(p, "utf8");
+            const perms = [
+              "android.permission.CAMERA",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.WAKE_LOCK"
+            ];
+            const features = [
+              "android.hardware.camera",
+              "android.hardware.camera.autofocus",
+              "android.hardware.microphone"
+            ];
+            const lines = [];
+            for (const perm of perms) {
+              if (!xml.includes(perm)) lines.push(`    <uses-permission android:name="${perm}" />`);
+            }
+            for (const feat of features) {
+              if (!xml.includes(feat)) lines.push(`    <uses-feature android:name="${feat}" android:required="false" />`);
+            }
+            if (lines.length) {
+              xml = xml.replace("<application", `${lines.join("\n")}\n    <application`);
+              fs.writeFileSync(p, xml);
+            }
+          '
+
+      - name: Configurer targetSdkVersion 35, versionName et versionCode (Google Play)
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          APP_CODE: ${{ steps.meta.outputs.code }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const varsPath = "android/variables.gradle";
+            if (fs.existsSync(varsPath)) {
+              let v = fs.readFileSync(varsPath, "utf8");
+              v = v.replace(/compileSdkVersion\s*=\s*\d+/, "compileSdkVersion = 35");
+              v = v.replace(/targetSdkVersion\s*=\s*\d+/, "targetSdkVersion = 35");
+              fs.writeFileSync(varsPath, v);
+            }
+            const gPath = "android/app/build.gradle";
+            let g = fs.readFileSync(gPath, "utf8");
+            g = g.replace(/versionCode\s+\d+/, `versionCode ${process.env.APP_CODE}`);
+            g = g.replace(/versionName\s+"[^"]+"/, `versionName "${process.env.APP_VERSION}"`);
+            fs.writeFileSync(gPath, g);
+          '
+
+      - name: Décoder le keystore Android (si les secrets GitHub sont définis)
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > android/app/castflowjt-release.jks
+            node -e '
+              const fs = require("fs");
+              const gPath = "android/app/build.gradle";
+              let g = fs.readFileSync(gPath, "utf8");
+              const signingBlock = `
+    signingConfigs {
+        release {
+            storeFile file("castflowjt-release.jks")
+            storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            keyAlias System.getenv("ANDROID_KEY_ALIAS")
+            keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig signingConfigs.release`;
+              g = g.replace(/buildTypes\s*\{\s*release\s*\{/, signingBlock);
+              fs.writeFileSync(gPath, g);
+            '
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "### Signature Android non configurée" >> "$GITHUB_STEP_SUMMARY"
+            echo "Un APK de test (debug) et un AAB non signé vont être générés. Pour signer automatiquement pour Google Play, ajoutez les 4 secrets ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS et ANDROID_KEY_PASSWORD." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Compiler APK et AAB Google Play
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          mkdir -p ../release/android
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            ./gradlew assembleRelease bundleRelease
+            cp app/build/outputs/apk/release/app-release.apk ../release/android/CastFlowJT-${{ steps.meta.outputs.version }}.apk
+            cp app/build/outputs/bundle/release/app-release.aab ../release/android/CastFlowJT-PlayStore-${{ steps.meta.outputs.version }}.aab
+          else
+            ./gradlew assembleDebug bundleRelease
+            cp app/build/outputs/apk/debug/app-debug.apk ../release/android/CastFlowJT-Test-${{ steps.meta.outputs.version }}.apk
+            cp app/build/outputs/bundle/release/app-release.aab ../release/android/CastFlowJT-PlayStore-unsigned-${{ steps.meta.outputs.version }}.aab
+          fi
+
+      - name: Publier les artefacts Android (.apk et .aab)
+        uses: actions/upload-artifact@v4
+        with:
+          name: CastFlowJT-Android-apk-aab
+          path: |
+            release/android/*
+            LICENSE.md
+
+      - name: Publier automatiquement sur Google Play (Internal Testing)
+        if: steps.signing.outputs.signed == 'true' && secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON != ''
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: com.castflow.studio
+          releaseFiles: release/android/CastFlowJT-PlayStore-${{ steps.meta.outputs.version }}.aab
+          track: internal
+          status: completed
+
+  ios-archive:
+    name: iOS Archive (.ipa non signé)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Installer les dépendances web
+        run: npm install --legacy-peer-deps
+
+      - name: Compiler l’application web (dist/)
+        run: npm run build
+
+      - name: Installer Capacitor et générer le projet iOS
+        run: |
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/ios
+          npx cap add ios
+          npx cap sync ios
+
+      - name: Ajouter les descriptions Caméra / Micro / LAN
+        run: |
+          PLIST="ios/App/App/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string CastFlowJT utilise la caméra pour la réalisation et la diffusion en direct." "$PLIST" || true
+          /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string CastFlowJT utilise le microphone pour capter le son lors de vos directs et enregistrements." "$PLIST" || true
+          /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string CastFlowJT utilise le réseau local LAN pour connecter vos caméras mobiles sans latence." "$PLIST" || true
+
+      - name: Archiver l’application iOS non signée (.ipa)
+        run: |
+          xcodebuild -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/CastFlowJT.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            archive
+          mkdir -p build/Payload release/ios
+          cp -r build/CastFlowJT.xcarchive/Products/Applications/App.app build/Payload/
+          cd build && zip -r ../release/ios/CastFlowJT-unsigned.ipa Payload
+
+      - name: Publier l’artefact iOS
+        uses: actions/upload-artifact@v4
+        with:
+          name: CastFlowJT-iOS-unsigned-ipa
+          path: |
+            release/ios/*.ipa
+            LICENSE.md
+
+  publish-release:
+    name: Créer la page de téléchargement GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows-exe, android-apk-playstore, ios-archive]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-artifacts
+
+      - name: Publier la Release téléchargeable
+        uses: softprops/action-gh-release@v2
+        with:
+          name: CastFlowJT ${{ github.ref_name }}
+          body: |
+            Téléchargements officiels de **CastFlowJT ${{ github.ref_name }}** :
+            - **Windows (installateur & portable)** : fichiers `.exe`
+            - **Android (téléchargement direct)** : fichier `.apk`
+            - **Google Play Store** : bundle `.aab`
+            - **iOS (archive à signer sur macOS/Xcode)** : fichier `.ipa`
+
+            Support : josuetsheleka@gmail.com
+          files: |
+            dist-artifacts/CastFlowJT-Windows-exe/*.exe
+            dist-artifacts/CastFlowJT-Android-apk-aab/*.apk
+            dist-artifacts/CastFlowJT-Android-apk-aab/*.aab
+            dist-artifacts/CastFlowJT-iOS-unsigned-ipa/*.ipa
+            dist-artifacts/CastFlowJT-Windows-exe/LICENSE.md

@@ -1,0 +1,1476 @@
+import React, { useState } from 'react';
+import {
+  Camera,
+  Clock,
+  Film,
+  Image as ImageIcon,
+  Layers,
+  Link2,
+  Monitor,
+  Music,
+  Palette,
+  Play,
+  Presentation,
+  RefreshCw,
+  RotateCw,
+  Smartphone,
+  Type,
+  Upload,
+  Users,
+  X,
+} from 'lucide-react';
+import {
+  formatBytes,
+  imagesToSlides,
+  parsePptxFile,
+  registerLocalMedia,
+} from '../utils/mediaStore';
+import {
+  listMediaDevices,
+  MediaDeviceOption,
+} from '../engine/mediaManager';
+import { parseStreamLink } from '../utils/streamLinks';
+import {
+  ANIMATION_OPTIONS,
+  FONT_OPTIONS,
+  STYLE_VARIANT_OPTIONS,
+  TEXT_TEMPLATES,
+} from '../data/textTemplates';
+import {
+  MaskShape,
+  PresentationSlide,
+  SceneSource,
+  SourceFitMode,
+  SourceType,
+  TextAnimationType,
+  TextFontFamily,
+  TextStyleVariant,
+} from '../types/studio';
+
+interface SourceModalProps {
+  mode: 'create' | 'edit';
+  initialSource?: SceneSource;
+  onSave: (source: SceneSource) => void;
+  onClose: () => void;
+}
+
+const SOURCE_TYPES: {
+  type: SourceType;
+  label: string;
+  desc: string;
+  icon: React.FC<{ className?: string }>;
+}[] = [
+  {
+    type: 'camera',
+    label: 'Caméra / Webcam',
+    desc: 'Avant ou arrière sur Android/iOS',
+    icon: Camera,
+  },
+  {
+    type: 'phoneCam',
+    label: 'Caméra mobile',
+    desc: 'Téléphone sans fil (style Iriun)',
+    icon: Smartphone,
+  },
+  {
+    type: 'screen',
+    label: 'Capture d’écran',
+    desc: 'Écran, fenêtre ou onglet',
+    icon: Monitor,
+  },
+  {
+    type: 'guest',
+    label: 'Invité duplex',
+    desc: 'Intervenant connecté à distance via lien',
+    icon: Users,
+  },
+  {
+    type: 'streamLink',
+    label: 'Lien / Chaîne',
+    desc: 'Flux .m3u8, MP4 ou lien partagé',
+    icon: Link2,
+  },
+  {
+    type: 'image',
+    label: 'Image / Logo',
+    desc: 'Overlay PNG, JPG ou fond',
+    icon: ImageIcon,
+  },
+  {
+    type: 'video',
+    label: 'Vidéo locale',
+    desc: 'Fichier MP4, WebM, MOV…',
+    icon: Film,
+  },
+  {
+    type: 'audio',
+    label: 'Audio / MP3',
+    desc: 'Musique ou voix en aperçu / direct',
+    icon: Music,
+  },
+  {
+    type: 'presentation',
+    label: 'PowerPoint / Slides',
+    desc: 'Fichier .pptx ou jeu d’images',
+    icon: Presentation,
+  },
+  {
+    type: 'lowerThird',
+    label: 'Bandeau animé',
+    desc: 'Nom et sous-titre présentateur',
+    icon: Layers,
+  },
+  {
+    type: 'text',
+    label: 'Texte animé',
+    desc: 'Titre, alerte ou bandeau défilant',
+    icon: Type,
+  },
+  {
+    type: 'clock',
+    label: 'Horloge direct',
+    desc: 'Heure locale en temps réel',
+    icon: Clock,
+  },
+  {
+    type: 'color',
+    label: 'Couleur unie',
+    desc: 'Fond ou bandeau géométrique',
+    icon: Palette,
+  },
+];
+
+export const SourceModal: React.FC<SourceModalProps> = ({
+  mode,
+  initialSource,
+  onSave,
+  onClose,
+}) => {
+  const [type, setType] = useState<SourceType>(initialSource?.type || 'camera');
+  const [name, setName] = useState(
+    initialSource?.name || 'Nouvelle caméra'
+  );
+  const [facingMode, setFacingMode] = useState<'user' | 'environment'>(
+    initialSource?.facingMode || 'user'
+  );
+  const [deviceId, setDeviceId] = useState<string>(
+    initialSource?.deviceId || ''
+  );
+  const [cameraDevices, setCameraDevices] = useState<MediaDeviceOption[]>([]);
+  const [cameraResolution, setCameraResolution] = useState<
+    '' | '2160p' | '1440p' | '1080p' | '720p' | '480p'
+  >(initialSource?.cameraResolution || '');
+  const [cameraBrightness, setCameraBrightness] = useState(
+    initialSource?.cameraBrightness ?? 1
+  );
+  const [cameraContrast, setCameraContrast] = useState(
+    initialSource?.cameraContrast ?? 1
+  );
+  const [cameraSaturation, setCameraSaturation] = useState(
+    initialSource?.cameraSaturation ?? 1
+  );
+  const [cameraZoom, setCameraZoom] = useState(initialSource?.cameraZoom ?? 1);
+  const [cameraRotation, setCameraRotation] = useState<0 | 90 | 180 | 270>(
+    initialSource?.cameraRotation ?? 0
+  );
+  const [refreshingCams, setRefreshingCams] = useState(false);
+
+  const loadCameraDevices = React.useCallback(async () => {
+    setRefreshingCams(true);
+    try {
+      const res = await listMediaDevices();
+      setCameraDevices(res.cameras);
+    } finally {
+      setRefreshingCams(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (type === 'camera') {
+      void loadCameraDevices();
+    }
+  }, [type, loadCameraDevices]);
+  const [text, setText] = useState(
+    initialSource?.text || 'Session en direct'
+  );
+  const [subText, setSubText] = useState(
+    initialSource?.subText || 'Diffusez depuis n’importe quel écran'
+  );
+  const [fontSize, setFontSize] = useState(initialSource?.fontSize || 42);
+  const [fontFamily, setFontFamily] = useState<TextFontFamily>(
+    initialSource?.fontFamily || 'Manrope'
+  );
+  const [letterSpacing, setLetterSpacing] = useState(
+    initialSource?.letterSpacing ?? 0
+  );
+  const [textAlign, setTextAlign] = useState<'left' | 'center' | 'right'>(
+    initialSource?.textAlign || 'center'
+  );
+  const [styleVariant, setStyleVariant] = useState<TextStyleVariant>(
+    initialSource?.styleVariant ||
+      (initialSource?.type === 'lowerThird' ? 'broadcast' : 'clean')
+  );
+  const [animation, setAnimation] = useState<TextAnimationType>(
+    initialSource?.animation || 'none'
+  );
+  const [animationSpeed, setAnimationSpeed] = useState(
+    initialSource?.animationSpeed ?? 1.0
+  );
+  const [textColor, setTextColor] = useState(
+    initialSource?.textColor || '#F8FAFC'
+  );
+  const [color, setColor] = useState(initialSource?.color || '#13161B');
+  const [bgColor, setBgColor] = useState(initialSource?.bgColor || '#0F131A');
+  const [bgOpacity, setBgOpacity] = useState(
+    initialSource?.bgOpacity ?? (type === 'text' ? 0 : 0.85)
+  );
+  const [accentColor, setAccentColor] = useState(
+    initialSource?.accentColor || '#3B82F6'
+  );
+  const [imageUrl, setImageUrl] = useState(initialSource?.imageUrl || '');
+  const [mediaId, setMediaId] = useState(initialSource?.mediaId || '');
+  const [mediaName, setMediaName] = useState(initialSource?.mediaName || '');
+  const [mediaVolume, setMediaVolume] = useState(
+    initialSource?.mediaVolume ?? 1
+  );
+  const [mediaMuted, setMediaMuted] = useState(
+    initialSource?.mediaMuted ?? false
+  );
+  const [mediaLoop, setMediaLoop] = useState(
+    initialSource?.mediaLoop ?? (initialSource?.type === 'audio' ? true : false)
+  );
+  const [slides, setSlides] = useState<PresentationSlide[]>(
+    initialSource?.slides || []
+  );
+  const [activeSlideIndex, setActiveSlideIndex] = useState(
+    initialSource?.activeSlideIndex ?? 0
+  );
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const [parsingSlides, setParsingSlides] = useState(false);
+  const [streamUrl, setStreamUrl] = useState(initialSource?.streamUrl || '');
+  const [streamUrlError, setStreamUrlError] = useState<string | null>(null);
+  const [opacity, setOpacity] = useState(initialSource?.opacity ?? 1);
+  const [flipX, setFlipX] = useState(initialSource?.flipX ?? false);
+  const [maskShape, setMaskShape] = useState<MaskShape>(
+    initialSource?.maskShape || 'rounded'
+  );
+  const [fitMode, setFitMode] = useState<SourceFitMode>(
+    initialSource?.fitMode ||
+      (initialSource?.type === 'screen' || initialSource?.type === 'streamLink'
+        ? 'contain'
+        : 'cover')
+  );
+  const [borderWidth, setBorderWidth] = useState(
+    initialSource?.borderWidth ?? 0
+  );
+  const [borderColor, setBorderColor] = useState(
+    initialSource?.borderColor || '#3B82F6'
+  );
+  const [templateId, setTemplateId] = useState<string | undefined>(
+    initialSource?.templateId
+  );
+
+  const handleSelectType = (next: SourceType) => {
+    setType(next);
+    const found = SOURCE_TYPES.find((t) => t.type === next);
+    if (found && mode === 'create') {
+      setName(found.label);
+    }
+    if (next === 'text') {
+      setBgOpacity(0);
+      setStyleVariant('clean');
+      setTextAlign('center');
+    }
+    if (next === 'lowerThird') {
+      setBgOpacity(0.88);
+      setStyleVariant('broadcast');
+      setTextAlign('left');
+    }
+    if (next === 'clock') setBgOpacity(0.75);
+  };
+
+  const applyTemplate = (tplId: string) => {
+    const tpl = TEXT_TEMPLATES.find((t) => t.id === tplId);
+    if (!tpl) return;
+    setTemplateId(tpl.id);
+    setType(tpl.sourceType);
+    if (mode === 'create') setName(tpl.name);
+    setText(tpl.defaults.text);
+    if (tpl.defaults.subText) setSubText(tpl.defaults.subText);
+    setFontSize(tpl.defaults.fontSize);
+    setFontFamily(tpl.defaults.fontFamily);
+    setLetterSpacing(tpl.defaults.letterSpacing);
+    setTextColor(tpl.defaults.textColor);
+    setBgColor(tpl.defaults.bgColor);
+    setBgOpacity(tpl.defaults.bgOpacity);
+    setAccentColor(tpl.defaults.accentColor);
+    setTextAlign(tpl.defaults.textAlign);
+    setStyleVariant(tpl.defaults.styleVariant);
+    setMaskShape(tpl.defaults.maskShape);
+    setBorderColor(tpl.defaults.borderColor);
+    setBorderWidth(tpl.defaults.borderWidth);
+    setAnimation(tpl.defaults.animation);
+    setAnimationSpeed(tpl.defaults.animationSpeed);
+  };
+
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setImageUrl(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleVideoOrAudioUpload = (
+    e: React.ChangeEvent<HTMLInputElement>,
+    kind: 'video' | 'audio'
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setMediaError(null);
+    const stored = registerLocalMedia(file, kind);
+    setMediaId(stored.id);
+    setMediaName(`${stored.name} (${formatBytes(stored.size)})`);
+    if (mode === 'create' && (!name || name === 'Vidéo locale' || name === 'Audio / MP3')) {
+      setName(file.name.replace(/\.[^.]+$/, ''));
+    }
+  };
+
+  const handlePresentationUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    setMediaError(null);
+    setParsingSlides(true);
+    try {
+      const first = files[0];
+      const lower = first.name.toLowerCase();
+      if (lower.endsWith('.pptx')) {
+        const parsed = await parsePptxFile(first);
+        setSlides(parsed);
+        setActiveSlideIndex(0);
+        setMediaName(`${first.name} (${parsed.length} diapositives)`);
+        if (
+          mode === 'create' &&
+          (!name || name === 'PowerPoint / Slides')
+        ) {
+          setName(first.name.replace(/\.pptx$/i, ''));
+        }
+      } else if (lower.endsWith('.ppt')) {
+        setMediaError(
+          'Les anciens fichiers .ppt doivent être enregistrés en .pptx (ou exportés en images PNG/JPG) pour être lus directement.'
+        );
+      } else if (lower.endsWith('.pdf')) {
+        setMediaError(
+          'Pour un PDF, exportez les pages en images PNG/JPG ou utilisez la capture d’écran (onglet navigateur).'
+        );
+      } else {
+        const imgSlides = await imagesToSlides(files);
+        setSlides(imgSlides);
+        setActiveSlideIndex(0);
+        setMediaName(`${imgSlides.length} diapositive${imgSlides.length > 1 ? 's' : ''}`);
+      }
+    } catch (err) {
+      setMediaError(
+        err instanceof Error
+          ? err.message
+          : 'Impossible de lire cette présentation.'
+      );
+    } finally {
+      setParsingSlides(false);
+    }
+  };
+
+  const buildPayload = (triggerReplay = false): SceneSource => {
+    const tpl = templateId
+      ? TEXT_TEMPLATES.find((t) => t.id === templateId)
+      : undefined;
+
+    const defaultSize = tpl
+      ? {
+          x: tpl.defaults.x,
+          y: tpl.defaults.y,
+          width: tpl.defaults.width,
+          height: tpl.defaults.height,
+        }
+      : type === 'color' || type === 'image'
+        ? { x: 0.1, y: 0.1, width: 0.8, height: 0.8 }
+        : type === 'lowerThird'
+          ? { x: 0.05, y: 0.78, width: 0.42, height: 0.14 }
+          : type === 'clock'
+            ? { x: 0.78, y: 0.06, width: 0.16, height: 0.08 }
+            : type === 'text'
+              ? { x: 0.2, y: 0.35, width: 0.6, height: 0.16 }
+              : type === 'screen' ||
+                  type === 'streamLink' ||
+                  type === 'phoneCam' ||
+                  type === 'video' ||
+                  type === 'presentation'
+                ? { x: 0.05, y: 0.08, width: 0.9, height: 0.8 }
+                : type === 'audio'
+                  ? { x: 0, y: 0, width: 0.1, height: 0.1 }
+                  : { x: 0.66, y: 0.54, width: 0.28, height: 0.38 };
+
+    return {
+      id: initialSource?.id || `src-${Date.now()}`,
+      name: name.trim() || 'Source',
+      type,
+      visible: initialSource?.visible ?? true,
+      locked: initialSource?.locked ?? false,
+      x: initialSource?.x ?? defaultSize.x,
+      y: initialSource?.y ?? defaultSize.y,
+      width: initialSource?.width ?? defaultSize.width,
+      height: initialSource?.height ?? defaultSize.height,
+      opacity,
+      flipX,
+      maskShape,
+      fitMode,
+      borderWidth,
+      borderColor,
+      facingMode,
+      deviceId: type === 'camera' && deviceId ? deviceId : undefined,
+      cameraResolution:
+        type === 'camera' && cameraResolution ? cameraResolution : undefined,
+      cameraBrightness: type === 'camera' ? cameraBrightness : undefined,
+      cameraContrast: type === 'camera' ? cameraContrast : undefined,
+      cameraSaturation: type === 'camera' ? cameraSaturation : undefined,
+      cameraZoom: type === 'camera' ? cameraZoom : undefined,
+      cameraRotation: type === 'camera' ? cameraRotation : undefined,
+      imageUrl,
+      mediaId: mediaId || undefined,
+      mediaName: mediaName || undefined,
+      mediaVolume: type === 'video' || type === 'audio' ? mediaVolume : undefined,
+      mediaMuted: type === 'video' || type === 'audio' ? mediaMuted : undefined,
+      mediaLoop: type === 'video' || type === 'audio' ? mediaLoop : undefined,
+      slides: type === 'presentation' ? slides : undefined,
+      activeSlideIndex:
+        type === 'presentation'
+          ? Math.max(0, Math.min(Math.max(0, slides.length - 1), activeSlideIndex))
+          : undefined,
+      streamUrl: streamUrl.trim() || undefined,
+      color,
+      text,
+      subText,
+      fontSize,
+      fontFamily,
+      letterSpacing,
+      textColor,
+      bgColor,
+      bgOpacity,
+      accentColor,
+      textAlign,
+      styleVariant,
+      animation,
+      animationSpeed,
+      templateId,
+      animationTrigger: triggerReplay
+        ? performance.now()
+        : (initialSource?.animationTrigger ?? performance.now()),
+    };
+  };
+
+  const parsedStream = type === 'streamLink' ? parseStreamLink(streamUrl) : null;
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (type === 'streamLink') {
+      const parsed = parseStreamLink(streamUrl);
+      if (!parsed) {
+        setStreamUrlError(
+          'Veuillez saisir un lien https:// valide (ex. flux .m3u8, .mp4, YouTube, Twitch, Kick, Facebook, Vimeo ou Dailymotion).'
+        );
+        return;
+      }
+      setStreamUrlError(null);
+    }
+    onSave(buildPayload(true));
+  };
+
+  const isTextLike = type === 'text' || type === 'lowerThird';
+  const relevantTemplates = TEXT_TEMPLATES.filter((t) =>
+    mode === 'create' ? true : t.sourceType === type
+  );
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4">
+      <form
+        onSubmit={handleSubmit}
+        className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl border border-[#262B34] bg-[#13161B] text-[#F1F5F9] sm:rounded-xl"
+      >
+        <div className="flex items-center justify-between gap-4 border-b border-[#232830] px-5 py-4">
+          <h2 className="font-[Manrope] text-base font-semibold text-white">
+            {mode === 'create' ? 'Ajouter une source' : `Modifier — ${name}`}
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex h-9 w-9 items-center justify-center rounded-md text-[#94A3B8] hover:bg-[#232830] hover:text-white"
+            aria-label="Fermer"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          {mode === 'create' && (
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+              {SOURCE_TYPES.map((item) => {
+                const Icon = item.icon;
+                const active = type === item.type;
+                return (
+                  <button
+                    key={item.type}
+                    type="button"
+                    onClick={() => handleSelectType(item.type)}
+                    className={`rounded-lg border p-3 text-left transition-colors ${
+                      active
+                        ? 'border-[#3B82F6] bg-[#3B82F6]/15'
+                        : 'border-[#262B34] bg-[#181C22] hover:border-[#3A4352]'
+                    }`}
+                  >
+                    <Icon
+                      className={`h-4 w-4 mb-1.5 ${
+                        active ? 'text-[#60A5FA]' : 'text-[#94A3B8]'
+                      }`}
+                    />
+                    <div className="text-xs font-semibold text-white">
+                      {item.label}
+                    </div>
+                    <div className="mt-0.5 text-[11px] leading-snug text-[#94A3B8]">
+                      {item.desc}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Quick template picker for text & lower-thirds */}
+          {isTextLike && (
+            <div className="space-y-2 rounded-lg border border-[#232830] bg-[#181C22] p-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[#E2E8F0]">
+                  Appliquer un modèle modifiable
+                </span>
+                <span className="text-[11px] text-[#64748B]">
+                  {relevantTemplates.length} modèles
+                </span>
+              </div>
+              <div className="flex gap-1.5 overflow-x-auto pb-1">
+                {relevantTemplates.map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => applyTemplate(tpl.id)}
+                    className={`min-h-[34px] shrink-0 rounded-md border px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                      templateId === tpl.id
+                        ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                        : 'border-[#2C333F] bg-[#13161B] text-[#CBD5E1] hover:border-[#3B82F6]/60'
+                    }`}
+                  >
+                    {tpl.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-[#CBD5E1]">
+              Nom de la source
+            </label>
+            <input
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 py-2 text-sm text-white outline-none focus:border-[#3B82F6]"
+            />
+          </div>
+
+          {type === 'camera' && (
+            <div className="space-y-3 rounded-lg border border-[#232830] bg-[#181C22] p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-white">
+                  Réglages de la caméra
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCameraBrightness(1);
+                    setCameraContrast(1);
+                    setCameraSaturation(1);
+                    setCameraZoom(1);
+                    setCameraRotation(0);
+                  }}
+                  className="text-[11px] font-medium text-[#93C5FD] hover:text-white"
+                >
+                  Réinitialiser l’image
+                </button>
+              </div>
+
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <label className="text-xs text-[#CBD5E1]">
+                    Périphérique vidéo / carte de capture
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void loadCameraDevices()}
+                    className="flex items-center gap-1 text-[11px] text-[#94A3B8] hover:text-white"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${refreshingCams ? 'animate-spin' : ''}`}
+                    />
+                    <span>Rafraîchir</span>
+                  </button>
+                </div>
+                <select
+                  value={deviceId}
+                  onChange={(e) => setDeviceId(e.target.value)}
+                  className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-2.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+                >
+                  <option value="">Caméra principale (automatique)</option>
+                  {cameraDevices.map((cam, idx) => (
+                    <option key={cam.deviceId || idx} value={cam.deviceId}>
+                      {cam.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1.5 block text-xs text-[#CBD5E1]">
+                    Objectif par défaut (mobile)
+                  </label>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setFacingMode('user')}
+                      className={`min-h-[34px] rounded-md border text-[11px] font-medium ${
+                        facingMode === 'user'
+                          ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                          : 'border-[#262B34] bg-[#13161B] text-[#94A3B8]'
+                      }`}
+                    >
+                      Frontale
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFacingMode('environment')}
+                      className={`min-h-[34px] rounded-md border text-[11px] font-medium ${
+                        facingMode === 'environment'
+                          ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                          : 'border-[#262B34] bg-[#13161B] text-[#94A3B8]'
+                      }`}
+                    >
+                      Arrière
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1.5 block text-xs text-[#CBD5E1]">
+                    Résolution dédiée
+                  </label>
+                  <select
+                    value={cameraResolution}
+                    onChange={(e) =>
+                      setCameraResolution(
+                        e.target.value as
+                          | ''
+                          | '2160p'
+                          | '1440p'
+                          | '1080p'
+                          | '720p'
+                          | '480p'
+                      )
+                    }
+                    className="w-full min-h-[34px] rounded-md border border-[#2C333F] bg-[#0D0F12] px-2.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+                  >
+                    <option value="">Suivre le studio</option>
+                    <option value="2160p">4K (2160p)</option>
+                    <option value="1440p">QHD (1440p)</option>
+                    <option value="1080p">Full HD (1080p)</option>
+                    <option value="720p">HD (720p)</option>
+                    <option value="480p">SD (480p)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-1 flex items-center justify-between text-xs text-[#CBD5E1]">
+                  <span className="flex items-center gap-1">
+                    <RotateCw className="h-3 w-3 text-[#94A3B8]" />
+                    <span>Rotation</span>
+                  </span>
+                  <div className="flex gap-1">
+                    {([0, 90, 180, 270] as const).map((deg) => (
+                      <button
+                        key={deg}
+                        type="button"
+                        onClick={() => setCameraRotation(deg)}
+                        className={`rounded border px-2 py-0.5 font-mono text-[10px] ${
+                          cameraRotation === deg
+                            ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                            : 'border-[#262B34] bg-[#13161B] text-[#94A3B8]'
+                        }`}
+                      >
+                        {deg}°
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs text-[#94A3B8]">
+                    Zoom ({cameraZoom.toFixed(1)}×)
+                  </label>
+                  <input
+                    type="range"
+                    min={1}
+                    max={3}
+                    step={0.1}
+                    value={cameraZoom}
+                    onChange={(e) => setCameraZoom(parseFloat(e.target.value))}
+                    className="studio-slider w-full"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-[#94A3B8]">
+                    Luminosité ({Math.round(cameraBrightness * 100)}%)
+                  </label>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={1.6}
+                    step={0.05}
+                    value={cameraBrightness}
+                    onChange={(e) =>
+                      setCameraBrightness(parseFloat(e.target.value))
+                    }
+                    className="studio-slider w-full"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-[#94A3B8]">
+                    Contraste ({Math.round(cameraContrast * 100)}%)
+                  </label>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={1.6}
+                    step={0.05}
+                    value={cameraContrast}
+                    onChange={(e) =>
+                      setCameraContrast(parseFloat(e.target.value))
+                    }
+                    className="studio-slider w-full"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-[#94A3B8]">
+                    Saturation ({Math.round(cameraSaturation * 100)}%)
+                  </label>
+                  <input
+                    type="range"
+                    min={0}
+                    max={2}
+                    step={0.05}
+                    value={cameraSaturation}
+                    onChange={(e) =>
+                      setCameraSaturation(parseFloat(e.target.value))
+                    }
+                    className="studio-slider w-full"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {type === 'streamLink' && (
+            <div className="space-y-2.5 rounded-lg border border-[#232830] bg-[#181C22] p-3.5">
+              <div>
+                <label className="mb-1.5 block text-xs font-medium text-[#CBD5E1]">
+                  Lien du direct ou de la chaîne à diffuser
+                </label>
+                <input
+                  type="url"
+                  value={streamUrl}
+                  onChange={(e) => {
+                    setStreamUrl(e.target.value);
+                    if (streamUrlError) setStreamUrlError(null);
+                  }}
+                  placeholder="https://.../flux.m3u8, .mp4, YouTube, Twitch, Kick, Facebook..."
+                  className="w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 py-2 font-mono text-xs text-white placeholder:text-[#64748B] outline-none focus:border-[#3B82F6]"
+                />
+                {streamUrlError && (
+                  <p className="mt-1.5 text-[11px] text-[#FCA5A5]">
+                    {streamUrlError}
+                  </p>
+                )}
+              </div>
+
+              {parsedStream && (
+                <div
+                  className={`rounded-md border px-3 py-2 text-[11px] leading-relaxed ${
+                    parsedStream.canvasDirect
+                      ? 'border-[#16A34A]/40 bg-[#0F1E15] text-[#86EFAC]'
+                      : 'border-[#3B82F6]/40 bg-[#131C2B] text-[#BFDBFE]'
+                  }`}
+                >
+                  <div className="font-semibold">
+                    Source détectée : {parsedStream.providerLabel}
+                  </div>
+                  <p className="mt-0.5 text-[#CBD5E1]">
+                    {parsedStream.canvasDirect
+                      ? 'Flux direct compatible : l’image s’affiche directement dans le canvas et peut être enregistrée/diffusée (selon les droits CORS du serveur source).'
+                      : 'Lecteur intégré : par sécurité des navigateurs, ce lecteur externe ne peut pas être copié directement dans le canvas. Ouvrez-le en lecteur flottant ou dans « Chaînes », puis utilisez la capture d’écran si vous souhaitez le rediffuser.'}
+                  </p>
+                </div>
+              )}
+
+              {!parsedStream && (
+                <p className="text-[11px] leading-relaxed text-[#94A3B8]">
+                  Les liens directs <span className="font-mono text-[#CBD5E1]">.m3u8</span> (HLS) et{' '}
+                  <span className="font-mono text-[#CBD5E1]">.mp4/.webm</span> sont intégrés au canvas en direct. Les liens YouTube, Twitch, Kick, Facebook Live, Vimeo et Dailymotion s’ouvrent dans un lecteur sécurisé ou le mur de suivi.
+                </p>
+              )}
+            </div>
+          )}
+
+          {type === 'image' && (
+            <div className="space-y-2.5">
+              <label className="block text-xs font-medium text-[#CBD5E1]">
+                Importer une image depuis votre appareil
+              </label>
+              <label className="flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-[#3A4352] bg-[#181C22] px-4 py-3 text-xs font-medium text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white">
+                <Upload className="h-4 w-4" />
+                <span>Choisir un fichier PNG / JPG / WebP</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={handleFileUpload}
+                  className="hidden"
+                />
+              </label>
+              {imageUrl && (
+                <div className="overflow-hidden rounded-lg border border-[#262B34] bg-[#090B0E] p-2">
+                  <img
+                    src={imageUrl}
+                    alt="Aperçu"
+                    className="mx-auto max-h-32 rounded object-contain"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {type === 'video' && (
+            <div className="space-y-3 rounded-lg border border-[#232830] bg-[#181C22] p-3.5">
+              <label className="block text-xs font-semibold text-white">
+                Importer un fichier vidéo (MP4, WebM, MOV)
+              </label>
+              <label className="flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-[#3A4352] bg-[#13161B] px-4 py-3 text-xs font-medium text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white">
+                <Film className="h-4 w-4 text-[#60A5FA]" />
+                <span>
+                  {mediaName || 'Choisir une vidéo depuis cet appareil'}
+                </span>
+                <input
+                  type="file"
+                  accept="video/*"
+                  onChange={(e) => handleVideoOrAudioUpload(e, 'video')}
+                  className="hidden"
+                />
+              </label>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs text-[#94A3B8]">
+                    Volume ({Math.round(mediaVolume * 100)}%)
+                  </label>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={mediaVolume}
+                    onChange={(e) => setMediaVolume(parseFloat(e.target.value))}
+                    className="studio-slider w-full"
+                  />
+                </div>
+                <div className="flex items-center gap-4 pt-3 text-xs text-[#CBD5E1]">
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={mediaLoop}
+                      onChange={(e) => setMediaLoop(e.target.checked)}
+                      className="h-4 w-4 accent-[#3B82F6]"
+                    />
+                    Lire en boucle
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={mediaMuted}
+                      onChange={(e) => setMediaMuted(e.target.checked)}
+                      className="h-4 w-4 accent-[#3B82F6]"
+                    />
+                    Muet
+                  </label>
+                </div>
+              </div>
+              <p className="text-[11px] text-[#94A3B8]">
+                La vidéo reste d’abord en aperçu avec lecture/pause indépendante avant d’appuyer sur <strong>Transition</strong>.
+              </p>
+            </div>
+          )}
+
+          {type === 'audio' && (
+            <div className="space-y-3 rounded-lg border border-[#232830] bg-[#181C22] p-3.5">
+              <label className="block text-xs font-semibold text-white">
+                Importer un fichier audio (MP3, WAV, M4A, OGG)
+              </label>
+              <label className="flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-[#3A4352] bg-[#13161B] px-4 py-3 text-xs font-medium text-[#CBD5E1] hover:border-[#22C55E] hover:text-white">
+                <Music className="h-4 w-4 text-[#22C55E]" />
+                <span>
+                  {mediaName || 'Choisir un fichier MP3 / audio'}
+                </span>
+                <input
+                  type="file"
+                  accept="audio/*,.mp3,.wav,.m4a,.ogg,.aac"
+                  onChange={(e) => handleVideoOrAudioUpload(e, 'audio')}
+                  className="hidden"
+                />
+              </label>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs text-[#94A3B8]">
+                    Volume ({Math.round(mediaVolume * 100)}%)
+                  </label>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={mediaVolume}
+                    onChange={(e) => setMediaVolume(parseFloat(e.target.value))}
+                    className="studio-slider w-full"
+                  />
+                </div>
+                <div className="flex items-center gap-4 pt-3 text-xs text-[#CBD5E1]">
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={mediaLoop}
+                      onChange={(e) => setMediaLoop(e.target.checked)}
+                      className="h-4 w-4 accent-[#22C55E]"
+                    />
+                    Lire en boucle
+                  </label>
+                </div>
+              </div>
+              <p className="text-[11px] text-[#94A3B8]">
+                Vous pouvez pré-écouter ce MP3 dans <strong>Sources</strong> en aperçu, puis le faire passer en direct avec <strong>Transition</strong> (il sera intégré à l’enregistrement et au flux).
+              </p>
+            </div>
+          )}
+
+          {type === 'presentation' && (
+            <div className="space-y-3 rounded-lg border border-[#232830] bg-[#181C22] p-3.5">
+              <label className="block text-xs font-semibold text-white">
+                Importer un PowerPoint (.pptx) ou des diapositives (images)
+              </label>
+              <label className="flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-[#3A4352] bg-[#13161B] px-4 py-3 text-xs font-medium text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white">
+                <Presentation className="h-4 w-4 text-[#93C5FD]" />
+                <span>
+                  {parsingSlides
+                    ? 'Lecture de la présentation…'
+                    : mediaName || 'Choisir un .pptx ou plusieurs images'}
+                </span>
+                <input
+                  type="file"
+                  accept=".pptx,.ppt,.pdf,image/*"
+                  multiple
+                  onChange={(e) => void handlePresentationUpload(e)}
+                  className="hidden"
+                />
+              </label>
+              {mediaError && (
+                <p className="rounded-md border border-[#E53935]/40 bg-[#1F1214] px-3 py-2 text-[11px] text-[#FCA5A5]">
+                  {mediaError}
+                </p>
+              )}
+              {slides.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-[11px] text-[#4ADE80]">
+                    {slides.length} diapositive{slides.length > 1 ? 's' : ''} prête{slides.length > 1 ? 's' : ''} — changez de slide dans <strong>Sources</strong> avant d’appuyer sur Transition.
+                  </div>
+                  <div className="flex gap-1.5 overflow-x-auto pb-1">
+                    {slides.slice(0, 16).map((sl, i) => (
+                      <button
+                        key={sl.id}
+                        type="button"
+                        onClick={() => setActiveSlideIndex(i)}
+                        className={`min-w-[74px] shrink-0 overflow-hidden rounded border p-1.5 text-left text-[10px] ${
+                          activeSlideIndex === i
+                            ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                            : 'border-[#262B34] bg-[#0D0F12] text-[#94A3B8]'
+                        }`}
+                      >
+                        <div className="font-mono text-[9px] text-[#60A5FA]">
+                          Slide {i + 1}
+                        </div>
+                        <div className="truncate font-medium">{sl.title}</div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {isTextLike && (
+            <div className="space-y-4">
+              {/* Live compact preview */}
+              <div className="flex min-h-[68px] items-center justify-center overflow-hidden rounded-lg border border-[#232830] bg-[#090B0E] px-4 py-3">
+                <div
+                  className={`max-w-full overflow-hidden px-3 py-1.5 ${
+                    styleVariant === 'pill'
+                      ? 'rounded-full'
+                      : styleVariant === 'ticker'
+                        ? 'w-full'
+                        : 'rounded-md'
+                  }`}
+                  style={{
+                    backgroundColor: bgOpacity > 0 ? bgColor : 'transparent',
+                    borderTop:
+                      styleVariant === 'broadcast' ||
+                      styleVariant === 'ticker' ||
+                      styleVariant === 'glass'
+                        ? `3px solid ${accentColor}`
+                        : undefined,
+                    border:
+                      borderWidth > 0 ? `1px solid ${borderColor}` : undefined,
+                    textAlign,
+                  }}
+                >
+                  <div
+                    className="truncate font-bold text-sm"
+                    style={{
+                      color: textColor,
+                      fontFamily:
+                        fontFamily === 'JetBrains Mono'
+                          ? '"JetBrains Mono", monospace'
+                          : fontFamily === 'Georgia'
+                            ? 'Georgia, serif'
+                            : `"${fontFamily}", sans-serif`,
+                      letterSpacing: `${letterSpacing * 0.5}px`,
+                    }}
+                  >
+                    {text || 'Aperçu du texte'}
+                  </div>
+                  {type === 'lowerThird' && subText && (
+                    <div className="truncate text-[11px] text-[#CBD5E1]/90">
+                      {subText}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-[#CBD5E1]">
+                  {type === 'lowerThird' ? 'Titre principal' : 'Texte affiché'}
+                </label>
+                <input
+                  type="text"
+                  value={text}
+                  onChange={(e) => setText(e.target.value)}
+                  className="w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 py-2 text-sm text-white outline-none focus:border-[#3B82F6]"
+                />
+              </div>
+
+              {type === 'lowerThird' && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-[#CBD5E1]">
+                    Sous-titre
+                  </label>
+                  <input
+                    type="text"
+                    value={subText}
+                    onChange={(e) => setSubText(e.target.value)}
+                    className="w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 py-2 text-sm text-white outline-none focus:border-[#3B82F6]"
+                  />
+                </div>
+              )}
+
+              {/* Animation Controls */}
+              <div className="rounded-lg border border-[#232830] bg-[#181C22] p-3.5 space-y-3">
+                <div className="text-xs font-semibold text-white">
+                  Animation en temps réel
+                </div>
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                  {ANIMATION_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setAnimation(opt.id)}
+                      className={`min-h-[34px] rounded-md border px-2 text-xs font-medium transition-colors ${
+                        animation === opt.id
+                          ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                          : 'border-[#2C333F] bg-[#13161B] text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                {animation !== 'none' && (
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-xs text-[#94A3B8]">
+                      <span>
+                        {animation === 'marquee'
+                          ? 'Durée d’un défilement complet'
+                          : animation === 'pulse'
+                            ? 'Vitesse de pulsation'
+                            : 'Durée de l’animation d’entrée'}
+                      </span>
+                      <span className="font-mono tabular-nums text-[#E2E8F0]">
+                        {animationSpeed.toFixed(1)} s
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={animation === 'marquee' ? 3 : 0.4}
+                      max={animation === 'marquee' ? 20 : 4}
+                      step={animation === 'marquee' ? 0.5 : 0.1}
+                      value={animationSpeed}
+                      onChange={(e) =>
+                        setAnimationSpeed(parseFloat(e.target.value))
+                      }
+                      className="studio-slider studio-slider-accent w-full"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Typography & Style */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs text-[#94A3B8]">
+                    Police
+                  </label>
+                  <select
+                    value={fontFamily}
+                    onChange={(e) =>
+                      setFontFamily(e.target.value as TextFontFamily)
+                    }
+                    className="w-full min-h-[36px] rounded-md border border-[#2C333F] bg-[#0D0F12] px-2.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+                  >
+                    {FONT_OPTIONS.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        {f.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs text-[#94A3B8]">
+                    Style de présentation
+                  </label>
+                  <select
+                    value={styleVariant}
+                    onChange={(e) =>
+                      setStyleVariant(e.target.value as TextStyleVariant)
+                    }
+                    className="w-full min-h-[36px] rounded-md border border-[#2C333F] bg-[#0D0F12] px-2.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+                  >
+                    {STYLE_VARIANT_OPTIONS.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs text-[#94A3B8]">
+                    Taille police ({fontSize}px)
+                  </label>
+                  <input
+                    type="range"
+                    min={18}
+                    max={96}
+                    value={fontSize}
+                    onChange={(e) => setFontSize(Number(e.target.value))}
+                    className="studio-slider w-full"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs text-[#94A3B8]">
+                    Espacement lettres ({letterSpacing}px)
+                  </label>
+                  <input
+                    type="range"
+                    min={0}
+                    max={8}
+                    step={0.5}
+                    value={letterSpacing}
+                    onChange={(e) => setLetterSpacing(Number(e.target.value))}
+                    className="studio-slider w-full"
+                  />
+                </div>
+
+                <div className="flex items-center gap-4">
+                  <div>
+                    <label className="mb-1 block text-xs text-[#94A3B8]">
+                      Texte
+                    </label>
+                    <input
+                      type="color"
+                      value={textColor}
+                      onChange={(e) => setTextColor(e.target.value)}
+                      className="h-8 w-12 cursor-pointer rounded border border-[#2C333F] bg-transparent"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs text-[#94A3B8]">
+                      Accent
+                    </label>
+                    <input
+                      type="color"
+                      value={accentColor}
+                      onChange={(e) => setAccentColor(e.target.value)}
+                      className="h-8 w-12 cursor-pointer rounded border border-[#2C333F] bg-transparent"
+                    />
+                  </div>
+                </div>
+
+                {type === 'text' && (
+                  <div>
+                    <label className="mb-1 block text-xs text-[#94A3B8]">
+                      Alignement
+                    </label>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(
+                        [
+                          { id: 'left', label: 'Gauche' },
+                          { id: 'center', label: 'Centre' },
+                          { id: 'right', label: 'Droite' },
+                        ] as const
+                      ).map((a) => (
+                        <button
+                          key={a.id}
+                          type="button"
+                          onClick={() => setTextAlign(a.id)}
+                          className={`min-h-[32px] rounded-md border text-[11px] font-medium ${
+                            textAlign === a.id
+                              ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                              : 'border-[#262B34] bg-[#181C22] text-[#94A3B8]'
+                          }`}
+                        >
+                          {a.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {(type === 'color' || isTextLike || type === 'clock') && (
+            <div className="grid grid-cols-2 gap-3 border-t border-[#232830] pt-3">
+              <div>
+                <label className="mb-1 block text-xs text-[#94A3B8]">
+                  Couleur de fond
+                </label>
+                <input
+                  type="color"
+                  value={type === 'color' ? color : bgColor}
+                  onChange={(e) =>
+                    type === 'color'
+                      ? setColor(e.target.value)
+                      : setBgColor(e.target.value)
+                  }
+                  className="h-8 w-14 cursor-pointer rounded border border-[#2C333F] bg-transparent"
+                />
+              </div>
+              {type !== 'color' && (
+                <div>
+                  <label className="mb-1 block text-xs text-[#94A3B8]">
+                    Opacité fond ({Math.round(bgOpacity * 100)}%)
+                  </label>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={bgOpacity}
+                    onChange={(e) => setBgOpacity(Number(e.target.value))}
+                    className="studio-slider w-full"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Transform & appearance */}
+          <div className="grid grid-cols-1 gap-3 border-t border-[#232830] pt-3 sm:grid-cols-2">
+            <div>
+              <label className="mb-1.5 block text-xs font-medium text-[#CBD5E1]">
+                Forme du masque
+              </label>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: 'none', label: 'Carré' },
+                    { id: 'rounded', label: 'Arrondi' },
+                    { id: 'circle', label: 'Cercle' },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setMaskShape(m.id)}
+                    className={`min-h-[34px] rounded-md border text-xs font-medium ${
+                      maskShape === m.id
+                        ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                        : 'border-[#262B34] bg-[#181C22] text-[#94A3B8]'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {(type === 'camera' ||
+              type === 'phoneCam' ||
+              type === 'screen' ||
+              type === 'guest' ||
+              type === 'streamLink' ||
+              type === 'image') && (
+              <div className="sm:col-span-2">
+                <label className="mb-1.5 block text-xs font-medium text-[#CBD5E1]">
+                  Ajustement au format de l’écran
+                </label>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'cover', label: 'Remplir (sans bandes)' },
+                      { id: 'contain', label: 'Ajuster (image entière)' },
+                      { id: 'stretch', label: 'Étirer (cadre exact)' },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setFitMode(f.id)}
+                      className={`min-h-[34px] rounded-md border px-2 text-xs font-medium ${
+                        fitMode === f.id
+                          ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                          : 'border-[#262B34] bg-[#181C22] text-[#94A3B8]'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div>
+              <label className="mb-1.5 block text-xs text-[#CBD5E1]">
+                Opacité globale ({Math.round(opacity * 100)}%)
+              </label>
+              <input
+                type="range"
+                min={0.1}
+                max={1}
+                step={0.05}
+                value={opacity}
+                onChange={(e) => setOpacity(Number(e.target.value))}
+                className="studio-slider w-full"
+              />
+              <label className="mt-2 flex items-center gap-2 text-xs text-[#CBD5E1] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={flipX}
+                  onChange={(e) => setFlipX(e.target.checked)}
+                  className="h-4 w-4 accent-[#3B82F6]"
+                />
+                Effet miroir (inverser horizontalement)
+              </label>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs text-[#94A3B8]">
+                Bordure ({borderWidth}px)
+              </label>
+              <input
+                type="range"
+                min={0}
+                max={10}
+                step={1}
+                value={borderWidth}
+                onChange={(e) => setBorderWidth(Number(e.target.value))}
+                className="studio-slider w-full"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs text-[#94A3B8]">
+                Couleur de bordure
+              </label>
+              <input
+                type="color"
+                value={borderColor}
+                onChange={(e) => setBorderColor(e.target.value)}
+                className="h-8 w-14 cursor-pointer rounded border border-[#2C333F] bg-transparent"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 border-t border-[#232830] px-5 py-3">
+          <div>
+            {mode === 'edit' && isTextLike && animation !== 'none' && (
+              <button
+                type="button"
+                onClick={() => onSave(buildPayload(true))}
+                className="flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#2C333F] bg-[#181C22] px-3 text-xs font-medium text-[#CBD5E1] hover:text-white"
+              >
+                <Play className="h-3 w-3" />
+                <span>Rejouer</span>
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-[40px] rounded-lg border border-[#2C333F] px-4 py-2 text-xs font-medium text-[#CBD5E1] hover:bg-[#1E232B]"
+            >
+              Annuler
+            </button>
+            <button
+              type="submit"
+              className="min-h-[40px] rounded-lg bg-[#3B82F6] px-5 py-2 text-xs font-medium text-white hover:bg-[#2563EB]"
+            >
+              {mode === 'create' ? 'Ajouter à la scène' : 'Enregistrer'}
+            </button>
+          </div>
+        </div>
+      </form>
+    </div>
+  );
+};
