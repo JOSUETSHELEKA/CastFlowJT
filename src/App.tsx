@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowDown,
   ArrowRight,
   ArrowUp,
@@ -16,6 +17,7 @@ import {
   Film,
   FolderOpen,
   Grid,
+  History,
   Layers,
   LayoutGrid,
   Lock,
@@ -27,6 +29,7 @@ import {
   MicOff,
   Monitor,
   MonitorOff,
+  MonitorPlay,
   Music,
   Pause,
   Pencil,
@@ -36,15 +39,18 @@ import {
   Radio,
   RectangleHorizontal,
   RectangleVertical,
+  Redo2,
   RefreshCw,
   RotateCw,
   Settings,
+  ShieldCheck,
   SlidersHorizontal,
   Smartphone,
   Sparkles,
   Square,
   Trash2,
   Tv,
+  Undo2,
   Unlock,
   Users,
   Volume2,
@@ -62,18 +68,31 @@ import { DestinationsModal } from './components/DestinationsModal';
 import { DevicesModal } from './components/DevicesModal';
 import { DuplexModal } from './components/DuplexModal';
 import { FeedbackModal } from './components/FeedbackModal';
+import { HistoryModal } from './components/HistoryModal';
 import { LayoutPanelModal } from './components/LayoutPanelModal';
 import { LicenseModal } from './components/LicenseModal';
 import { LiveChatModal } from './components/LiveChatModal';
 import { MultiviewWall } from './components/MultiviewWall';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import { PerformanceModal } from './components/PerformanceModal';
 import { ProjectModal } from './components/ProjectModal';
+import { ProjectorConfig, ProjectorModal } from './components/ProjectorModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SourceModal } from './components/SourceModal';
 import { TemplatesModal } from './components/TemplatesModal';
+import { VirtualSetsModal } from './components/VirtualSetsModal';
 import { ParsedBibleRef } from './data/bibleBooks';
 import { saveCustomBibleVersions } from './data/bibleVersions';
+import {
+  MAX_HISTORY_SNAPSHOTS,
+  StudioHistoryEntry,
+  buildSnapshotFingerprint,
+  createHistoryEntry,
+  formatSavedTime,
+  loadHistoryEntries,
+  saveHistoryEntries,
+} from './data/historyStore';
 import {
   DEFAULT_LAYOUT_CONFIG,
   DockPanelId,
@@ -91,12 +110,19 @@ import {
   ASPECT_RATIO_OPTIONS,
   DEFAULT_AUDIO_CHANNELS,
   DEFAULT_DESTINATIONS,
+  DEFAULT_PERFORMANCE_LIMITS,
   DEFAULT_SCENES,
   DEFAULT_SETTINGS,
+  getCanvasDimensions,
 } from './data/presets';
 import { FONT_OPTIONS, TRANSITION_OPTIONS } from './data/textTemplates';
+import { VirtualSetPreset } from './data/virtualSets';
 import { StudioAudioEngine } from './engine/audioEngine';
-import { RenderMediaSources, TransitionState } from './engine/compositor';
+import {
+  RenderMediaSources,
+  TransitionState,
+  renderSceneToCanvas,
+} from './engine/compositor';
 import {
   DuplexHostController,
   generateClientRoomId,
@@ -121,6 +147,8 @@ import {
   FollowedChannel,
   LiveChatMessage,
   LiveChatPlatform,
+  PerformanceLimits,
+  PerformanceStats,
   Scene,
   SceneSource,
   ScriptureOverlayState,
@@ -312,7 +340,59 @@ export default function App() {
   const [showFeedback, setShowFeedback] = useState(false);
   const [showProject, setShowProject] = useState(false);
   const [showLayout, setShowLayout] = useState(false);
+  const [showVirtualSets, setShowVirtualSets] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [showPerformance, setShowPerformance] = useState(false);
+  const [showProjector, setShowProjector] = useState(false);
   const [showHeaderMenu, setShowHeaderMenu] = useState(false);
+  const [perfStats, setPerfStats] = useState<PerformanceStats>({
+    fps: 0,
+    targetFps: 30,
+    renderMs: 0,
+    cpuPct: 0,
+    gpuPct: 0,
+    memoryMb: null,
+    droppedFrames: 0,
+    activeSources: 0,
+    activeVideos: 0,
+    chromaCount: 0,
+    gpuRenderer: null,
+  });
+  const [lastAutoSavedAt, setLastAutoSavedAt] = useState<number | null>(null);
+  const [historyEntries, setHistoryEntries] = useState<StudioHistoryEntry[]>(
+    () => loadHistoryEntries()
+  );
+  const [historyIndex, setHistoryIndex] = useState<number>(() => {
+    const loaded = loadHistoryEntries();
+    return loaded.length > 0 ? 0 : -1;
+  });
+  const isRestoringHistoryRef = useRef(false);
+  const historyDebounceRef = useRef<number | null>(null);
+  const [pendingSceneLeave, setPendingSceneLeave] = useState<{
+    kind: 'preview' | 'transition' | 'tbar' | 'delete';
+    targetSceneId?: string;
+    overrideType?: TransitionType;
+    targetName: string;
+    fromName: string;
+  } | null>(null);
+  const [localFullscreenTarget, setLocalFullscreenTarget] = useState<
+    'program' | 'preview' | string | null
+  >(null);
+  const localFsOverlayRef = useRef<HTMLDivElement | null>(null);
+  const localFsCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [projectorConfig, setProjectorConfig] = useState<ProjectorConfig>(() => ({
+    active: false,
+    roomId: generateClientRoomId(),
+    target: 'program',
+    fps: 10,
+    quality: 0.65,
+  }));
+  const [projectorViewers, setProjectorViewers] = useState(0);
+  const [projectorWsConnected, setProjectorWsConnected] = useState(false);
+  const projectorWsRef = useRef<WebSocket | null>(null);
+  const projectorBcRef = useRef<BroadcastChannel | null>(null);
+  const projectorOffscreenRef = useRef<HTMLCanvasElement | null>(null);
+  const projectorScaleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [layoutConfig, setLayoutConfig] = useState<StudioLayoutConfig>(() =>
     loadLayoutConfig()
   );
@@ -777,7 +857,7 @@ export default function App() {
     }
   };
 
-  // Sync persisted state to localStorage (excluding transient runtime destination statuses)
+  // Sync persisted state to localStorage + auto-save timestamp + debounced Undo/Redo history
   useEffect(() => {
     try {
       const payload: PersistedState = {
@@ -792,10 +872,46 @@ export default function App() {
         settings,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      setLastAutoSavedAt(Date.now());
     } catch {
       // ignore quota errors on large embedded data URLs
     }
-  }, [scenes, audioChannels, destinations, settings]);
+
+    if (isRestoringHistoryRef.current) {
+      isRestoringHistoryRef.current = false;
+      return;
+    }
+
+    if (historyDebounceRef.current) {
+      window.clearTimeout(historyDebounceRef.current);
+    }
+    historyDebounceRef.current = window.setTimeout(() => {
+      const snapData = {
+        scenes,
+        audioChannels,
+        destinations,
+        settings,
+        previewSceneId,
+      };
+      const fp = buildSnapshotFingerprint(snapData);
+      setHistoryEntries((prev) => {
+        const currentIdx = Math.max(0, Math.min(historyIndex, prev.length - 1));
+        if (prev[currentIdx]?.fingerprint === fp) return prev;
+        const activeSceneName =
+          scenes.find((s) => s.id === previewSceneId)?.name || 'Studio';
+        const entry = createHistoryEntry(
+          `Auto · ${activeSceneName}`,
+          snapData
+        );
+        const branch = historyIndex > 0 ? prev.slice(historyIndex) : prev;
+        const next = [entry, ...branch].slice(0, MAX_HISTORY_SNAPSHOTS);
+        saveHistoryEntries(next);
+        setHistoryIndex(0);
+        return next;
+      });
+    }, 700);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scenes, audioChannels, destinations, settings, previewSceneId]);
 
   // Keep Web Audio DSP engine in sync with React state
   useEffect(() => {
@@ -2215,10 +2331,168 @@ export default function App() {
     handleUpdateSource(src.id, { activeSlideIndex: next });
   };
 
+  // History (Undo / Redo / Restore) handlers
+  const applyHistoryEntry = useCallback(
+    (entry: StudioHistoryEntry, nextIdx: number) => {
+      isRestoringHistoryRef.current = true;
+      setScenes(entry.data.scenes.map(cloneScene));
+      setAudioChannels(entry.data.audioChannels);
+      setDestinations((prev) =>
+        entry.data.destinations.map((d) => {
+          const existing = prev.find((p) => p.id === d.id);
+          return existing && (existing.status === 'live' || existing.status === 'local')
+            ? { ...d, status: existing.status, startedAt: existing.startedAt }
+            : d;
+        })
+      );
+      setSettings(entry.data.settings);
+      if (
+        entry.data.scenes.some((s) => s.id === entry.data.previewSceneId)
+      ) {
+        setPreviewSceneId(entry.data.previewSceneId);
+      } else if (entry.data.scenes[0]) {
+        setPreviewSceneId(entry.data.scenes[0].id);
+      }
+      setHistoryIndex(nextIdx);
+      showToast(`Configuration restaurée : ${entry.label}`, 'info');
+    },
+    [showToast]
+  );
+
+  const canUndo =
+    historyEntries.length > 1 && historyIndex < historyEntries.length - 1;
+  const canRedo = historyIndex > 0;
+
+  const handleUndo = useCallback(() => {
+    if (!canUndo) {
+      showToast('Aucun état précédent à restaurer.', 'info');
+      return;
+    }
+    const nextIdx = historyIndex + 1;
+    const entry = historyEntries[nextIdx];
+    if (entry) applyHistoryEntry(entry, nextIdx);
+  }, [applyHistoryEntry, canUndo, historyEntries, historyIndex, showToast]);
+
+  const handleRedo = useCallback(() => {
+    if (!canRedo) {
+      showToast('Déjà sur la configuration la plus récente.', 'info');
+      return;
+    }
+    const nextIdx = historyIndex - 1;
+    const entry = historyEntries[nextIdx];
+    if (entry) applyHistoryEntry(entry, nextIdx);
+  }, [applyHistoryEntry, canRedo, historyEntries, historyIndex, showToast]);
+
+  const handleSaveManualSnapshot = () => {
+    const entry = createHistoryEntry(
+      `Point manuel · ${previewScene.name}`,
+      {
+        scenes,
+        audioChannels,
+        destinations,
+        settings,
+        previewSceneId,
+      }
+    );
+    const next = [entry, ...historyEntries].slice(0, MAX_HISTORY_SNAPSHOTS);
+    setHistoryEntries(next);
+    setHistoryIndex(0);
+    saveHistoryEntries(next);
+    showToast('Point de retour enregistré', 'success');
+  };
+
+  const handleClearHistory = () => {
+    const current = historyEntries[0]
+      ? [historyEntries[0]]
+      : [
+          createHistoryEntry('État actuel', {
+            scenes,
+            audioChannels,
+            destinations,
+            settings,
+            previewSceneId,
+          }),
+        ];
+    setHistoryEntries(current);
+    setHistoryIndex(0);
+    saveHistoryEntries(current);
+    showToast('Anciens points de retour supprimés', 'info');
+  };
+
+  const handleToggleSceneLock = (sceneId: string) => {
+    setScenes((prev) =>
+      prev.map((sc) =>
+        sc.id === sceneId ? { ...sc, locked: !sc.locked } : sc
+      )
+    );
+  };
+
+  // Virtual sets handlers
+  const handleCreateVirtualScene = (newScene: Scene) => {
+    setScenes((prev) => [...prev, newScene]);
+    setPreviewSceneId(newScene.id);
+    setSelectedSourceId(null);
+    previewActivatedAtRef.current = performance.now();
+    setShowVirtualSets(false);
+    showToast(`Plateau « ${newScene.name} » prêt en aperçu`, 'success');
+  };
+
+  const handleApplyBackgroundToPreview = (preset: VirtualSetPreset) => {
+    const bgId = `src-bg-${Date.now()}`;
+    const bgSource: SceneSource = {
+      id: bgId,
+      name: `Fond · ${preset.name}`,
+      type: preset.imageUrl ? 'image' : 'color',
+      visible: true,
+      locked: true,
+      x: 0,
+      y: 0,
+      width: 1,
+      height: 1,
+      opacity: 1,
+      flipX: false,
+      maskShape: 'none',
+      fitMode: 'cover',
+      borderColor: preset.accentColor,
+      borderWidth: 0,
+      imageUrl: preset.imageUrl,
+      color: preset.fallbackColor,
+    };
+    setScenes((prev) =>
+      prev.map((sc) =>
+        sc.id === editableScene.id
+          ? {
+              ...sc,
+              sources: [
+                bgSource,
+                ...sc.sources.filter(
+                  (s) => !(s.name.startsWith('Fond · ') || s.name === 'Fond sombre')
+                ),
+              ],
+            }
+          : sc
+      )
+    );
+    setShowVirtualSets(false);
+    showToast(`Décor « ${preset.name} » appliqué à l’aperçu`, 'success');
+  };
+
+  const handleUpdatePerformanceLimits = (patch: Partial<PerformanceLimits>) => {
+    setSettings((prev) => ({
+      ...prev,
+      performanceLimits: {
+        ...DEFAULT_PERFORMANCE_LIMITS,
+        ...(prev.performanceLimits || {}),
+        ...patch,
+      },
+    }));
+  };
+
   // Scene selection & transitions (STRICT snapshot isolation: Aperçu -> Transition -> Programme)
   const triggerTransition = (
     targetScene?: Scene,
-    overrideType?: TransitionType
+    overrideType?: TransitionType,
+    bypassLock = false
   ) => {
     const next = cloneScene(targetScene || previewScene);
     const sceneChanged = !areScenesEqual(next, programScene);
@@ -2227,6 +2501,26 @@ export default function App() {
       !isSameScripture(previewScripture, liveScripture);
 
     if (!sceneChanged && !scriptureChanged) return;
+
+    // Scene protection: require explicit confirmation before switching away from the active program scene
+    const programMeta = scenes.find((s) => s.id === programScene.id);
+    const lockActive =
+      (settings.lockSceneSwitch ?? true) || Boolean(programMeta?.locked);
+    if (
+      !bypassLock &&
+      sceneChanged &&
+      next.id !== programScene.id &&
+      lockActive
+    ) {
+      setPendingSceneLeave({
+        kind: 'transition',
+        targetSceneId: next.id,
+        overrideType,
+        fromName: programScene.name,
+        targetName: next.name,
+      });
+      return;
+    }
 
     if (sceneChanged) {
       const now = performance.now();
@@ -2261,11 +2555,28 @@ export default function App() {
     };
   };
 
-  const handleTBarRelease = (progress: number) => {
+  const handleTBarRelease = (progress: number, bypassLock = false) => {
     transitionRef.current = null;
     if (progress >= 0.5) {
       const next = cloneScene(previewScene);
       const sceneChanged = !areScenesEqual(next, programScene);
+      const programMeta = scenes.find((s) => s.id === programScene.id);
+      const lockActive =
+        (settings.lockSceneSwitch ?? true) || Boolean(programMeta?.locked);
+      if (
+        !bypassLock &&
+        sceneChanged &&
+        next.id !== programScene.id &&
+        lockActive
+      ) {
+        setPendingSceneLeave({
+          kind: 'tbar',
+          targetSceneId: next.id,
+          fromName: programScene.name,
+          targetName: next.name,
+        });
+        return;
+      }
       if (sceneChanged) {
         programActivatedAtRef.current = performance.now();
         setProgramScene(next);
@@ -2279,11 +2590,49 @@ export default function App() {
     }
   };
 
-  const handleSelectScene = (sceneId: string) => {
+  const handleSelectScene = (sceneId: string, bypassLock = false) => {
+    if (sceneId === previewSceneId) return;
+    const currentPreview = scenes.find((s) => s.id === previewSceneId);
+    const targetScene = scenes.find((s) => s.id === sceneId);
+    const lockActive =
+      (settings.lockSceneSwitch ?? true) || Boolean(currentPreview?.locked);
+    if (!bypassLock && currentPreview && targetScene && lockActive) {
+      setPendingSceneLeave({
+        kind: 'preview',
+        targetSceneId: sceneId,
+        fromName: currentPreview.name,
+        targetName: targetScene.name,
+      });
+      return;
+    }
     setSelectedSourceId(null);
     previewActivatedAtRef.current = performance.now();
     // Always stage in PREVIEW first — never switch Direct until operator clicks Transition
     setPreviewSceneId(sceneId);
+  };
+
+  const handleConfirmSceneLeave = () => {
+    const req = pendingSceneLeave;
+    setPendingSceneLeave(null);
+    if (!req) return;
+    if (req.kind === 'preview' && req.targetSceneId) {
+      handleSelectScene(req.targetSceneId, true);
+    } else if (req.kind === 'transition') {
+      const target = req.targetSceneId
+        ? scenes.find((s) => s.id === req.targetSceneId)
+        : undefined;
+      triggerTransition(target, req.overrideType, true);
+    } else if (req.kind === 'tbar') {
+      handleTBarRelease(1, true);
+    } else if (req.kind === 'delete' && req.targetSceneId) {
+      const nextList = scenes.filter((s) => s.id !== req.targetSceneId);
+      setScenes(nextList);
+      if (previewSceneId === req.targetSceneId && nextList[0]) {
+        setPreviewSceneId(nextList[0].id);
+      }
+      setSelectedSourceId(null);
+      showToast(`Scène « ${req.fromName} » supprimée`, 'info');
+    }
   };
 
   const handleAddScene = () => {
@@ -2421,6 +2770,16 @@ export default function App() {
   const handleDeleteScene = (sceneId: string) => {
     if (scenes.length <= 1) {
       showToast('Vous devez conserver au moins une scène.', 'info');
+      return;
+    }
+    const target = scenes.find((s) => s.id === sceneId);
+    if (target && (target.locked || (settings.lockSceneSwitch ?? true))) {
+      setPendingSceneLeave({
+        kind: 'delete',
+        targetSceneId: sceneId,
+        fromName: target.name,
+        targetName: 'Supprimer définitivement',
+      });
       return;
     }
     const nextList = scenes.filter((s) => s.id !== sceneId);
@@ -2786,9 +3145,298 @@ export default function App() {
     },
   };
 
+  // Live Projector streaming loop (BroadcastChannel for 2nd monitor + WebSocket /ws/projector for phones/tablets)
+  const projectorRefsRef = useRef({
+    scenes,
+    previewScene,
+    programScene,
+    settings,
+    projectorConfig,
+  });
+  projectorRefsRef.current = {
+    scenes,
+    previewScene,
+    programScene,
+    settings,
+    projectorConfig,
+  };
+
+  useEffect(() => {
+    if (!projectorConfig.active) {
+      if (projectorWsRef.current) {
+        try {
+          projectorWsRef.current.send(
+            JSON.stringify({ type: 'projector:stop' })
+          );
+          projectorWsRef.current.close();
+        } catch {
+          // ignore
+        }
+        projectorWsRef.current = null;
+      }
+      if (projectorBcRef.current) {
+        try {
+          projectorBcRef.current.postMessage({
+            roomId: projectorConfig.roomId,
+            stopped: true,
+          });
+          projectorBcRef.current.close();
+        } catch {
+          // ignore
+        }
+        projectorBcRef.current = null;
+      }
+      setProjectorWsConnected(false);
+      setProjectorViewers(0);
+      return;
+    }
+
+    let closed = false;
+    try {
+      projectorBcRef.current = new BroadcastChannel('castflow-projector-v1');
+    } catch {
+      projectorBcRef.current = null;
+    }
+
+    const connectWs = () => {
+      if (closed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws/projector`);
+      projectorWsRef.current = ws;
+      ws.onopen = () => {
+        setProjectorWsConnected(true);
+        ws.send(
+          JSON.stringify({
+            type: 'projector:join',
+            role: 'host',
+            roomId: projectorRefsRef.current.projectorConfig.roomId,
+          })
+        );
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as {
+            type?: string;
+            count?: number;
+            viewers?: number;
+          };
+          if (msg.type === 'projector:viewers' && typeof msg.count === 'number') {
+            setProjectorViewers(msg.count);
+          } else if (
+            msg.type === 'projector:host-ready' &&
+            typeof msg.viewers === 'number'
+          ) {
+            setProjectorViewers(msg.viewers);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      ws.onclose = () => {
+        setProjectorWsConnected(false);
+        if (!closed) {
+          window.setTimeout(connectWs, 2500);
+        }
+      };
+      ws.onerror = () => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      };
+    };
+    connectWs();
+
+    if (!projectorOffscreenRef.current) {
+      projectorOffscreenRef.current = document.createElement('canvas');
+    }
+    if (!projectorScaleCanvasRef.current) {
+      projectorScaleCanvasRef.current = document.createElement('canvas');
+    }
+
+    const intervalMs = Math.max(66, Math.round(1000 / projectorConfig.fps));
+    const timer = window.setInterval(() => {
+      const {
+        scenes: scList,
+        previewScene: prevSc,
+        programScene: progSc,
+        settings: cfg,
+        projectorConfig: pCfg,
+      } = projectorRefsRef.current;
+
+      const dims = getCanvasDimensions(cfg.aspectRatio, cfg.resolution);
+      const maxW = 960;
+      const scale = dims.width > maxW ? maxW / dims.width : 1;
+      const outW = Math.max(2, Math.round(dims.width * scale));
+      const outH = Math.max(2, Math.round(dims.height * scale));
+
+      let label = 'Direct · Programme';
+      let srcCanvas: HTMLCanvasElement | null = null;
+      if (pCfg.target === 'program' && programCanvasRef.current) {
+        srcCanvas = programCanvasRef.current;
+        label = `Direct · ${progSc.name}`;
+      } else {
+        const chosen =
+          pCfg.target === 'preview'
+            ? prevSc
+            : scList.find((s) => s.id === pCfg.target) || progSc;
+        label =
+          pCfg.target === 'preview'
+            ? `Aperçu · ${chosen.name}`
+            : `Scène · ${chosen.name}`;
+        const off = projectorOffscreenRef.current!;
+        if (off.width !== outW || off.height !== outH) {
+          off.width = outW;
+          off.height = outH;
+        }
+        const ctx = off.getContext('2d');
+        if (ctx) {
+          renderSceneToCanvas(
+            ctx,
+            chosen,
+            outW,
+            outH,
+            mediaRef.current,
+            performance.now(),
+            programActivatedAtRef.current,
+            {
+              allScenes: scList,
+              disableChromaKey: cfg.performanceLimits?.disableChromaKey,
+              chromaScale: cfg.performanceLimits?.chromaScale,
+            }
+          );
+          srcCanvas = off;
+        }
+      }
+
+      if (!srcCanvas || srcCanvas.width === 0 || srcCanvas.height === 0) return;
+      const scaleCanvas = projectorScaleCanvasRef.current!;
+      if (scaleCanvas.width !== outW || scaleCanvas.height !== outH) {
+        scaleCanvas.width = outW;
+        scaleCanvas.height = outH;
+      }
+      const sCtx = scaleCanvas.getContext('2d');
+      if (!sCtx) return;
+      sCtx.drawImage(srcCanvas, 0, 0, outW, outH);
+
+      let frame = '';
+      try {
+        frame = scaleCanvas.toDataURL('image/jpeg', pCfg.quality);
+      } catch {
+        return;
+      }
+      const meta = {
+        label,
+        width: outW,
+        height: outH,
+        viewTarget: pCfg.target,
+      };
+      try {
+        projectorBcRef.current?.postMessage({
+          roomId: pCfg.roomId,
+          frame,
+          meta,
+        });
+      } catch {
+        // ignore
+      }
+      const ws = projectorWsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 1_000_000) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: 'projector:frame',
+              frame,
+              meta,
+            })
+          );
+        } catch {
+          // ignore
+        }
+      }
+    }, intervalMs);
+
+    return () => {
+      closed = true;
+      window.clearInterval(timer);
+    };
+  }, [projectorConfig.active, projectorConfig.fps, projectorConfig.roomId]);
+
+  // Local Fullscreen Projection overlay loop
+  useEffect(() => {
+    if (!localFullscreenTarget) return;
+    if (localFsOverlayRef.current?.requestFullscreen) {
+      localFsOverlayRef.current.requestFullscreen().catch(() => {});
+    }
+    let rafId = 0;
+    const draw = (now: number) => {
+      const canvas = localFsCanvasRef.current;
+      if (canvas) {
+        const {
+          scenes: scList,
+          previewScene: prevSc,
+          programScene: progSc,
+          settings: cfg,
+        } = projectorRefsRef.current;
+        const dims = getCanvasDimensions(cfg.aspectRatio, cfg.resolution);
+        if (canvas.width !== dims.width || canvas.height !== dims.height) {
+          canvas.width = dims.width;
+          canvas.height = dims.height;
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          if (localFullscreenTarget === 'program' && programCanvasRef.current) {
+            ctx.drawImage(
+              programCanvasRef.current,
+              0,
+              0,
+              dims.width,
+              dims.height
+            );
+          } else {
+            const targetScene =
+              localFullscreenTarget === 'preview'
+                ? prevSc
+                : scList.find((s) => s.id === localFullscreenTarget) || progSc;
+            renderSceneToCanvas(
+              ctx,
+              targetScene,
+              dims.width,
+              dims.height,
+              mediaRef.current,
+              now,
+              programActivatedAtRef.current,
+              {
+                allScenes: scList,
+                disableChromaKey: cfg.performanceLimits?.disableChromaKey,
+                chromaScale: cfg.performanceLimits?.chromaScale,
+              }
+            );
+          }
+        }
+      }
+      rafId = requestAnimationFrame(draw);
+    };
+    rafId = requestAnimationFrame(draw);
+
+    const onFsKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLocalFullscreenTarget(null);
+    };
+    const onFsChange = () => {
+      if (!document.fullscreenElement) setLocalFullscreenTarget(null);
+    };
+    window.addEventListener('keydown', onFsKey);
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener('keydown', onFsKey);
+      document.removeEventListener('fullscreenchange', onFsChange);
+    };
+  }, [localFullscreenTarget]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
       if (
@@ -2799,6 +3447,28 @@ export default function App() {
       ) {
         return;
       }
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          handleRedo();
+        } else {
+          handleUndo();
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        setShowProject(true);
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (
         showSettings ||
         showDestinations ||
@@ -2812,17 +3482,17 @@ export default function App() {
         showFeedback ||
         showProject ||
         showLayout ||
+        showVirtualSets ||
+        showHistory ||
+        showPerformance ||
+        showProjector ||
         showLicense ||
+        !!pendingSceneLeave ||
+        !!localFullscreenTarget ||
         !!sourceModalState ||
         !!activeFilterChannelId ||
         !!renamingSceneId
       ) {
-        return;
-      }
-
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        setShowProject(true);
         return;
       }
 
@@ -2863,27 +3533,62 @@ export default function App() {
     showFeedback,
     showProject,
     showLayout,
+    showVirtualSets,
+    showHistory,
+    showPerformance,
+    showProjector,
     showLicense,
-    showMultiview,
+    pendingSceneLeave,
+    localFullscreenTarget,
     sourceModalState,
     activeFilterChannelId,
     renamingSceneId,
+    handleUndo,
+    handleRedo,
   ]);
 
   // Reusable dock sub-panels (shared cleanly between Desktop Dock and Mobile Tabs)
   const renderScenesPanel = () => (
     <div className="flex h-full flex-col">
-      <div className="flex items-center justify-between border-b border-[#232830] px-3 py-2 shrink-0">
+      <div className="flex items-center justify-between border-b border-[#232830] px-3 py-2 shrink-0 gap-1">
         <span className="text-xs font-semibold text-[#CBD5E1]">Scènes</span>
-        <button
-          type="button"
-          onClick={handleAddScene}
-          className="flex h-7 w-7 items-center justify-center rounded-md text-[#94A3B8] hover:bg-[#232830] hover:text-white"
-          title="Nouvelle scène"
-          aria-label="Nouvelle scène"
-        >
-          <Plus className="h-4 w-4" />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() =>
+              setSettings((prev) => ({
+                ...prev,
+                lockSceneSwitch: !(prev.lockSceneSwitch ?? true),
+              }))
+            }
+            className={`flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
+              settings.lockSceneSwitch ?? true
+                ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                : 'border-transparent text-[#64748B] hover:bg-[#232830] hover:text-white'
+            }`}
+            title={
+              settings.lockSceneSwitch ?? true
+                ? 'Protection active : votre confirmation est demandée avant de quitter une scène'
+                : 'Protection désactivée : clic pour exiger une confirmation avant de quitter une scène'
+            }
+            aria-label="Basculer le verrouillage de changement de scène"
+          >
+            {settings.lockSceneSwitch ?? true ? (
+              <ShieldCheck className="h-3.5 w-3.5" />
+            ) : (
+              <Unlock className="h-3.5 w-3.5" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={handleAddScene}
+            className="flex h-7 w-7 items-center justify-center rounded-md text-[#94A3B8] hover:bg-[#232830] hover:text-white"
+            title="Nouvelle scène"
+            aria-label="Nouvelle scène"
+          >
+            <Plus className="h-4 w-4" />
+          </button>
+        </div>
       </div>
       <div className="flex-1 overflow-y-auto p-1.5 space-y-1">
         {scenes.map((sc, idx) => {
@@ -2959,6 +3664,30 @@ export default function App() {
                       PGM
                     </span>
                   )}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleToggleSceneLock(sc.id);
+                    }}
+                    className={`h-6 w-6 items-center justify-center rounded ${
+                      sc.locked
+                        ? 'flex text-amber-300 hover:bg-amber-500/20'
+                        : 'flex lg:hidden text-[#64748B] hover:bg-[#2A313C] hover:text-white lg:group-hover:flex'
+                    }`}
+                    title={
+                      sc.locked
+                        ? 'Scène protégée (cliquez pour déverrouiller)'
+                        : 'Protéger cette scène'
+                    }
+                    aria-label="Protéger cette scène"
+                  >
+                    {sc.locked ? (
+                      <Lock className="h-3 w-3" />
+                    ) : (
+                      <Unlock className="h-3 w-3" />
+                    )}
+                  </button>
                   <button
                     type="button"
                     onClick={(e) => {
@@ -3265,7 +3994,15 @@ export default function App() {
                     {src.type === 'presentation' && (
                       <Presentation className="h-3 w-3 shrink-0 text-amber-400" />
                     )}
+                    {src.type === 'scene' && (
+                      <Layers className="h-3 w-3 shrink-0 text-[#93C5FD]" />
+                    )}
                     <span className="truncate">{src.name}</span>
+                    {src.chromaKey?.enabled && (
+                      <span className="shrink-0 font-mono text-[9px] text-[#4ADE80]">
+                        Incrust.
+                      </span>
+                    )}
                   </span>
                   <div className="flex items-center gap-0.5 shrink-0">
                     {(src.type === 'audio' || src.type === 'video') &&
@@ -4366,6 +5103,22 @@ export default function App() {
           action: () => setShowMultiview(true),
         },
         {
+          label: 'Plateaux virtuels',
+          action: () => setShowVirtualSets(true),
+        },
+        {
+          label: `Projecteur${projectorConfig.active ? ' (Actif)' : ''}`,
+          action: () => setShowProjector(true),
+        },
+        {
+          label: `CPU/GPU · ${perfStats.cpuPct}% / ${perfStats.gpuPct}%`,
+          action: () => setShowPerformance(true),
+        },
+        {
+          label: 'Historique (Retour)',
+          action: () => setShowHistory(true),
+        },
+        {
           label: 'Modèles & titres',
           action: () => setShowTemplates(true),
         },
@@ -4432,8 +5185,10 @@ export default function App() {
           setSettings((prev) => ({ ...prev, transitionType }))
         }
         onTBarScrub={handleTBarScrub}
-        onTBarRelease={handleTBarRelease}
+        onTBarRelease={(p) => handleTBarRelease(p)}
         onFpsSample={setMeasuredFps}
+        onPerfSample={setPerfStats}
+        allScenes={scenes}
         mediaRef={mediaRef}
         programCanvasRef={programCanvasRef}
         transitionRef={transitionRef}
@@ -4665,6 +5420,25 @@ export default function App() {
                 className="hover:text-white transition-colors whitespace-nowrap shrink-0"
               >
                 Chaînes{followedChannels.length > 0 ? ` (${followedChannels.length})` : ''}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowVirtualSets(true)}
+                className="hover:text-white transition-colors whitespace-nowrap shrink-0"
+              >
+                Plateaux
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowProjector(true)}
+                className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1 ${
+                  projectorConfig.active ? 'text-[#4ADE80]' : ''
+                }`}
+              >
+                {projectorConfig.active && (
+                  <span className="h-2 w-2 rounded-full bg-[#22C55E] animate-pulse" />
+                )}
+                <span>Projecteur</span>
               </button>
               <button
                 type="button"
@@ -5223,6 +5997,120 @@ export default function App() {
         {mobileTab === 'controls' && renderControlsPanel()}
       </section>
 
+      {/* OBS-style Compact Status Bar (CPU/GPU, Auto-save + Undo/Redo, Scene Lock, Virtual Sets, Projector) */}
+      <footer className="hidden sm:flex h-7 shrink-0 items-center justify-between gap-2 border-t border-[#232830] bg-[#0D0F12] px-3 text-[11px] text-[#94A3B8]">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={() => setShowPerformance(true)}
+            className="flex items-center gap-2 font-mono tabular-nums hover:text-white transition-colors whitespace-nowrap"
+            title="Voir l’utilisation processeur/GPU et configurer les limites"
+          >
+            <Activity
+              className={`h-3 w-3 ${
+                perfStats.cpuPct >= 80 || perfStats.gpuPct >= 80
+                  ? 'text-[#F87171]'
+                  : perfStats.cpuPct >= 55 || perfStats.gpuPct >= 55
+                    ? 'text-amber-400'
+                    : 'text-[#4ADE80]'
+              }`}
+            />
+            <span>CPU {perfStats.cpuPct}%</span>
+            <span className="text-[#475569]">·</span>
+            <span>GPU~ {perfStats.gpuPct}%</span>
+            <span className="text-[#475569]">·</span>
+            <span>{measuredFps} IPS</span>
+            <span className="hidden lg:inline text-[#475569]">·</span>
+            <span className="hidden lg:inline">{perfStats.renderMs.toFixed(1)} ms</span>
+            {settings.performanceLimits?.ecoMode && (
+              <span className="rounded bg-[#16A34A]/20 px-1 text-[9px] font-semibold text-[#4ADE80]">
+                Éco
+              </span>
+            )}
+          </button>
+
+          <span className="hidden md:inline text-[#262B34]">|</span>
+
+          <div className="hidden md:flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleUndo}
+              disabled={!canUndo}
+              className="flex h-5 items-center gap-1 rounded px-1.5 text-[10px] hover:bg-[#1A1E24] hover:text-white disabled:opacity-35"
+              title="Revenir à la configuration précédente (Ctrl+Z)"
+            >
+              <Undo2 className="h-3 w-3" />
+              <span>Retour</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleRedo}
+              disabled={!canRedo}
+              className="flex h-5 items-center gap-1 rounded px-1.5 text-[10px] hover:bg-[#1A1E24] hover:text-white disabled:opacity-35"
+              title="Rétablir (Ctrl+Y)"
+            >
+              <Redo2 className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowHistory(true)}
+              className="flex h-5 items-center gap-1 rounded px-1.5 font-mono text-[10px] tabular-nums hover:bg-[#1A1E24] hover:text-white whitespace-nowrap"
+              title="Ouvrir l’historique de sauvegarde automatique"
+            >
+              <History className="h-3 w-3 text-[#60A5FA]" />
+              <span>
+                {lastAutoSavedAt
+                  ? `Sauvé ${formatSavedTime(lastAutoSavedAt)}`
+                  : 'Auto-sauve'}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowVirtualSets(true)}
+            className="hidden lg:flex h-5 items-center gap-1 rounded px-1.5 text-[10px] hover:bg-[#1A1E24] hover:text-white whitespace-nowrap"
+          >
+            <MonitorPlay className="h-3 w-3 text-[#60A5FA]" />
+            <span>Plateaux</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowProjector(true)}
+            className={`flex h-5 items-center gap-1 rounded px-1.5 text-[10px] hover:bg-[#1A1E24] whitespace-nowrap ${
+              projectorConfig.active ? 'text-[#4ADE80]' : 'hover:text-white'
+            }`}
+          >
+            <Tv className="h-3 w-3" />
+            <span>
+              {projectorConfig.active
+                ? `Projection${projectorViewers > 0 ? ` (${projectorViewers})` : ''}`
+                : 'Projecteur'}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              setSettings((prev) => ({
+                ...prev,
+                lockSceneSwitch: !(prev.lockSceneSwitch ?? true),
+              }))
+            }
+            className={`hidden md:flex h-5 items-center gap-1 rounded px-1.5 text-[10px] whitespace-nowrap ${
+              settings.lockSceneSwitch ?? true
+                ? 'text-amber-300'
+                : 'text-[#64748B] hover:text-white'
+            }`}
+            title="Protection des changements de scène"
+          >
+            <ShieldCheck className="h-3 w-3" />
+            <span>{settings.lockSceneSwitch ?? true ? 'Verrou actif' : 'Verrou off'}</span>
+          </button>
+        </div>
+      </footer>
+
       {/* MOBILE BOTTOM TAB BAR (Thumb Zone Ergonomics, >= 44px targets) */}
       <nav
         className="pb-safe grid h-16 shrink-0 grid-cols-5 items-center border-t border-[#232830] bg-[#13161B]/95 backdrop-blur-md lg:hidden"
@@ -5313,6 +6201,14 @@ export default function App() {
             setShowSettings(false);
             setShowLayout(true);
           }}
+          onOpenPerformance={() => {
+            setShowSettings(false);
+            setShowPerformance(true);
+          }}
+          onOpenHistory={() => {
+            setShowSettings(false);
+            setShowHistory(true);
+          }}
           onResetStudio={handleResetStudio}
           onClose={() => setShowSettings(false)}
         />
@@ -5395,6 +6291,8 @@ export default function App() {
         <SourceModal
           mode={sourceModalState.mode}
           initialSource={sourceModalState.source}
+          scenes={scenes}
+          currentSceneId={editableScene.id}
           onSave={handleSaveSourceModal}
           onClose={() => setSourceModalState(null)}
         />
@@ -5509,6 +6407,137 @@ export default function App() {
           onSendToStudio={handleSendChannelToStudio}
           onClose={() => setShowMultiview(false)}
         />
+      )}
+
+      {showVirtualSets && (
+        <VirtualSetsModal
+          onCreateVirtualScene={handleCreateVirtualScene}
+          onApplyBackgroundToPreview={handleApplyBackgroundToPreview}
+          onClose={() => setShowVirtualSets(false)}
+        />
+      )}
+
+      {showHistory && (
+        <HistoryModal
+          entries={historyEntries}
+          currentIndex={historyIndex}
+          lastSavedAt={lastAutoSavedAt}
+          canUndo={canUndo}
+          canRedo={canRedo}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onRestoreEntry={(idx) => {
+            const entry = historyEntries[idx];
+            if (entry) applyHistoryEntry(entry, idx);
+          }}
+          onSaveManualSnapshot={handleSaveManualSnapshot}
+          onClearHistory={handleClearHistory}
+          onClose={() => setShowHistory(false)}
+        />
+      )}
+
+      {showPerformance && (
+        <PerformanceModal
+          stats={perfStats}
+          settings={settings}
+          onUpdateLimits={handleUpdatePerformanceLimits}
+          onUpdateSettings={(patch) =>
+            setSettings((prev) => ({ ...prev, ...patch }))
+          }
+          onClose={() => setShowPerformance(false)}
+        />
+      )}
+
+      {showProjector && (
+        <ProjectorModal
+          scenes={scenes}
+          config={projectorConfig}
+          viewersCount={projectorViewers}
+          connected={projectorWsConnected}
+          onChangeConfig={(patch) =>
+            setProjectorConfig((prev) => ({ ...prev, ...patch }))
+          }
+          onEnterLocalFullscreen={(target) => {
+            setShowProjector(false);
+            setLocalFullscreenTarget(target);
+          }}
+          onClose={() => setShowProjector(false)}
+        />
+      )}
+
+      {/* Scene leave confirmation dialog (requires explicit user intervention) */}
+      {pendingSceneLeave && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-xl border border-[#2C333F] bg-[#13161B] p-5 text-[#F1F5F9] shadow-2xl">
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-amber-300">
+                <ShieldCheck className="h-5 w-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="font-[Manrope] text-sm font-semibold text-white">
+                  {pendingSceneLeave.kind === 'delete'
+                    ? `Supprimer la scène « ${pendingSceneLeave.fromName} » ?`
+                    : `Quitter la scène « ${pendingSceneLeave.fromName} » ?`}
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-[#94A3B8]">
+                  {pendingSceneLeave.kind === 'preview'
+                    ? `Vous êtes sur le point de quitter l’aperçu actuel pour charger « ${pendingSceneLeave.targetName} ». Confirmez pour continuer.`
+                    : pendingSceneLeave.kind === 'delete'
+                      ? 'Cette scène est protégée. Confirmez pour la supprimer définitivement.'
+                      : `Le direct affiche actuellement « ${pendingSceneLeave.fromName} ». Confirmez la transition vers « ${pendingSceneLeave.targetName} ».`}
+                </p>
+              </div>
+            </div>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingSceneLeave(null)}
+                className="min-h-[38px] rounded-lg border border-[#2C333F] bg-[#1A1E24] px-4 text-xs font-medium text-[#CBD5E1] hover:text-white"
+              >
+                Rester sur cette scène
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmSceneLeave}
+                className={`min-h-[38px] rounded-lg px-4 text-xs font-semibold text-white ${
+                  pendingSceneLeave.kind === 'delete'
+                    ? 'bg-[#E53935] hover:bg-[#DC2626]'
+                    : 'bg-[#3B82F6] hover:bg-[#2563EB]'
+                }`}
+              >
+                {pendingSceneLeave.kind === 'delete'
+                  ? 'Confirmer la suppression'
+                  : 'Confirmer le changement'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Local Fullscreen Projection Overlay */}
+      {localFullscreenTarget && (
+        <div
+          ref={localFsOverlayRef}
+          className="fixed inset-0 z-[80] flex flex-col items-center justify-center bg-black"
+        >
+          <canvas
+            ref={localFsCanvasRef}
+            className="h-full w-full object-contain"
+          />
+          <button
+            type="button"
+            onClick={() => {
+              if (document.fullscreenElement) {
+                document.exitFullscreen().catch(() => {});
+              }
+              setLocalFullscreenTarget(null);
+            }}
+            className="fixed right-4 top-4 flex items-center gap-1.5 rounded-lg border border-white/20 bg-black/70 px-3 py-1.5 text-xs font-medium text-white backdrop-blur hover:bg-black"
+          >
+            <X className="h-3.5 w-3.5" />
+            <span>Quitter la projection (Échap)</span>
+          </button>
+        </div>
       )}
 
       <OfflineIndicator />

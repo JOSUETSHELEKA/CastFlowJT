@@ -14,6 +14,7 @@ import {
   RefreshCw,
   RotateCw,
   Smartphone,
+  Sparkles,
   Type,
   Upload,
   Users,
@@ -37,8 +38,10 @@ import {
   TEXT_TEMPLATES,
 } from '../data/textTemplates';
 import {
+  ChromaKeySettings,
   MaskShape,
   PresentationSlide,
+  Scene,
   SceneSource,
   SourceFitMode,
   SourceType,
@@ -50,6 +53,8 @@ import {
 interface SourceModalProps {
   mode: 'create' | 'edit';
   initialSource?: SceneSource;
+  scenes?: Scene[];
+  currentSceneId?: string;
   onSave: (source: SceneSource) => void;
   onClose: () => void;
 }
@@ -95,6 +100,12 @@ const SOURCE_TYPES: {
     label: 'Image / Logo',
     desc: 'Overlay PNG, JPG ou fond',
     icon: ImageIcon,
+  },
+  {
+    type: 'scene',
+    label: 'Scène imbriquée',
+    desc: 'Intégrer une autre scène dans celle-ci',
+    icon: Layers,
   },
   {
     type: 'video',
@@ -143,6 +154,8 @@ const SOURCE_TYPES: {
 export const SourceModal: React.FC<SourceModalProps> = ({
   mode,
   initialSource,
+  scenes = [],
+  currentSceneId,
   onSave,
   onClose,
 }) => {
@@ -268,6 +281,20 @@ export const SourceModal: React.FC<SourceModalProps> = ({
   );
   const [templateId, setTemplateId] = useState<string | undefined>(
     initialSource?.templateId
+  );
+  const selectableScenes = scenes.filter((sc) => sc.id !== currentSceneId);
+  const [nestedSceneId, setNestedSceneId] = useState<string>(
+    initialSource?.nestedSceneId || selectableScenes[0]?.id || ''
+  );
+  const [chromaKey, setChromaKey] = useState<ChromaKeySettings>(
+    initialSource?.chromaKey || {
+      enabled: false,
+      mode: 'chroma',
+      color: '#00C853',
+      similarity: 0.36,
+      smoothness: 0.14,
+      spill: 0.35,
+    }
   );
 
   const handleSelectType = (next: SourceType) => {
@@ -410,7 +437,8 @@ export const SourceModal: React.FC<SourceModalProps> = ({
                   type === 'streamLink' ||
                   type === 'phoneCam' ||
                   type === 'video' ||
-                  type === 'presentation'
+                  type === 'presentation' ||
+                  type === 'scene'
                 ? { x: 0.05, y: 0.08, width: 0.9, height: 0.8 }
                 : type === 'audio'
                   ? { x: 0, y: 0, width: 0.1, height: 0.1 }
@@ -468,6 +496,9 @@ export const SourceModal: React.FC<SourceModalProps> = ({
       animation,
       animationSpeed,
       templateId,
+      nestedSceneId:
+        type === 'scene' ? nestedSceneId || selectableScenes[0]?.id : undefined,
+      chromaKey: supportsChromaKey ? chromaKey : undefined,
       animationTrigger: triggerReplay
         ? performance.now()
         : (initialSource?.animationTrigger ?? performance.now()),
@@ -492,6 +523,15 @@ export const SourceModal: React.FC<SourceModalProps> = ({
   };
 
   const isTextLike = type === 'text' || type === 'lowerThird';
+  const supportsChromaKey =
+    type === 'camera' ||
+    type === 'phoneCam' ||
+    type === 'guest' ||
+    type === 'video' ||
+    type === 'screen' ||
+    type === 'streamLink' ||
+    type === 'image' ||
+    type === 'scene';
   const relevantTemplates = TEXT_TEMPLATES.filter((t) =>
     mode === 'create' ? true : t.sourceType === type
   );
@@ -869,6 +909,51 @@ export const SourceModal: React.FC<SourceModalProps> = ({
                     className="mx-auto max-h-32 rounded object-contain"
                   />
                 </div>
+              )}
+            </div>
+          )}
+
+          {type === 'scene' && (
+            <div className="space-y-2.5 rounded-lg border border-[#232830] bg-[#181C22] p-3.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                <Layers className="h-3.5 w-3.5 text-[#60A5FA]" />
+                <span>Scène à imbriquer</span>
+              </div>
+              {selectableScenes.length === 0 ? (
+                <p className="text-[11px] text-[#94A3B8]">
+                  Créez au moins une autre scène pour pouvoir l’imbriquer ici.
+                </p>
+              ) : (
+                <>
+                  <select
+                    value={nestedSceneId}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setNestedSceneId(nextId);
+                      const target = selectableScenes.find(
+                        (sc) => sc.id === nextId
+                      );
+                      if (
+                        target &&
+                        mode === 'create' &&
+                        (!name || name === 'Scène imbriquée')
+                      ) {
+                        setName(`Scène · ${target.name}`);
+                      }
+                    }}
+                    className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-2.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+                  >
+                    {selectableScenes.map((sc) => (
+                      <option key={sc.id} value={sc.id}>
+                        {sc.name} ({sc.sources.length} source
+                        {sc.sources.length > 1 ? 's' : ''})
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-[#94A3B8]">
+                    La scène sélectionnée est rendue en direct comme une source classique : vous pouvez la déplacer, la redimensionner, lui appliquer un masque ou une incrustation.
+                  </p>
+                </>
               )}
             </div>
           )}
@@ -1358,7 +1443,8 @@ export const SourceModal: React.FC<SourceModalProps> = ({
               type === 'screen' ||
               type === 'guest' ||
               type === 'streamLink' ||
-              type === 'image') && (
+              type === 'image' ||
+              type === 'scene') && (
               <div className="sm:col-span-2">
                 <label className="mb-1.5 block text-xs font-medium text-[#CBD5E1]">
                   Ajustement au format de l’écran
@@ -1439,6 +1525,203 @@ export const SourceModal: React.FC<SourceModalProps> = ({
               />
             </div>
           </div>
+
+          {supportsChromaKey && (
+            <div className="space-y-3 rounded-lg border border-[#232830] bg-[#181C22] p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="h-3.5 w-3.5 text-[#4ADE80]" />
+                  <span className="text-xs font-semibold text-white">
+                    Incrustation (Fond vert / bleu / luma)
+                  </span>
+                </div>
+                <span className="text-[11px] font-medium text-[#94A3B8]">
+                  {chromaKey.enabled
+                    ? chromaKey.mode === 'luma'
+                      ? 'Luma actif'
+                      : 'Chroma actif'
+                    : 'Désactivée'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setChromaKey((prev) => ({ ...prev, enabled: false }))
+                  }
+                  className={`min-h-[34px] rounded-md border text-[11px] font-medium transition-colors ${
+                    !chromaKey.enabled
+                      ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                      : 'border-[#262B34] bg-[#13161B] text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Désactivé
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setChromaKey({
+                      enabled: true,
+                      mode: 'chroma',
+                      color: '#00C853',
+                      similarity: 0.36,
+                      smoothness: 0.14,
+                      spill: 0.35,
+                    })
+                  }
+                  className={`min-h-[34px] rounded-md border text-[11px] font-medium transition-colors ${
+                    chromaKey.enabled &&
+                    chromaKey.mode === 'chroma' &&
+                    chromaKey.color.toLowerCase() === '#00c853'
+                      ? 'border-[#22C55E] bg-[#22C55E]/20 text-[#86EFAC]'
+                      : 'border-[#262B34] bg-[#13161B] text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Fond vert
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setChromaKey({
+                      enabled: true,
+                      mode: 'chroma',
+                      color: '#0047FF',
+                      similarity: 0.36,
+                      smoothness: 0.14,
+                      spill: 0.35,
+                    })
+                  }
+                  className={`min-h-[34px] rounded-md border text-[11px] font-medium transition-colors ${
+                    chromaKey.enabled &&
+                    chromaKey.mode === 'chroma' &&
+                    chromaKey.color.toLowerCase() === '#0047ff'
+                      ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-[#93C5FD]'
+                      : 'border-[#262B34] bg-[#13161B] text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Fond bleu
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setChromaKey({
+                      enabled: true,
+                      mode: 'luma',
+                      color: '#000000',
+                      similarity: 0.18,
+                      smoothness: 0.1,
+                      spill: 0,
+                    })
+                  }
+                  className={`min-h-[34px] rounded-md border text-[11px] font-medium transition-colors ${
+                    chromaKey.enabled && chromaKey.mode === 'luma'
+                      ? 'border-[#CBD5E1] bg-[#2C333F] text-white'
+                      : 'border-[#262B34] bg-[#13161B] text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Noir luma
+                </button>
+              </div>
+
+              {chromaKey.enabled && (
+                <div className="space-y-3 pt-1">
+                  {chromaKey.mode === 'chroma' && (
+                    <div className="flex items-center justify-between gap-3">
+                      <label className="text-xs text-[#CBD5E1]">
+                        Couleur clé à supprimer
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-[11px] text-[#94A3B8]">
+                          {chromaKey.color.toUpperCase()}
+                        </span>
+                        <input
+                          type="color"
+                          value={chromaKey.color}
+                          onChange={(e) =>
+                            setChromaKey((prev) => ({
+                              ...prev,
+                              color: e.target.value,
+                            }))
+                          }
+                          className="h-7 w-11 cursor-pointer rounded border border-[#2C333F] bg-transparent"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                    <div>
+                      <div className="mb-1 flex justify-between text-[11px] text-[#94A3B8]">
+                        <span>Similarité</span>
+                        <span className="font-mono tabular-nums text-[#E2E8F0]">
+                          {Math.round(chromaKey.similarity * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.05}
+                        max={0.85}
+                        step={0.01}
+                        value={chromaKey.similarity}
+                        onChange={(e) =>
+                          setChromaKey((prev) => ({
+                            ...prev,
+                            similarity: parseFloat(e.target.value),
+                          }))
+                        }
+                        className="studio-slider studio-slider-accent w-full"
+                      />
+                    </div>
+                    <div>
+                      <div className="mb-1 flex justify-between text-[11px] text-[#94A3B8]">
+                        <span>Douceur bord</span>
+                        <span className="font-mono tabular-nums text-[#E2E8F0]">
+                          {Math.round(chromaKey.smoothness * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.01}
+                        max={0.4}
+                        step={0.01}
+                        value={chromaKey.smoothness}
+                        onChange={(e) =>
+                          setChromaKey((prev) => ({
+                            ...prev,
+                            smoothness: parseFloat(e.target.value),
+                          }))
+                        }
+                        className="studio-slider w-full"
+                      />
+                    </div>
+                    <div>
+                      <div className="mb-1 flex justify-between text-[11px] text-[#94A3B8]">
+                        <span>Anti-débord.</span>
+                        <span className="font-mono tabular-nums text-[#E2E8F0]">
+                          {Math.round(chromaKey.spill * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={chromaKey.spill}
+                        onChange={(e) =>
+                          setChromaKey((prev) => ({
+                            ...prev,
+                            spill: parseFloat(e.target.value),
+                          }))
+                        }
+                        className="studio-slider w-full"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex items-center justify-between gap-2 border-t border-[#232830] px-5 py-3">

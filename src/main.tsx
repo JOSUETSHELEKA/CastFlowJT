@@ -4,6 +4,7 @@ import App from './App.tsx';
 import { DuplexGuestView } from './components/DuplexGuestView.tsx';
 import { MultiviewWall } from './components/MultiviewWall.tsx';
 import { PhoneCameraView } from './components/PhoneCameraView.tsx';
+import { ProjectorView } from './components/ProjectorView.tsx';
 import { PublicChatView } from './components/PublicChatView.tsx';
 import { FollowedChannel } from './types/studio.ts';
 import './index.css';
@@ -93,9 +94,25 @@ function readRoomParam(key: string): string | null {
   return null;
 }
 
+function readRawParam(key: string): string | null {
+  const fromSearch = new URLSearchParams(window.location.search).get(key);
+  if (fromSearch) return fromSearch;
+  if (window.location.hash.includes(`${key}=`)) {
+    const rawHash = window.location.hash.replace(/^#\/?\??/, '');
+    return new URLSearchParams(rawHash).get(key);
+  }
+  return null;
+}
+
 function Root() {
   const [guestRoomId] = useState<string | null>(() => readRoomParam('duplex'));
   const [camRoomId] = useState<string | null>(() => readRoomParam('cam'));
+  const [projectorRoomId] = useState<string | null>(() =>
+    readRoomParam('projector')
+  );
+  const [projectorView] = useState<string>(
+    () => readRawParam('view') || 'program'
+  );
   const [chatRoomId, setChatRoomId] = useState<string | null>(() =>
     readRoomParam('chat')
   );
@@ -108,10 +125,12 @@ function Root() {
       document.title = 'CastFlowJT Cam — Caméra mobile';
     } else if (guestRoomId) {
       document.title = 'CastFlowJT Duplex — Invité';
+    } else if (projectorRoomId) {
+      document.title = 'CastFlowJT Projecteur — Écran externe';
     } else if (chatRoomId) {
       document.title = 'CastFlowJT Chat en direct';
     }
-  }, [camRoomId, guestRoomId, chatRoomId]);
+  }, [camRoomId, guestRoomId, projectorRoomId, chatRoomId]);
 
   if (chatRoomId) {
     return (
@@ -135,6 +154,11 @@ function Root() {
   if (guestRoomId) {
     // Strictly isolated duplex guest view: NEVER fall back to the full studio <App />
     return <DuplexGuestView roomId={guestRoomId} />;
+  }
+
+  if (projectorRoomId) {
+    // Strictly isolated projector view: NEVER fall back to the full studio <App />
+    return <ProjectorView roomId={projectorRoomId} viewTarget={projectorView} />;
   }
 
   if (isMultiview) {

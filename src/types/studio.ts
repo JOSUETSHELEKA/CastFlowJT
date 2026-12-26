@@ -15,10 +15,20 @@ export type SourceType =
   | 'audio'
   | 'presentation'
   | 'image'
+  | 'scene'
   | 'text'
   | 'lowerThird'
   | 'clock'
   | 'color';
+
+export interface ChromaKeySettings {
+  enabled: boolean;
+  mode: 'chroma' | 'luma';
+  color: string; // hex color e.g. '#00FF00' or '#0047FF'
+  similarity: number; // 0..1 (tolerance)
+  smoothness: number; // 0..1 (edge feather)
+  spill: number; // 0..1 (color spill suppression)
+}
 
 export interface PresentationSlide {
   id: string;
@@ -106,6 +116,10 @@ export interface SceneSource {
   animation?: TextAnimationType;
   animationSpeed?: number; // seconds per cycle / entrance duration (0.4 to 10)
   templateId?: string;
+  /** Nested scene ID when type === 'scene' */
+  nestedSceneId?: string;
+  /** Real-time green/blue screen or luma key incrustation */
+  chromaKey?: ChromaKeySettings;
   /** Timestamp bumped to replay entrance animation on demand */
   animationTrigger?: number;
 }
@@ -113,6 +127,7 @@ export interface SceneSource {
 export interface Scene {
   id: string;
   name: string;
+  locked?: boolean;
   sources: SceneSource[];
 }
 
@@ -186,6 +201,29 @@ export interface StreamDestination {
   lastError?: string;
 }
 
+export interface PerformanceLimits {
+  ecoMode: boolean;
+  maxPreviewFps: 60 | 30 | 15 | 10;
+  maxProgramFps: 60 | 30 | 24 | 15;
+  disableChromaKey: boolean;
+  pausePreviewRender: boolean;
+  chromaScale: 1 | 0.75 | 0.5;
+}
+
+export interface PerformanceStats {
+  fps: number;
+  targetFps: number;
+  renderMs: number;
+  cpuPct: number;
+  gpuPct: number;
+  memoryMb: number | null;
+  droppedFrames: number;
+  activeSources: number;
+  activeVideos: number;
+  chromaCount: number;
+  gpuRenderer: string | null;
+}
+
 export interface StudioSettings {
   aspectRatio: AspectRatioMode;
   resolution: '2160p' | '1440p' | '1080p' | '720p' | '480p';
@@ -198,6 +236,10 @@ export interface StudioSettings {
   transitionDurationMs: number;
   showGuides: boolean;
   relayWsUrl: string;
+  /** Require explicit confirmation before leaving the active scene */
+  lockSceneSwitch?: boolean;
+  /** OBS-style resource usage limiters */
+  performanceLimits?: PerformanceLimits;
 }
 
 export interface AudioMeterSnapshot {

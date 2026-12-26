@@ -537,6 +537,15 @@ export const OUTPUT_FORMAT_OPTIONS: Array<{
   { id: 'webm-vp8', label: 'WebM · VP8 / Opus', desc: 'Faible latence universelle' },
 ];
 
+export const DEFAULT_PERFORMANCE_LIMITS: NonNullable<StudioSettings['performanceLimits']> = {
+  ecoMode: false,
+  maxPreviewFps: 30,
+  maxProgramFps: 30,
+  disableChromaKey: false,
+  pausePreviewRender: false,
+  chromaScale: 0.75,
+};
+
 export const DEFAULT_SETTINGS: StudioSettings = {
   aspectRatio: '16:9',
   resolution: '1080p',
@@ -549,6 +558,8 @@ export const DEFAULT_SETTINGS: StudioSettings = {
   transitionDurationMs: 350,
   showGuides: false,
   relayWsUrl: '',
+  lockSceneSwitch: true,
+  performanceLimits: DEFAULT_PERFORMANCE_LIMITS,
 };
 
 export function getCanvasDimensions(

@@ -458,8 +458,140 @@ async function startServer() {
     ws.on('error', leave);
   });
 
+  // Attach WebSocket live projector relay server on /ws/projector
+  interface ProjectorRoomState {
+    host: WebSocket | null;
+    viewers: Set<WebSocket>;
+    lastMeta: Record<string, unknown> | null;
+    lastFrame: string | null;
+  }
+  const projectorRooms = new Map<string, ProjectorRoomState>();
+  const projectorWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 2 * 1024 * 1024,
+  });
+
+  projectorWss.on('connection', (rawWs: WebSocket) => {
+    const ws = rawWs as TaggedSocket;
+    ws.isAlive = true;
+    let joinedRoomId: string | null = null;
+    let clientRole: 'host' | 'viewer' = 'viewer';
+
+    ws.on('pong', () => {
+      ws.isAlive = true;
+    });
+
+    ws.on('message', (data) => {
+      ws.isAlive = true;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(data.toString()) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const type = typeof msg.type === 'string' ? msg.type : '';
+      if (type === 'ping') {
+        sendJson(ws, { type: 'pong', ts: Date.now() });
+        return;
+      }
+      if (type === 'projector:join') {
+        const roomId = sanitizeText(msg.roomId, 32);
+        if (!ROOM_ID_RE.test(roomId)) {
+          sendJson(ws, { type: 'error', message: 'Code de projection invalide.' });
+          return;
+        }
+        clientRole = msg.role === 'host' ? 'host' : 'viewer';
+        joinedRoomId = roomId;
+        let room = projectorRooms.get(roomId);
+        if (!room) {
+          if (projectorRooms.size >= MAX_ROOMS * 2) return;
+          room = { host: null, viewers: new Set(), lastMeta: null, lastFrame: null };
+          projectorRooms.set(roomId, room);
+        }
+        if (clientRole === 'host') {
+          room.host = ws;
+          sendJson(ws, { type: 'projector:host-ready', roomId, viewers: room.viewers.size });
+        } else {
+          room.viewers.add(ws);
+          sendJson(ws, {
+            type: 'projector:viewer-ready',
+            roomId,
+            hostOnline: !!room.host && room.host.readyState === WebSocket.OPEN,
+            meta: room.lastMeta,
+            frame: room.lastFrame,
+          });
+          sendJson(room.host, {
+            type: 'projector:viewers',
+            count: room.viewers.size,
+          });
+        }
+        return;
+      }
+      if (!joinedRoomId) return;
+      const room = projectorRooms.get(joinedRoomId);
+      if (!room) return;
+
+      if (type === 'projector:frame' && clientRole === 'host') {
+        const frame = typeof msg.frame === 'string' ? msg.frame : '';
+        if (!frame || frame.length > 1_800_000) return;
+        room.lastFrame = frame;
+        if (msg.meta && typeof msg.meta === 'object') {
+          room.lastMeta = msg.meta as Record<string, unknown>;
+        }
+        const payload = JSON.stringify({
+          type: 'projector:frame',
+          frame,
+          meta: room.lastMeta,
+          ts: Date.now(),
+        });
+        room.viewers.forEach((v) => {
+          if (v.readyState === WebSocket.OPEN) v.send(payload);
+        });
+        return;
+      }
+      if (type === 'projector:stop' && clientRole === 'host') {
+        room.lastFrame = null;
+        const payload = JSON.stringify({ type: 'projector:stopped' });
+        room.viewers.forEach((v) => {
+          if (v.readyState === WebSocket.OPEN) v.send(payload);
+        });
+      }
+    });
+
+    const leaveProjector = () => {
+      if (!joinedRoomId) return;
+      const room = projectorRooms.get(joinedRoomId);
+      if (!room) return;
+      if (clientRole === 'host' && room.host === ws) {
+        room.host = null;
+        const payload = JSON.stringify({ type: 'projector:stopped' });
+        room.viewers.forEach((v) => {
+          if (v.readyState === WebSocket.OPEN) v.send(payload);
+        });
+      } else {
+        room.viewers.delete(ws);
+        sendJson(room.host, {
+          type: 'projector:viewers',
+          count: room.viewers.size,
+        });
+      }
+      if (!room.host && room.viewers.size === 0) {
+        projectorRooms.delete(joinedRoomId);
+      }
+      joinedRoomId = null;
+    };
+    ws.on('close', leaveProjector);
+    ws.on('error', leaveProjector);
+  });
+
   server.on('upgrade', (request, socket, head) => {
     const urlPath = (request.url || '').split('?')[0];
+    if (urlPath === '/ws/projector') {
+      projectorWss.handleUpgrade(request, socket, head, (ws) => {
+        projectorWss.emit('connection', ws, request);
+      });
+      return;
+    }
     if (urlPath === '/ws/chat') {
       chatWss.handleUpgrade(request, socket, head, (ws) => {
         chatWss.emit('connection', ws, request);
@@ -771,8 +903,60 @@ async function startServer() {
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    // Vite 8 still serves /@vite/client opening a failing ws://...:24678 socket
+    // even with hmr: false / ws: false in middlewareMode. Serve a clean stub
+    // preserving style injection and no-op hot context without any dead WS.
+    app.get('/@vite/client', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(`
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    document.head.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function injectQuery(url, queryToInject) {
+  if (!url.startsWith('.') && !url.startsWith('/')) return url;
+  const [base, hash = ''] = url.split('#');
+  const [pathname, search = ''] = base.split('?');
+  const sep = search ? '&' : '';
+  return pathname + '?' + queryToInject + sep + search + (hash ? '#' + hash : '');
+}
+export function createHotContext() {
+  const noop = () => {};
+  return {
+    data: {},
+    accept: noop,
+    acceptExports: noop,
+    dispose: noop,
+    prune: noop,
+    invalidate: noop,
+    on: noop,
+    off: noop,
+    send: noop,
+  };
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
     });
     app.use(vite.middlewares);
   } else {

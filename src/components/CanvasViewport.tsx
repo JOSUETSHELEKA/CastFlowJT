@@ -2,13 +2,19 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
   Columns2,
+  Lock,
   Rows2,
   Scissors,
+  SlidersHorizontal,
 } from 'lucide-react';
-import { getCanvasDimensions } from '../data/presets';
+import {
+  DEFAULT_PERFORMANCE_LIMITS,
+  getCanvasDimensions,
+} from '../data/presets';
 import { TRANSITION_OPTIONS } from '../data/textTemplates';
 import {
   RenderMediaSources,
+  RenderOptions,
   TransitionState,
   drawEditorOverlays,
   drawScriptureOverlay,
@@ -16,6 +22,7 @@ import {
   renderWithTransition,
 } from '../engine/compositor';
 import {
+  PerformanceStats,
   Scene,
   SceneSource,
   ScriptureOverlayState,
@@ -37,6 +44,8 @@ interface CanvasViewportProps {
   onTBarScrub: (progress: number) => void;
   onTBarRelease: (progress: number) => void;
   onFpsSample: (fps: number) => void;
+  onPerfSample?: (stats: PerformanceStats) => void;
+  allScenes?: Scene[];
   mediaRef: React.MutableRefObject<RenderMediaSources>;
   programCanvasRef: React.MutableRefObject<HTMLCanvasElement | null>;
   transitionRef: React.MutableRefObject<TransitionState | null>;
@@ -66,6 +75,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onTBarScrub,
   onTBarRelease,
   onFpsSample,
+  onPerfSample,
+  allScenes = [],
   mediaRef,
   programCanvasRef,
   transitionRef,
@@ -86,6 +97,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     'auto'
   );
   const [tBarValue, setTBarValue] = useState(0);
+  const [tBarFreeMode, setTBarFreeMode] = useState(false);
   const effectiveLayoutPref = monitorLayoutMode ?? localLayout;
   const handleSetLayoutPref = (next: 'auto' | 'side' | 'stacked') => {
     setLocalLayout(next);
@@ -94,17 +106,21 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
   const previewSceneRef = useRef(previewScene);
   const programSceneRef = useRef(programScene);
+  const allScenesRef = useRef(allScenes);
   const selectedIdRef = useRef(selectedSourceId);
   const settingsRef = useRef(settings);
   const liveScriptureRef = useRef(liveScripture);
   const previewScriptureRef = useRef(previewScripture);
+  const onPerfSampleRef = useRef(onPerfSample);
 
   previewSceneRef.current = previewScene;
   programSceneRef.current = programScene;
+  allScenesRef.current = allScenes;
   selectedIdRef.current = selectedSourceId;
   settingsRef.current = settings;
   liveScriptureRef.current = liveScripture;
   previewScriptureRef.current = previewScripture;
+  onPerfSampleRef.current = onPerfSample;
 
   const dragStateRef = useRef<{
     sourceId: string;
@@ -139,17 +155,62 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     let rafId = 0;
     let frameCount = 0;
     let lastFpsAt = performance.now();
+    let lastProgramAt = 0;
+    let lastPreviewAt = 0;
+    let renderMsAccum = 0;
+    let renderSamples = 0;
+    let droppedFrames = 0;
+
+    // Detect GPU renderer string once safely
+    let gpuRenderer: string | null = null;
+    try {
+      const glCanvas = document.createElement('canvas');
+      const gl =
+        glCanvas.getContext('webgl') ||
+        glCanvas.getContext('experimental-webgl');
+      if (gl && 'getExtension' in gl) {
+        const wgl = gl as WebGLRenderingContext;
+        const dbg = wgl.getExtension('WEBGL_debug_renderer_info');
+        if (dbg) {
+          const r = wgl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+          if (typeof r === 'string' && r.trim()) gpuRenderer = r.trim();
+        }
+      }
+    } catch {
+      gpuRenderer = null;
+    }
 
     const loop = (now: number) => {
       const cfg = settingsRef.current;
+      const limits = cfg.performanceLimits ?? DEFAULT_PERFORMANCE_LIMITS;
+      const targetProgramFps = Math.min(cfg.fps, limits.maxProgramFps);
+      const targetPreviewFps = limits.maxPreviewFps;
+      const programInterval = 1000 / Math.max(1, targetProgramFps);
+      const previewInterval = 1000 / Math.max(1, targetPreviewFps);
+
       const { width: cw, height: ch } = getCanvasDimensions(
         cfg.aspectRatio,
         cfg.resolution
       );
 
-      // Render Program Canvas (single canvas element — always mounted & visible!)
+      const renderOptions: RenderOptions = {
+        allScenes: allScenesRef.current,
+        disableChromaKey: limits.disableChromaKey,
+        chromaScale: limits.chromaScale,
+      };
+
+      let didWork = false;
+      const tStart = performance.now();
+
+      // Render Program Canvas (respecting FPS limiter)
       const progCanvas = programCanvasRef.current;
-      if (progCanvas) {
+      if (
+        progCanvas &&
+        (now - lastProgramAt >= programInterval - 2 ||
+          transitionRef.current !== null)
+      ) {
+        lastProgramAt = now;
+        didWork = true;
         if (progCanvas.width !== cw || progCanvas.height !== ch) {
           progCanvas.width = cw;
           progCanvas.height = ch;
@@ -167,7 +228,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             offscreenARef.current!,
             offscreenBRef.current!,
             now,
-            programActivatedAtRef.current
+            programActivatedAtRef.current,
+            renderOptions
           );
           if (
             !stillAnimating &&
@@ -179,12 +241,18 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           if (liveScriptureRef.current) {
             drawScriptureOverlay(progCtx, liveScriptureRef.current, cw, ch);
           }
-          // Programme canvas is strictly clean live output (no editor handles)
         }
       }
 
-      // Render Preview Canvas (when in Studio Mode)
-      if (cfg.studioMode && previewCanvasRef.current) {
+      // Render Preview Canvas (when in Studio Mode & not paused)
+      if (
+        cfg.studioMode &&
+        !limits.pausePreviewRender &&
+        previewCanvasRef.current &&
+        now - lastPreviewAt >= previewInterval - 2
+      ) {
+        lastPreviewAt = now;
+        didWork = true;
         const prevCanvas = previewCanvasRef.current;
         if (prevCanvas.width !== cw || prevCanvas.height !== ch) {
           prevCanvas.width = cw;
@@ -199,7 +267,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             ch,
             mediaRef.current,
             now,
-            previewActivatedAtRef.current
+            previewActivatedAtRef.current,
+            renderOptions
           );
           if (previewScriptureRef.current) {
             drawScriptureOverlay(prevCtx, previewScriptureRef.current, cw, ch);
@@ -215,10 +284,91 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         }
       }
 
-      frameCount++;
+      if (didWork) {
+        const dt = performance.now() - tStart;
+        renderMsAccum += dt;
+        renderSamples++;
+        frameCount++;
+        if (dt > programInterval * 1.15) {
+          droppedFrames++;
+        }
+      }
+
       if (now - lastFpsAt >= 1000) {
-        onFpsSample(Math.round((frameCount * 1000) / (now - lastFpsAt)));
+        const elapsed = Math.max(1, now - lastFpsAt);
+        const measuredFps = Math.round((frameCount * 1000) / elapsed);
+        onFpsSample(measuredFps);
+
+        if (onPerfSampleRef.current) {
+          const avgRenderMs =
+            renderSamples > 0 ? renderMsAccum / renderSamples : 0;
+          const budgetMs = 1000 / Math.max(1, targetProgramFps);
+          const allVisible = [
+            ...programSceneRef.current.sources.filter((s) => s.visible),
+            ...(cfg.studioMode
+              ? previewSceneRef.current.sources.filter((s) => s.visible)
+              : []),
+          ];
+          const activeVideos = allVisible.filter(
+            (s) =>
+              s.type === 'camera' ||
+              s.type === 'phoneCam' ||
+              s.type === 'guest' ||
+              s.type === 'video' ||
+              s.type === 'screen' ||
+              s.type === 'streamLink'
+          ).length;
+          const chromaCount = limits.disableChromaKey
+            ? 0
+            : allVisible.filter((s) => s.chromaKey?.enabled).length;
+
+          const cpuPct = Math.min(
+            99,
+            Math.max(
+              1,
+              Math.round((avgRenderMs / Math.max(4, budgetMs)) * 82 + activeVideos * 2.5 + chromaCount * 4)
+            )
+          );
+          const pxRatio = (cw * ch) / (1920 * 1080);
+          const gpuPct = Math.min(
+            99,
+            Math.max(
+              2,
+              Math.round(
+                avgRenderMs * 2.2 * Math.max(0.5, pxRatio) +
+                  activeVideos * 4 +
+                  chromaCount * 7 * limits.chromaScale
+              )
+            )
+          );
+          const memPerf = (
+            performance as Performance & {
+              memory?: { usedJSHeapSize?: number };
+            }
+          ).memory;
+          const memoryMb =
+            typeof memPerf?.usedJSHeapSize === 'number'
+              ? Math.round(memPerf.usedJSHeapSize / (1024 * 1024))
+              : null;
+
+          onPerfSampleRef.current({
+            fps: measuredFps,
+            targetFps: targetProgramFps,
+            renderMs: Math.round(avgRenderMs * 10) / 10,
+            cpuPct,
+            gpuPct,
+            memoryMb,
+            droppedFrames,
+            activeSources: allVisible.length,
+            activeVideos,
+            chromaCount,
+            gpuRenderer,
+          });
+        }
+
         frameCount = 0;
+        renderMsAccum = 0;
+        renderSamples = 0;
         lastFpsAt = now;
       }
 
@@ -397,8 +547,11 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               }`}
             >
               <div className="mb-1 flex w-full items-center justify-between gap-2 px-0.5 text-[10px] sm:text-[11px]">
-                <span className="truncate font-medium text-[#4ADE80]">
-                  Aperçu · {previewScene.name}
+                <span className="flex items-center gap-1 truncate font-medium text-[#4ADE80]">
+                  {previewScene.locked && (
+                    <Lock className="h-3 w-3 shrink-0 text-amber-400" />
+                  )}
+                  <span className="truncate">Aperçu · {previewScene.name}</span>
                 </span>
                 <span className="hidden sm:inline font-mono tabular-nums text-[#64748B] shrink-0">
                   {dims.width}×{dims.height}
@@ -419,6 +572,11 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   onPointerCancel={handlePointerUp}
                   className="h-full w-full touch-none cursor-move object-contain"
                 />
+                {settings.performanceLimits?.pausePreviewRender && (
+                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/65 text-xs font-medium text-[#CBD5E1]">
+                    Rendu aperçu en pause (Mode Éco)
+                  </div>
+                )}
               </div>
             </div>
 
@@ -471,10 +629,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 </select>
 
                 {/* Manual T-Bar fader */}
-                <div className="w-full pt-1">
-                  <div className="mb-1 flex items-center justify-between text-[10px] text-[#64748B]">
-                    <span>T-Bar</span>
-                    <span className="font-mono tabular-nums">
+                <div className="w-full pt-1 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] text-[#64748B]">
+                    <span>Glisser</span>
+                    <span className="font-mono tabular-nums text-[#CBD5E1]">
                       {Math.round(tBarValue * 100)}%
                     </span>
                   </div>
@@ -489,17 +647,39 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                       setTBarValue(v);
                       onTBarScrub(v);
                     }}
-                    onMouseUp={() => {
-                      onTBarRelease(tBarValue);
-                      setTBarValue(0);
+                    onPointerUp={() => {
+                      if (!tBarFreeMode) {
+                        onTBarRelease(tBarValue);
+                        setTBarValue(0);
+                      }
                     }}
-                    onTouchEnd={() => {
-                      onTBarRelease(tBarValue);
-                      setTBarValue(0);
-                    }}
-                    className="studio-slider studio-slider-accent w-full"
+                    className="studio-slider studio-slider-accent w-full touch-none"
                     aria-label="Curseur manuel de transition T-Bar"
                   />
+                  <div className="grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setTBarFreeMode(false)}
+                      className={`rounded border px-1 py-0.5 text-[9px] font-medium ${
+                        !tBarFreeMode
+                          ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                          : 'border-[#262B34] bg-[#0D0F12] text-[#64748B]'
+                      }`}
+                    >
+                      Auto-fin
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTBarFreeMode(true)}
+                      className={`rounded border px-1 py-0.5 text-[9px] font-medium ${
+                        tBarFreeMode
+                          ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                          : 'border-[#262B34] bg-[#0D0F12] text-[#64748B]'
+                      }`}
+                    >
+                      Libre
+                    </button>
+                  </div>
                 </div>
               </div>
             )}
@@ -545,9 +725,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             </div>
           </div>
 
-          {/* Compact Studio Mode bar below dual screens (mobile/tablet switcher + layout toggle) */}
-          <div className="flex w-full max-w-[780px] shrink-0 items-center justify-between gap-2 rounded-md border border-[#232830] bg-[#13161B]/90 px-2 py-1 lg:max-w-none lg:w-auto">
-            <div className="flex items-center gap-1.5">
+          {/* Compact Studio Mode bar below dual screens (mobile/tablet switcher + swipe T-Bar + layout toggle) */}
+          <div className="flex w-full max-w-[920px] shrink-0 flex-wrap items-center justify-between gap-2 rounded-md border border-[#232830] bg-[#13161B]/95 px-2.5 py-1.5 lg:max-w-none lg:w-full">
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => handleSetLayoutPref('auto')}
@@ -586,6 +766,61 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 <Rows2 className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Empilé</span>
               </button>
+            </div>
+
+            {/* Universal swipe / drag transition strip (visible on ALL screens!) */}
+            <div className="flex flex-1 min-w-[200px] items-center gap-2 rounded-md border border-[#232830] bg-[#0D0F12] px-2.5 py-1">
+              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 text-[#60A5FA]" />
+              <span className="hidden sm:inline text-[10px] font-medium text-[#94A3B8] whitespace-nowrap">
+                Glisser
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                value={tBarValue}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  setTBarValue(v);
+                  onTBarScrub(v);
+                }}
+                onPointerUp={() => {
+                  if (!tBarFreeMode) {
+                    onTBarRelease(tBarValue);
+                    setTBarValue(0);
+                  }
+                }}
+                className="studio-slider studio-slider-accent flex-1 touch-none"
+                aria-label="Glisser pour effectuer une transition manuelle"
+              />
+              <span className="w-8 text-right font-mono text-[10px] tabular-nums text-[#E2E8F0]">
+                {Math.round(tBarValue * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={() => setTBarFreeMode((v) => !v)}
+                className={`rounded border px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap ${
+                  tBarFreeMode
+                    ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                    : 'border-[#262B34] bg-[#13161B] text-[#94A3B8]'
+                }`}
+                title="Auto-fin valide au-delà de 50 % ; Libre permet de maintenir la transition en cours"
+              >
+                {tBarFreeMode ? 'Libre' : 'Auto-fin'}
+              </button>
+              {tBarFreeMode && tBarValue > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onTBarRelease(tBarValue >= 0.5 ? 1 : 0);
+                    setTBarValue(0);
+                  }}
+                  className="rounded bg-[#3B82F6] px-2 py-0.5 text-[10px] font-semibold text-white whitespace-nowrap"
+                >
+                  {tBarValue >= 0.5 ? 'Valider' : 'Annuler'}
+                </button>
+              )}
             </div>
 
             <div className="flex items-center gap-1.5 lg:hidden">

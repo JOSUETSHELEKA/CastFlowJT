@@ -1,7 +1,9 @@
 import React from 'react';
 import {
+  Activity,
   FileText,
   FolderOpen,
+  History,
   LayoutGrid,
   Mail,
   Maximize2,
@@ -30,6 +32,8 @@ interface SettingsModalProps {
   onOpenFeedback?: () => void;
   onOpenProject?: () => void;
   onOpenLayout?: () => void;
+  onOpenPerformance?: () => void;
+  onOpenHistory?: () => void;
   onResetStudio: () => void;
   onClose: () => void;
 }
@@ -42,6 +46,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenFeedback,
   onOpenProject,
   onOpenLayout,
+  onOpenPerformance,
+  onOpenHistory,
   onResetStudio,
   onClose,
 }) => {
@@ -301,6 +307,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className="h-4 w-4 accent-[#3B82F6]"
               />
             </label>
+            <label className="flex items-center justify-between gap-3 cursor-pointer">
+              <span>Exiger ma confirmation pour quitter une scène active</span>
+              <input
+                type="checkbox"
+                checked={settings.lockSceneSwitch ?? true}
+                onChange={(e) =>
+                  onUpdate({ lockSceneSwitch: e.target.checked })
+                }
+                className="h-4 w-4 accent-[#3B82F6]"
+              />
+            </label>
           </div>
 
           {/* Device capabilities summary */}
@@ -349,6 +366,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               >
                 <LayoutGrid className="h-3.5 w-3.5 text-[#60A5FA]" />
                 Personnaliser la disposition &amp; adapter à l’écran
+              </button>
+            )}
+
+            {onOpenPerformance && (
+              <button
+                type="button"
+                onClick={onOpenPerformance}
+                className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg border border-[#2C333F] bg-[#181C22] py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#3B82F6]/60 hover:text-white"
+              >
+                <Activity className="h-3.5 w-3.5 text-[#4ADE80]" />
+                Performances CPU/GPU &amp; limites de ressources
+              </button>
+            )}
+
+            {onOpenHistory && (
+              <button
+                type="button"
+                onClick={onOpenHistory}
+                className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg border border-[#2C333F] bg-[#181C22] py-2 text-xs font-medium text-[#CBD5E1] hover:border-[#3B82F6]/60 hover:text-white"
+              >
+                <History className="h-3.5 w-3.5 text-[#60A5FA]" />
+                Sauvegarde automatique &amp; historique (Retour)
               </button>
             )}
 

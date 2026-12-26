@@ -1,4 +1,5 @@
 import {
+  ChromaKeySettings,
   Scene,
   SceneSource,
   ScriptureOverlayState,
@@ -16,6 +17,143 @@ export interface RenderMediaSources {
   streamVideos: Map<string, HTMLVideoElement>;
   localVideos?: Map<string, HTMLVideoElement>;
   imageCache: Map<string, HTMLImageElement>;
+}
+
+export interface RenderOptions {
+  allScenes?: Scene[];
+  disableChromaKey?: boolean;
+  chromaScale?: number;
+}
+
+// Reusable offscreen buffers for real-time chroma/luma key & nested scenes
+let sharedKeyCanvas: HTMLCanvasElement | null = null;
+let sharedKeyCtx: CanvasRenderingContext2D | null = null;
+let sharedNestedCanvas: HTMLCanvasElement | null = null;
+let sharedNestedCtx: CanvasRenderingContext2D | null = null;
+
+function parseHexRgb(hex: string): [number, number, number] {
+  const clean = (hex || '#00ff00').replace('#', '').trim();
+  if (clean.length === 3) {
+    return [
+      parseInt(clean[0] + clean[0], 16) || 0,
+      parseInt(clean[1] + clean[1], 16) || 255,
+      parseInt(clean[2] + clean[2], 16) || 0,
+    ];
+  }
+  if (clean.length !== 6) return [0, 255, 0];
+  return [
+    parseInt(clean.slice(0, 2), 16) || 0,
+    parseInt(clean.slice(2, 4), 16) || 255,
+    parseInt(clean.slice(4, 6), 16) || 0,
+  ];
+}
+
+function getKeyBuffer(w: number, h: number): {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+} | null {
+  if (typeof document === 'undefined') return null;
+  const kw = Math.max(2, Math.round(w));
+  const kh = Math.max(2, Math.round(h));
+  if (!sharedKeyCanvas) {
+    sharedKeyCanvas = document.createElement('canvas');
+    sharedKeyCtx = sharedKeyCanvas.getContext('2d', { willReadFrequently: true });
+  }
+  if (!sharedKeyCtx) return null;
+  if (sharedKeyCanvas.width !== kw || sharedKeyCanvas.height !== kh) {
+    sharedKeyCanvas.width = kw;
+    sharedKeyCanvas.height = kh;
+  }
+  return { canvas: sharedKeyCanvas, ctx: sharedKeyCtx };
+}
+
+function applyChromaKeyBuffer(
+  kCtx: CanvasRenderingContext2D,
+  kw: number,
+  kh: number,
+  key: ChromaKeySettings
+) {
+  let frame: ImageData;
+  try {
+    frame = kCtx.getImageData(0, 0, kw, kh);
+  } catch {
+    // Tainted cross-origin media cannot be pixel-read; skip keying safely
+    return;
+  }
+  const d = frame.data;
+  const [kr, kg, kb] = parseHexRgb(key.color);
+  const sim = Math.max(0.02, Math.min(1, key.similarity));
+  const smooth = Math.max(0.01, Math.min(0.6, key.smoothness));
+  const spill = Math.max(0, Math.min(1, key.spill));
+
+  const isGreenScreen = kg >= kr && kg >= kb;
+  const isBlueScreen = kb > kr && kb > kg;
+
+  if (key.mode === 'luma') {
+    const low = sim * 255;
+    const band = Math.max(4, smooth * 255);
+    for (let i = 0; i < d.length; i += 4) {
+      const luma = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      if (luma <= low) {
+        d[i + 3] = 0;
+      } else if (luma < low + band) {
+        d[i + 3] = Math.round(((luma - low) / band) * d[i + 3]);
+      }
+    }
+  } else {
+    // Chroma key in normalized RGB distance + gentle spill desaturation
+    const maxDist = 441.67295; // sqrt(255^2 * 3)
+    const lowD = sim * maxDist * 0.55;
+    const highD = lowD + Math.max(8, smooth * maxDist * 0.45);
+    const invRange = 1 / Math.max(1, highD - lowD);
+
+    for (let i = 0; i < d.length; i += 4) {
+      const r = d[i];
+      const g = d[i + 1];
+      const b = d[i + 2];
+      const dr = r - kr;
+      const dg = g - kg;
+      const db = b - kb;
+      const dist = Math.sqrt(dr * dr + dg * dg + db * db);
+
+      if (dist <= lowD) {
+        d[i + 3] = 0;
+        continue;
+      }
+      if (dist < highD) {
+        const factor = (dist - lowD) * invRange;
+        d[i + 3] = Math.round(d[i + 3] * factor * factor);
+      }
+      if (spill > 0) {
+        if (isGreenScreen && g > Math.max(r, b)) {
+          const avg = (r + b) * 0.5;
+          d[i + 1] = Math.round(g - (g - avg) * spill);
+        } else if (isBlueScreen && b > Math.max(r, g)) {
+          const avg = (r + g) * 0.5;
+          d[i + 2] = Math.round(b - (b - avg) * spill);
+        }
+      }
+    }
+  }
+
+  kCtx.putImageData(frame, 0, 0);
+}
+
+function getNestedBuffer(cw: number, ch: number): {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+} | null {
+  if (typeof document === 'undefined') return null;
+  if (!sharedNestedCanvas) {
+    sharedNestedCanvas = document.createElement('canvas');
+    sharedNestedCtx = sharedNestedCanvas.getContext('2d');
+  }
+  if (!sharedNestedCtx) return null;
+  if (sharedNestedCanvas.width !== cw || sharedNestedCanvas.height !== ch) {
+    sharedNestedCanvas.width = cw;
+    sharedNestedCanvas.height = ch;
+  }
+  return { canvas: sharedNestedCanvas, ctx: sharedNestedCtx };
 }
 
 export interface TransitionState {
@@ -362,7 +500,10 @@ function drawSource(
   ch: number,
   media: RenderMediaSources,
   nowMs: number,
-  sceneActivatedAt: number
+  sceneActivatedAt: number,
+  options?: RenderOptions,
+  visitedScenes?: Set<string>,
+  depth = 0
 ) {
   if (!src.visible) return;
 
@@ -413,10 +554,82 @@ function drawSource(
     ctx.translate(-(x + w / 2), -(y + h / 2));
   }
 
+  // Optional real-time Chroma / Luma Key (only on eligible visual sources)
+  const useChromaKey =
+    !!src.chromaKey?.enabled &&
+    !options?.disableChromaKey &&
+    (src.type === 'camera' ||
+      src.type === 'phoneCam' ||
+      src.type === 'guest' ||
+      src.type === 'video' ||
+      src.type === 'screen' ||
+      src.type === 'streamLink' ||
+      src.type === 'image' ||
+      src.type === 'scene');
+
+  const keyScale = Math.max(0.25, Math.min(1, options?.chromaScale ?? 0.65));
+  const keyTarget = useChromaKey
+    ? getKeyBuffer(Math.max(48, Math.min(960, w * keyScale)), Math.max(36, Math.min(540, h * keyScale)))
+    : null;
+  const drawCtx = keyTarget ? keyTarget.ctx : ctx;
+  const drawX = keyTarget ? 0 : x;
+  const drawY = keyTarget ? 0 : y;
+  const drawW = keyTarget ? keyTarget.canvas.width : w;
+  const drawH = keyTarget ? keyTarget.canvas.height : h;
+
+  if (keyTarget) {
+    keyTarget.ctx.clearRect(0, 0, keyTarget.canvas.width, keyTarget.canvas.height);
+  }
+
   switch (src.type) {
     case 'color': {
       ctx.fillStyle = src.color || '#13161B';
       ctx.fillRect(x, y, w, h);
+      break;
+    }
+
+    case 'scene': {
+      const targetId = src.nestedSceneId;
+      const targetScene =
+        targetId && options?.allScenes
+          ? options.allScenes.find((s) => s.id === targetId)
+          : undefined;
+      if (
+        !targetScene ||
+        depth >= 4 ||
+        (visitedScenes && visitedScenes.has(targetScene.id))
+      ) {
+        drawPlaceholder(
+          drawCtx,
+          drawX,
+          drawY,
+          drawW,
+          drawH,
+          src.name || 'Scène imbriquée',
+          targetScene
+            ? 'Boucle de scène détectée'
+            : 'Choisissez une scène à intégrer'
+        );
+        break;
+      }
+      const nestedBuf = getNestedBuffer(Math.max(64, Math.round(cw * 0.75)), Math.max(36, Math.round(ch * 0.75)));
+      if (nestedBuf) {
+        const nextVisited = new Set(visitedScenes || []);
+        nextVisited.add(targetScene.id);
+        renderSceneToCanvas(
+          nestedBuf.ctx,
+          targetScene,
+          nestedBuf.canvas.width,
+          nestedBuf.canvas.height,
+          media,
+          nowMs,
+          sceneActivatedAt,
+          options,
+          nextVisited,
+          depth + 1
+        );
+        drawCtx.drawImage(nestedBuf.canvas, drawX, drawY, drawW, drawH);
+      }
       break;
     }
 
@@ -430,13 +643,13 @@ function drawSource(
           media.imageCache.set(src.imageUrl, img);
         }
         if (img.complete && img.naturalWidth > 0) {
-          drawMediaCover(ctx, img, x, y, w, h, src.fitMode || 'cover');
-        } else {
+          drawMediaCover(drawCtx, img, drawX, drawY, drawW, drawH, src.fitMode || 'cover');
+        } else if (!keyTarget) {
           ctx.fillStyle = '#13161B';
           ctx.fillRect(x, y, w, h);
         }
       } else {
-        drawPlaceholder(ctx, x, y, w, h, src.name, 'Aucune image sélectionnée');
+        drawPlaceholder(drawCtx, drawX, drawY, drawW, drawH, src.name, 'Aucune image sélectionnée');
       }
       break;
     }
@@ -446,24 +659,26 @@ function drawSource(
         ? media.localVideos?.get(src.mediaId)
         : undefined;
       if (localVid && localVid.readyState >= 2) {
-        ctx.fillStyle = '#090B0E';
-        ctx.fillRect(x, y, w, h);
+        if (!keyTarget) {
+          ctx.fillStyle = '#090B0E';
+          ctx.fillRect(x, y, w, h);
+        }
         drawMediaCover(
-          ctx,
+          drawCtx,
           localVid,
-          x,
-          y,
-          w,
-          h,
+          drawX,
+          drawY,
+          drawW,
+          drawH,
           src.fitMode || 'contain'
         );
       } else {
         drawPlaceholder(
-          ctx,
-          x,
-          y,
-          w,
-          h,
+          drawCtx,
+          drawX,
+          drawY,
+          drawW,
+          drawH,
           src.name || 'Vidéo locale',
           src.mediaName
             ? `Chargement : ${src.mediaName}`
@@ -617,48 +832,48 @@ function drawSource(
         const zoom = src.cameraZoom ?? 1;
         const rotation = src.cameraRotation ?? 0;
 
-        ctx.save();
+        drawCtx.save();
         if (brightness !== 1 || contrast !== 1 || saturation !== 1) {
-          ctx.filter = `brightness(${brightness}) contrast(${contrast}) saturate(${saturation})`;
+          drawCtx.filter = `brightness(${brightness}) contrast(${contrast}) saturate(${saturation})`;
         }
         if (rotation !== 0) {
-          const cx = x + w / 2;
-          const cy = y + h / 2;
-          ctx.translate(cx, cy);
-          ctx.rotate((rotation * Math.PI) / 180);
+          const cx = drawX + drawW / 2;
+          const cy = drawY + drawH / 2;
+          drawCtx.translate(cx, cy);
+          drawCtx.rotate((rotation * Math.PI) / 180);
           const swap = rotation === 90 || rotation === 270;
-          const drawW = swap ? h : w;
-          const drawH = swap ? w : h;
+          const rotW = swap ? drawH : drawW;
+          const rotH = swap ? drawW : drawH;
           drawMediaCover(
-            ctx,
+            drawCtx,
             activeVideo,
-            -drawW / 2,
-            -drawH / 2,
-            drawW,
-            drawH,
+            -rotW / 2,
+            -rotH / 2,
+            rotW,
+            rotH,
             src.fitMode || 'cover',
             zoom
           );
         } else {
           drawMediaCover(
-            ctx,
+            drawCtx,
             activeVideo,
-            x,
-            y,
-            w,
-            h,
+            drawX,
+            drawY,
+            drawW,
+            drawH,
             src.fitMode || 'cover',
             zoom
           );
         }
-        ctx.restore();
+        drawCtx.restore();
       } else {
         drawPlaceholder(
-          ctx,
-          x,
-          y,
-          w,
-          h,
+          drawCtx,
+          drawX,
+          drawY,
+          drawW,
+          drawH,
           src.name || 'Caméra prête',
           src.deviceId
             ? 'Périphérique en attente — ouvrez Périphériques'
@@ -674,16 +889,18 @@ function drawSource(
         media.screenVideo &&
         media.screenVideo.readyState >= 2
       ) {
-        ctx.fillStyle = '#090B0E';
-        ctx.fillRect(x, y, w, h);
-        drawMediaCover(ctx, media.screenVideo, x, y, w, h, src.fitMode || 'contain');
+        if (!keyTarget) {
+          ctx.fillStyle = '#090B0E';
+          ctx.fillRect(x, y, w, h);
+        }
+        drawMediaCover(drawCtx, media.screenVideo, drawX, drawY, drawW, drawH, src.fitMode || 'contain');
       } else {
         drawPlaceholder(
-          ctx,
-          x,
-          y,
-          w,
-          h,
+          drawCtx,
+          drawX,
+          drawY,
+          drawW,
+          drawH,
           'Capture d’écran',
           'Cliquez sur Écran dans les contrôles'
         );
@@ -701,22 +918,22 @@ function drawSource(
         : 1;
       if (guestVideo && guestVideo.readyState >= 2) {
         drawMediaCover(
-          ctx,
+          drawCtx,
           guestVideo,
-          x,
-          y,
-          w,
-          h,
+          drawX,
+          drawY,
+          drawW,
+          drawH,
           src.fitMode || 'cover',
           digitalZoom
         );
       } else {
         drawPlaceholder(
-          ctx,
-          x,
-          y,
-          w,
-          h,
+          drawCtx,
+          drawX,
+          drawY,
+          drawW,
+          drawH,
           src.name || (src.type === 'phoneCam' ? 'Caméra mobile' : 'Invité duplex'),
           src.type === 'phoneCam'
             ? 'Ouvrez le QR code dans Caméras mobiles'
@@ -731,16 +948,18 @@ function drawSource(
         ? media.streamVideos.get(src.streamUrl)
         : undefined;
       if (streamVid && streamVid.readyState >= 2) {
-        ctx.fillStyle = '#090B0E';
-        ctx.fillRect(x, y, w, h);
-        drawMediaCover(ctx, streamVid, x, y, w, h, src.fitMode || 'contain');
+        if (!keyTarget) {
+          ctx.fillStyle = '#090B0E';
+          ctx.fillRect(x, y, w, h);
+        }
+        drawMediaCover(drawCtx, streamVid, drawX, drawY, drawW, drawH, src.fitMode || 'contain');
       } else {
         drawPlaceholder(
-          ctx,
-          x,
-          y,
-          w,
-          h,
+          drawCtx,
+          drawX,
+          drawY,
+          drawW,
+          drawH,
           src.name || 'Flux externe',
           src.streamUrl
             ? 'Chargement ou lecture via le lecteur intégré'
@@ -894,6 +1113,16 @@ function drawSource(
     }
   }
 
+  if (keyTarget && src.chromaKey?.enabled) {
+    applyChromaKeyBuffer(
+      keyTarget.ctx,
+      keyTarget.canvas.width,
+      keyTarget.canvas.height,
+      src.chromaKey
+    );
+    ctx.drawImage(keyTarget.canvas, x, y, w, h);
+  }
+
   ctx.restore();
 
   // Optional border drawn with same animation transform
@@ -938,15 +1167,19 @@ export function renderSceneToCanvas(
   ch: number,
   media: RenderMediaSources,
   nowMs: number = performance.now(),
-  sceneActivatedAt = 0
+  sceneActivatedAt = 0,
+  options?: RenderOptions,
+  visitedScenes?: Set<string>,
+  depth = 0
 ) {
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.fillStyle = '#090B0E';
   ctx.fillRect(0, 0, cw, ch);
 
+  const visited = visitedScenes || new Set<string>([scene.id]);
   for (const src of scene.sources) {
-    drawSource(ctx, src, cw, ch, media, nowMs, sceneActivatedAt);
+    drawSource(ctx, src, cw, ch, media, nowMs, sceneActivatedAt, options, visited, depth);
   }
 }
 
@@ -960,10 +1193,11 @@ export function renderWithTransition(
   offscreenA: HTMLCanvasElement,
   offscreenB: HTMLCanvasElement,
   nowMs: number = performance.now(),
-  programActivatedAt = 0
+  programActivatedAt = 0,
+  options?: RenderOptions
 ): boolean {
   if (!transition) {
-    renderSceneToCanvas(ctx, scene, cw, ch, media, nowMs, programActivatedAt);
+    renderSceneToCanvas(ctx, scene, cw, ch, media, nowMs, programActivatedAt, options);
     return false;
   }
 
@@ -984,7 +1218,8 @@ export function renderWithTransition(
       ch,
       media,
       nowMs,
-      programActivatedAt
+      programActivatedAt,
+      options
     );
     return false;
   }
@@ -1008,7 +1243,8 @@ export function renderWithTransition(
       ch,
       media,
       nowMs,
-      programActivatedAt
+      programActivatedAt,
+      options
     );
     return false;
   }
@@ -1020,7 +1256,8 @@ export function renderWithTransition(
     ch,
     media,
     nowMs,
-    programActivatedAt
+    programActivatedAt,
+    options
   );
   renderSceneToCanvas(
     ctxB,
@@ -1029,7 +1266,8 @@ export function renderWithTransition(
     ch,
     media,
     nowMs,
-    isManual ? nowMs - 2500 : transition.startTimeMs
+    isManual ? nowMs - 2500 : transition.startTimeMs,
+    options
   );
 
   ctx.clearRect(0, 0, cw, ch);
