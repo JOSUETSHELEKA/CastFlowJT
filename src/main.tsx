@@ -82,22 +82,36 @@ function StandaloneMultiview() {
   );
 }
 
+function readRoomParam(key: string): string | null {
+  const fromSearch = new URLSearchParams(window.location.search).get(key);
+  if (fromSearch && ROOM_ID_RE.test(fromSearch)) return fromSearch;
+  if (window.location.hash.includes(`${key}=`)) {
+    const rawHash = window.location.hash.replace(/^#\/?\??/, '');
+    const fromHash = new URLSearchParams(rawHash).get(key);
+    if (fromHash && ROOM_ID_RE.test(fromHash)) return fromHash;
+  }
+  return null;
+}
+
 function Root() {
-  const [guestRoomId, setGuestRoomId] = useState<string | null>(() => {
-    const param = new URLSearchParams(window.location.search).get('duplex');
-    return param && ROOM_ID_RE.test(param) ? param : null;
-  });
-  const [camRoomId, setCamRoomId] = useState<string | null>(() => {
-    const param = new URLSearchParams(window.location.search).get('cam');
-    return param && ROOM_ID_RE.test(param) ? param : null;
-  });
-  const [chatRoomId, setChatRoomId] = useState<string | null>(() => {
-    const param = new URLSearchParams(window.location.search).get('chat');
-    return param && ROOM_ID_RE.test(param) ? param : null;
-  });
+  const [guestRoomId] = useState<string | null>(() => readRoomParam('duplex'));
+  const [camRoomId] = useState<string | null>(() => readRoomParam('cam'));
+  const [chatRoomId, setChatRoomId] = useState<string | null>(() =>
+    readRoomParam('chat')
+  );
   const [isMultiview] = useState<boolean>(() => {
     return new URLSearchParams(window.location.search).get('multiview') === '1';
   });
+
+  useEffect(() => {
+    if (camRoomId) {
+      document.title = 'CastFlowJT Cam — Caméra mobile';
+    } else if (guestRoomId) {
+      document.title = 'CastFlowJT Duplex — Invité';
+    } else if (chatRoomId) {
+      document.title = 'CastFlowJT Chat en direct';
+    }
+  }, [camRoomId, guestRoomId, chatRoomId]);
 
   if (chatRoomId) {
     return (
@@ -114,31 +128,13 @@ function Root() {
   }
 
   if (camRoomId) {
-    return (
-      <PhoneCameraView
-        roomId={camRoomId}
-        onExit={() => {
-          const url = new URL(window.location.href);
-          url.searchParams.delete('cam');
-          window.history.replaceState({}, '', url.toString());
-          setCamRoomId(null);
-        }}
-      />
-    );
+    // Strictly isolated phone camera view: NEVER fall back to the full studio <App />
+    return <PhoneCameraView roomId={camRoomId} />;
   }
 
   if (guestRoomId) {
-    return (
-      <DuplexGuestView
-        roomId={guestRoomId}
-        onExit={() => {
-          const url = new URL(window.location.href);
-          url.searchParams.delete('duplex');
-          window.history.replaceState({}, '', url.toString());
-          setGuestRoomId(null);
-        }}
-      />
-    );
+    // Strictly isolated duplex guest view: NEVER fall back to the full studio <App />
+    return <DuplexGuestView roomId={guestRoomId} />;
   }
 
   if (isMultiview) {

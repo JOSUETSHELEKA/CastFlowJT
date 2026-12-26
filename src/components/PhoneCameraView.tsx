@@ -35,10 +35,10 @@ import { PeerTelemetry, TallyState, VideoQualityId } from '../types/studio';
 
 interface PhoneCameraViewProps {
   roomId: string;
-  onExit: () => void;
+  onExit?: () => void;
 }
 
-type CamPhase = 'lobby' | 'connecting' | 'connected' | 'kicked' | 'error';
+type CamPhase = 'lobby' | 'connecting' | 'connected' | 'ended' | 'kicked' | 'error';
 type LatencyMode = 'low-latency' | 'sharpness';
 
 const CAM_NAME_STORAGE_KEY = 'castflow-phone-cam-name';
@@ -55,9 +55,9 @@ function formatUptime(sec: number): string {
 
 export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
   roomId,
-  onExit,
 }) => {
   const [phase, setPhase] = useState<CamPhase>('lobby');
+  const [closeHint, setCloseHint] = useState(false);
   const [camName, setCamName] = useState<string>(() => {
     try {
       return localStorage.getItem(CAM_NAME_STORAGE_KEY) || '';
@@ -809,9 +809,35 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
     if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
     if (iceRestartTimerRef.current) window.clearTimeout(iceRestartTimerRef.current);
     pcRef.current?.close();
+    pcRef.current = null;
     wsRef.current?.close();
+    wsRef.current = null;
     stopStream(localStreamRef.current);
-    onExit();
+    localStreamRef.current = null;
+    setTally('standby');
+    setConnectedSinceMs(null);
+    setReconnecting(false);
+    setMediaReady(false);
+    setCloseHint(false);
+    setPhase('ended');
+  };
+
+  const handleRestartCamera = () => {
+    intentionalCloseRef.current = false;
+    reconnectAttemptsRef.current = 0;
+    setCloseHint(false);
+    setErrorMsg(null);
+    setPhase('lobby');
+    void initCamera(facingMode, qualityId, latencyMode);
+  };
+
+  const handleTryCloseTab = () => {
+    try {
+      window.close();
+    } catch {
+      // ignore browser restrictions
+    }
+    setCloseHint(true);
   };
 
   const videoTransformStyle: React.CSSProperties | undefined =
@@ -826,23 +852,42 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
 
   const zoomPresets = [1, 1.5, 2, 3].filter((z) => z <= zoomRange.max + 0.05);
 
-  if (phase === 'kicked') {
+  if (phase === 'ended' || phase === 'kicked') {
+    const wasKicked = phase === 'kicked';
     return (
       <div className="flex h-dvh w-full flex-col items-center justify-center bg-[#0D0F12] p-6 text-center text-[#F1F5F9]">
         <Smartphone className="h-10 w-10 text-[#64748B]" />
         <h1 className="mt-4 font-[Manrope] text-xl font-bold text-white">
-          Caméra déconnectée du studio
+          {wasKicked
+            ? 'Caméra déconnectée du studio'
+            : 'Session caméra terminée'}
         </h1>
         <p className="mt-2 max-w-sm text-sm text-[#94A3B8]">
-          La régie a retiré ce téléphone de la liste des caméras connectées.
+          {wasKicked
+            ? 'La régie a retiré ce téléphone des caméras connectées. Vous pouvez vous reconnecter ou fermer cette page.'
+            : 'La caméra et le micro de votre téléphone sont arrêtés. Vous pouvez réutiliser la caméra ou fermer cet onglet.'}
         </p>
-        <button
-          type="button"
-          onClick={onExit}
-          className="mt-6 min-h-[44px] rounded-lg bg-[#3B82F6] px-6 text-sm font-semibold text-white"
-        >
-          Ouvrir CastFlowJT
-        </button>
+        <div className="mt-6 flex flex-col gap-2.5 sm:flex-row">
+          <button
+            type="button"
+            onClick={handleRestartCamera}
+            className="min-h-[44px] rounded-lg bg-[#16A34A] px-6 text-sm font-semibold text-white hover:bg-[#15803D]"
+          >
+            {wasKicked ? 'Reconnecter la caméra' : 'Réutiliser la caméra'}
+          </button>
+          <button
+            type="button"
+            onClick={handleTryCloseTab}
+            className="min-h-[44px] rounded-lg border border-[#2C333F] bg-[#161A20] px-6 text-sm font-medium text-[#CBD5E1] hover:text-white"
+          >
+            Fermer cette page
+          </button>
+        </div>
+        {closeHint && (
+          <p className="mt-4 max-w-xs text-xs text-[#94A3B8]">
+            Votre navigateur empêche la fermeture automatique : vous pouvez fermer cet onglet manuellement.
+          </p>
+        )}
       </div>
     );
   }

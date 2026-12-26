@@ -22,16 +22,16 @@ import { stopStream } from '../engine/mediaManager';
 
 interface DuplexGuestViewProps {
   roomId: string;
-  onExit: () => void;
+  onExit?: () => void;
 }
 
-type GuestPhase = 'lobby' | 'connecting' | 'connected' | 'kicked' | 'error';
+type GuestPhase = 'lobby' | 'connecting' | 'connected' | 'ended' | 'kicked' | 'error';
 
 export const DuplexGuestView: React.FC<DuplexGuestViewProps> = ({
   roomId,
-  onExit,
 }) => {
   const [phase, setPhase] = useState<GuestPhase>('lobby');
+  const [closeHint, setCloseHint] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [audioMuted, setAudioMuted] = useState(false);
@@ -333,28 +333,72 @@ export const DuplexGuestView: React.FC<DuplexGuestViewProps> = ({
   };
 
   const handleLeave = () => {
+    if (cueTimerRef.current) window.clearTimeout(cueTimerRef.current);
     pcRef.current?.close();
+    pcRef.current = null;
     wsRef.current?.close();
+    wsRef.current = null;
     stopStream(localStreamRef.current);
-    onExit();
+    localStreamRef.current = null;
+    setOnAir(false);
+    setCueText(null);
+    setMediaReady(false);
+    setCloseHint(false);
+    setPhase('ended');
   };
 
-  if (phase === 'kicked') {
+  const handleRejoin = () => {
+    setCloseHint(false);
+    setErrorMsg(null);
+    setOnAir(false);
+    setCueText(null);
+    setPhase('lobby');
+    void initLocalMedia(facingMode);
+  };
+
+  const handleTryCloseTab = () => {
+    try {
+      window.close();
+    } catch {
+      // ignore browser restrictions
+    }
+    setCloseHint(true);
+  };
+
+  if (phase === 'ended' || phase === 'kicked') {
+    const wasKicked = phase === 'kicked';
     return (
       <div className="flex h-dvh w-full flex-col items-center justify-center bg-[#0D0F12] p-6 text-center text-[#F1F5F9]">
-        <h1 className="font-[Manrope] text-xl font-bold text-white">
-          Vous avez quitté le duplex
+        <Users className="h-10 w-10 text-[#64748B]" />
+        <h1 className="mt-4 font-[Manrope] text-xl font-bold text-white">
+          {wasKicked ? 'Session duplex terminée' : 'Vous avez quitté le duplex'}
         </h1>
         <p className="mt-2 max-w-sm text-sm text-[#94A3B8]">
-          La régie a mis fin à votre connexion ou la session est terminée.
+          {wasKicked
+            ? 'La régie a mis fin à votre connexion. Vous pouvez rejoindre à nouveau ou fermer cette page.'
+            : 'Votre caméra et votre micro sont arrêtés. Vous pouvez rejoindre à nouveau le duplex ou fermer cet onglet.'}
         </p>
-        <button
-          type="button"
-          onClick={onExit}
-          className="mt-6 min-h-[44px] rounded-lg bg-[#3B82F6] px-6 text-sm font-semibold text-white"
-        >
-          Ouvrir CastFlowJT
-        </button>
+        <div className="mt-6 flex flex-col gap-2.5 sm:flex-row">
+          <button
+            type="button"
+            onClick={handleRejoin}
+            className="min-h-[44px] rounded-lg bg-[#3B82F6] px-6 text-sm font-semibold text-white hover:bg-[#2563EB]"
+          >
+            Rejoindre à nouveau
+          </button>
+          <button
+            type="button"
+            onClick={handleTryCloseTab}
+            className="min-h-[44px] rounded-lg border border-[#2C333F] bg-[#161A20] px-6 text-sm font-medium text-[#CBD5E1] hover:text-white"
+          >
+            Fermer cette page
+          </button>
+        </div>
+        {closeHint && (
+          <p className="mt-4 max-w-xs text-xs text-[#94A3B8]">
+            Votre navigateur empêche la fermeture automatique : vous pouvez fermer cet onglet manuellement.
+          </p>
+        )}
       </div>
     );
   }
