@@ -258,25 +258,69 @@ export const InstallAppModal: React.FC<InstallAppModalProps> = ({
             </div>
           ) : null}
 
-          {/* 2. Downloadable launchers for desktop testing */}
-          <div className="space-y-2.5 rounded-lg border border-[#232830] bg-[#161A20] p-4">
+          {/* 2. Downloadable software packages (PC/Mac/Linux + Android APK Kit) */}
+          <div className="space-y-3 rounded-lg border border-[#232830] bg-[#161A20] p-4">
             <div className="flex items-center gap-2 text-xs font-semibold text-white">
               <Laptop className="h-4 w-4 text-[#60A5FA]" />
-              <span>Fichiers téléchargeables pour vos essais (PC / Mac / Linux)</span>
+              <span>Télécharger le logiciel &amp; le kit Android (.apk)</span>
             </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <a
+                href="/api/download/desktop-bundle"
+                download="CastFlowJT-Logiciel-v1.0.0.zip"
+                onClick={() => setDownloadedFile('CastFlowJT-Logiciel-v1.0.0.zip')}
+                className="flex min-h-[48px] items-center justify-center gap-2 rounded-lg bg-[#2563EB] px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1D4ED8]"
+              >
+                <Download className="h-4 w-4 shrink-0" />
+                <span className="text-left leading-tight">
+                  Pack Logiciel (.zip)
+                  <span className="block text-[10px] font-normal text-blue-100">
+                    PC / Mac / Linux + relais RTMP + .exe
+                  </span>
+                </span>
+              </a>
+              <a
+                href="/api/download/android-apk-kit"
+                download="CastFlowJT-Android-APK-Kit-v1.0.0.zip"
+                onClick={() =>
+                  setDownloadedFile('CastFlowJT-Android-APK-Kit-v1.0.0.zip')
+                }
+                className="flex min-h-[48px] items-center justify-center gap-2 rounded-lg bg-[#16A34A] px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#15803D]"
+              >
+                <Smartphone className="h-4 w-4 shrink-0" />
+                <span className="text-left leading-tight">
+                  Kit Android APK (.zip)
+                  <span className="block text-[10px] font-normal text-green-100">
+                    Capacitor + scripts .apk / .aab
+                  </span>
+                </span>
+              </a>
+            </div>
+
+            <a
+              href={`https://www.pwabuilder.com/reportcard?site=${encodeURIComponent(appUrl)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg border border-[#22C55E]/40 bg-[#22C55E]/10 px-3 py-2 text-xs font-semibold text-[#86EFAC] transition-colors hover:bg-[#22C55E]/20"
+            >
+              <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+              <span>Générer un .apk Android signé en ligne (PWABuilder)</span>
+            </a>
+
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <button
                 type="button"
                 onClick={handleDownloadHtmlLauncher}
-                className="flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-[#2C333F] bg-[#1E232B] px-3 py-2 text-xs font-medium text-white transition-colors hover:border-[#3B82F6]/60 hover:bg-[#232934]"
+                className="flex min-h-[40px] items-center justify-center gap-2 rounded-lg border border-[#2C333F] bg-[#1E232B] px-3 py-2 text-xs font-medium text-white transition-colors hover:border-[#3B82F6]/60 hover:bg-[#232934]"
               >
                 <Download className="h-3.5 w-3.5 text-[#60A5FA] shrink-0" />
-                <span>Lanceur autonome (.html)</span>
+                <span>Lanceur rapide (.html)</span>
               </button>
               <button
                 type="button"
                 onClick={handleDownloadWindowsShortcut}
-                className="flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-[#2C333F] bg-[#1E232B] px-3 py-2 text-xs font-medium text-white transition-colors hover:border-[#3B82F6]/60 hover:bg-[#232934]"
+                className="flex min-h-[40px] items-center justify-center gap-2 rounded-lg border border-[#2C333F] bg-[#1E232B] px-3 py-2 text-xs font-medium text-white transition-colors hover:border-[#3B82F6]/60 hover:bg-[#232934]"
               >
                 <Download className="h-3.5 w-3.5 text-[#22C55E] shrink-0" />
                 <span>Raccourci Windows (.url)</span>
@@ -286,22 +330,23 @@ export const InstallAppModal: React.FC<InstallAppModalProps> = ({
               <p className="flex items-center gap-1.5 text-[11px] text-[#4ADE80]">
                 <Check className="h-3.5 w-3.5 shrink-0" />
                 <span>
-                  Fichier <strong>{downloadedFile}</strong> téléchargé —
-                  double-cliquez dessus pour ouvrir CastFlowJT.
+                  Téléchargement de <strong>{downloadedFile}</strong> lancé.
+                  Décompressez le fichier ZIP et suivez <strong>LISEZMOI</strong>.
                 </span>
               </p>
             )}
             <p className="text-[11px] leading-relaxed text-[#94A3B8]">
-              Ces fichiers lancent directement la version installable (PWA) de
-              CastFlowJT. Les installateurs natifs <strong>.exe</strong>,{' '}
-              <strong>.apk</strong> et le bundle Google Play{' '}
-              <strong>.aab</strong> (v1.0.0, targetSdk 35) sont prêts à être
-              compilés et signés automatiquement via le workflow GitHub Actions
-              du projet.
+              Le <strong>Pack Logiciel</strong> contient l’application prête à
+              l’emploi avec son relais RTMP/RTMPS local (plus{' '}
+              <strong>build-windows.bat</strong> pour générer le <strong>.exe</strong>).
+              Comme ce serveur web ne dispose pas du SDK Android, le binaire{' '}
+              <strong>.apk</strong> se génère en 1 clic via{' '}
+              <strong>PWABuilder</strong>, le workflow GitHub Actions ou les
+              scripts inclus dans le <strong>Kit Android APK</strong>.
             </p>
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#232830] pt-2.5 text-[11px] text-[#CBD5E1]">
               <span>
-                Windows (NSIS/Portable) · Android (.apk / .aab) · iOS (.ipa)
+                Windows (.exe) · Android (.apk / .aab) · iOS (.ipa) · PWA
               </span>
               <a
                 href="/privacy.html"

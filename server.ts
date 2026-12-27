@@ -1,12 +1,16 @@
 import { spawn } from 'child_process';
 import crypto from 'crypto';
+import dns from 'dns';
 import fs from 'fs';
 import http from 'http';
 import { createRequire } from 'module';
+import net from 'net';
 import os from 'os';
 import path from 'path';
+import tls from 'tls';
 import { fileURLToPath } from 'url';
 import express from 'express';
+import JSZip from 'jszip';
 import { WebSocket, WebSocketServer } from 'ws';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -395,14 +399,16 @@ async function startServer() {
     if (process.env.FFMPEG_PATH?.trim()) {
       candidates.push({ path: process.env.FFMPEG_PATH.trim(), source: 'env' });
     }
-    if (bundledPath) {
-      candidates.push({ path: bundledPath, source: 'bundled' });
-    }
+    // Prefer dynamically linked system FFmpeg (avoids static glibc DNS quirks)
     candidates.push(
       { path: '/usr/bin/ffmpeg', source: 'system' },
       { path: '/usr/local/bin/ffmpeg', source: 'system' },
       { path: '/bin/ffmpeg', source: 'system' }
     );
+    // Fallback to bundled ffmpeg-static (always present on minimal hosted servers)
+    if (bundledPath) {
+      candidates.push({ path: bundledPath, source: 'bundled' });
+    }
 
     for (const item of candidates) {
       try {
@@ -518,7 +524,256 @@ async function startServer() {
       reason: ffmpeg ? null : ffmpegLastError,
       protocols: ['rtmp', 'rtmps'],
       streamFormats: ['flv', 'mpegts', 'mkv', 'mp4'],
+      loopbackBridge: true,
     });
+  });
+
+  // Helper to safely bundle whitelisted workspace paths into a downloadable ZIP
+  const addPathToZip = (zip: JSZip, absPath: string, zipRelPath: string) => {
+    if (!fs.existsSync(absPath)) return;
+    const stat = fs.statSync(absPath);
+    if (stat.isDirectory()) {
+      const entries = fs.readdirSync(absPath);
+      for (const entry of entries) {
+        if (entry === 'node_modules' || entry === '.git' || entry === '.env') continue;
+        addPathToZip(zip, path.join(absPath, entry), `${zipRelPath}/${entry}`);
+      }
+    } else if (stat.isFile()) {
+      zip.file(zipRelPath, fs.readFileSync(absPath));
+    }
+  };
+
+  app.get('/api/download/desktop-bundle', async (_req, res) => {
+    try {
+      const zip = new JSZip();
+      const pkgPath = path.join(__dirname, 'package.json');
+      let version = '1.0.0';
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+        if (pkg.version) version = pkg.version;
+      } catch {
+        // default version
+      }
+
+      const safeEntries = [
+        'dist',
+        'public',
+        'electron',
+        'electron-builder.yml',
+        'capacitor.config.json',
+        'build-windows.bat',
+        'package.json',
+        'tsconfig.json',
+        'vite.config.ts',
+        'index.html',
+        'server.ts',
+        'LICENSE.txt',
+        'LICENSE.md',
+        'PACKAGING_GUIDE.md',
+        'store',
+        '.github/workflows',
+      ];
+      for (const rel of safeEntries) {
+        addPathToZip(zip, path.join(__dirname, rel), `CastFlowJT/${rel}`);
+      }
+
+      const winLauncher = [
+        '@echo off',
+        'chcp 65001 >nul',
+        'title CastFlowJT Studio',
+        'cd /d "%~dp0"',
+        'where node >nul 2>nul',
+        'if errorlevel 1 (',
+        '  echo Node.js est requis pour lancer le relais RTMP local.',
+        '  echo Installez Node.js LTS depuis https://nodejs.org puis relancez ce fichier.',
+        '  pause',
+        '  exit /b 1',
+        ')',
+        'if not exist "node_modules" (',
+        '  echo Installation des dependances locales (1ere execution)...',
+        '  call npm install --legacy-peer-deps',
+        ')',
+        'start "" "http://127.0.0.1:3000"',
+        'call npx tsx server.ts',
+        '',
+      ].join('\r\n');
+      zip.file('CastFlowJT/Lancer-CastFlowJT-Windows.bat', winLauncher);
+
+      const unixLauncher = [
+        '#!/usr/bin/env bash',
+        'set -e',
+        'cd "$(dirname "$0")"',
+        'if ! command -v node >/dev/null 2>&1; then',
+        '  echo "Node.js est requis. Installez Node.js LTS depuis https://nodejs.org"',
+        '  exit 1',
+        'fi',
+        'if [ ! -d "node_modules" ]; then',
+        '  npm install --legacy-peer-deps',
+        'fi',
+        '(sleep 2 && (open http://127.0.0.1:3000 2>/dev/null || xdg-open http://127.0.0.1:3000 2>/dev/null || true)) &',
+        'npx tsx server.ts',
+        '',
+      ].join('\n');
+      zip.file('CastFlowJT/Lancer-CastFlowJT-Mac-Linux.sh', unixLauncher, {
+        unixPermissions: '755',
+      });
+
+      const readme = [
+        '==============================================================',
+        `  CastFlowJT Studio v${version} — Pack Logiciel Local & Installable`,
+        '==============================================================',
+        '',
+        '1. LANCEMENT IMMEDIAT (avec relais RTMP/RTMPS local sans blocage)',
+        '   - Windows : double-cliquez sur Lancer-CastFlowJT-Windows.bat',
+        '   - Mac/Linux : lancez ./Lancer-CastFlowJT-Mac-Linux.sh',
+        '   -> Le studio s ouvre sur http://127.0.0.1:3000 avec FFmpeg integre.',
+        '',
+        '2. GENERER UN INSTALLATEUR WINDOWS (.exe Installateur & Portable)',
+        '   - Double-cliquez sur build-windows.bat',
+        '   -> Vos fichiers .exe seront dans release/windows/',
+        '',
+        '3. GENERER UN APK ANDROID (.apk / .aab Google Play)',
+        '   - Utilisez le workflow .github/workflows/build-native.yml',
+        '     sur GitHub Actions, ou PWABuilder avec votre URL HTTPS.',
+        '',
+        'Contact : josuetsheleka@gmail.com',
+        '',
+      ].join('\r\n');
+      zip.file('CastFlowJT/LISEZMOI-INSTALLATION.txt', readme);
+
+      const buf = await zip.generateAsync({
+        type: 'nodebuffer',
+        compression: 'DEFLATE',
+        compressionOptions: { level: 6 },
+      });
+
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="CastFlowJT-Logiciel-v${version}.zip"`
+      );
+      res.setHeader('Content-Length', String(buf.length));
+      res.end(buf);
+    } catch (err) {
+      console.error('[download/desktop-bundle]', err);
+      res.status(500).json({ error: 'Impossible de générer le pack logiciel.' });
+    }
+  });
+
+  app.get('/api/download/android-apk-kit', async (_req, res) => {
+    try {
+      const zip = new JSZip();
+      const pkgPath = path.join(__dirname, 'package.json');
+      let version = '1.0.0';
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+        if (pkg.version) version = pkg.version;
+      } catch {
+        // default version
+      }
+
+      const androidEntries = [
+        'dist',
+        'public',
+        'capacitor.config.json',
+        'package.json',
+        'LICENSE.md',
+        'LICENSE.txt',
+        '.github/workflows/build-native.yml',
+        'store',
+      ];
+      for (const rel of androidEntries) {
+        addPathToZip(zip, path.join(__dirname, rel), `CastFlowJT-Android/${rel}`);
+      }
+
+      const winApkScript = [
+        '@echo off',
+        'chcp 65001 >nul',
+        'title CastFlowJT - Compilation APK Android',
+        'cd /d "%~dp0"',
+        'echo ======================================================',
+        'echo   CastFlowJT - Generation de l APK Android (.apk)',
+        'echo ======================================================',
+        'where node >nul 2>nul || (echo [ERREUR] Node.js requis : https://nodejs.org && pause && exit /b 1)',
+        'where java >nul 2>nul || (echo [ERREUR] Java JDK 21 requis : https://adoptium.net && pause && exit /b 1)',
+        'if not exist "node_modules\\@capacitor\\cli" (',
+        '  call npm install --no-save --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android',
+        ')',
+        'if not exist "android" (',
+        '  call npx cap add android',
+        ')',
+        'call npx cap sync android',
+        'cd android',
+        'call gradlew.bat assembleDebug',
+        'echo.',
+        'echo [SUCCES] APK genere dans : android\\app\\build\\outputs\\apk\\debug\\app-debug.apk',
+        'pause',
+        '',
+      ].join('\r\n');
+      zip.file('CastFlowJT-Android/Construire-APK-Android.bat', winApkScript);
+
+      const unixApkScript = [
+        '#!/usr/bin/env bash',
+        'set -e',
+        'cd "$(dirname "$0")"',
+        'command -v node >/dev/null 2>&1 || { echo "Node.js requis"; exit 1; }',
+        'command -v java >/dev/null 2>&1 || { echo "Java JDK 21 requis"; exit 1; }',
+        'if [ ! -d "node_modules/@capacitor/cli" ]; then',
+        '  npm install --no-save --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android',
+        'fi',
+        'if [ ! -d "android" ]; then',
+        '  npx cap add android',
+        'fi',
+        'npx cap sync android',
+        'cd android && chmod +x gradlew && ./gradlew assembleDebug',
+        'echo "APK pret : android/app/build/outputs/apk/debug/app-debug.apk"',
+        '',
+      ].join('\n');
+      zip.file('CastFlowJT-Android/Construire-APK-Android.sh', unixApkScript, {
+        unixPermissions: '755',
+      });
+
+      const apkReadme = [
+        '==============================================================',
+        `  CastFlowJT Studio v${version} — Kit Android (.apk & .aab)`,
+        '==============================================================',
+        '',
+        'OPTION 1 — LA PLUS RAPIDE (sans ordinateur, en 1 minute) :',
+        '  1. Ouvrez https://www.pwabuilder.com',
+        '  2. Collez l URL HTTPS de votre application CastFlowJT publiee',
+        '  3. Cliquez sur "Package for Stores" -> "Android" -> Download (.apk + .aab)',
+        '',
+        'OPTION 2 — INSTALLATION DIRECTE PWA SUR ANDROID (2 secondes) :',
+        '  Ouvrez CastFlowJT dans Chrome sur votre telephone -> Menu 3 points -> Installer l application.',
+        '',
+        'OPTION 3 — COMPILATION LOCALE (avec Java JDK 21 + Android SDK) :',
+        '  - Windows : double-cliquez sur Construire-APK-Android.bat',
+        '  - Mac/Linux : lancez ./Construire-APK-Android.sh',
+        '',
+        'OPTION 4 — COMPILATION AUTOMATIQUE CLOUD (GitHub Actions) :',
+        '  Poussez ce projet sur GitHub puis lancez le workflow',
+        '  .github/workflows/build-native.yml pour recuperer .apk et .aab.',
+        '',
+      ].join('\r\n');
+      zip.file('CastFlowJT-Android/LISEZMOI-APK.txt', apkReadme);
+
+      const buf = await zip.generateAsync({
+        type: 'nodebuffer',
+        compression: 'DEFLATE',
+        compressionOptions: { level: 6 },
+      });
+
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="CastFlowJT-Android-APK-Kit-v${version}.zip"`
+      );
+      res.setHeader('Content-Length', String(buf.length));
+      res.end(buf);
+    } catch (err) {
+      console.error('[download/android-apk-kit]', err);
+      res.status(500).json({ error: 'Impossible de générer le kit Android APK.' });
+    }
   });
 
   app.post(
@@ -1077,32 +1332,171 @@ async function startServer() {
     maxPayload: 8 * 1024 * 1024,
   });
 
+  interface RtmpBridgeHandle {
+    localUrl: string;
+    tcUrl: string;
+    app: string;
+    targetHost: string;
+    targetPort: number;
+    isTls: boolean;
+    getLastError: () => string;
+    close: () => void;
+  }
+
+  const createRtmpLoopbackBridge = async (
+    serverUrl: string,
+    streamKey: string
+  ): Promise<RtmpBridgeHandle> => {
+    const normalized = serverUrl.trim().replace(/\/+$/, '');
+    const parsed = new URL(normalized);
+    const isTls = parsed.protocol === 'rtmps:';
+    const targetHost = parsed.hostname;
+    const targetPort = parsed.port ? Number(parsed.port) : isTls ? 443 : 1935;
+    const app = parsed.pathname.replace(/^\/+|\/+$/g, '');
+    const tcUrl = app
+      ? `${parsed.protocol}//${targetHost}${parsed.port ? `:${targetPort}` : ''}/${app}`
+      : `${parsed.protocol}//${targetHost}${parsed.port ? `:${targetPort}` : ''}`;
+
+    // Resolve DNS via Node.js to avoid static glibc SIGSEGV in ffmpeg-static
+    let resolvedIp = targetHost;
+    if (net.isIP(targetHost) === 0) {
+      try {
+        const res4 = await dns.promises.lookup(targetHost, { family: 4 });
+        resolvedIp = res4.address;
+      } catch {
+        const resAny = await dns.promises.lookup(targetHost);
+        resolvedIp = resAny.address;
+      }
+    }
+
+    let lastUpstreamError = '';
+    const sockets = new Set<net.Socket>();
+
+    const tcpServer = net.createServer((localSock) => {
+      sockets.add(localSock);
+      let upstream: net.Socket | tls.TLSSocket;
+      try {
+        if (isTls) {
+          upstream = tls.connect({
+            host: resolvedIp,
+            port: targetPort,
+            servername: net.isIP(targetHost) === 0 ? targetHost : undefined,
+          });
+        } else {
+          upstream = net.connect({
+            host: resolvedIp,
+            port: targetPort,
+          });
+        }
+      } catch (err) {
+        const e = err as Error;
+        lastUpstreamError = e.message || 'Impossible d’ouvrir la connexion RTMP.';
+        localSock.destroy();
+        return;
+      }
+      sockets.add(upstream);
+
+      const destroyBoth = () => {
+        try { localSock.destroy(); } catch { /* ignore */ }
+        try { upstream.destroy(); } catch { /* ignore */ }
+      };
+
+      // Shorter timeout during initial TCP/TLS handshake, relaxed once connected
+      upstream.setTimeout(12000, () => {
+        if (!lastUpstreamError) {
+          lastUpstreamError = `ETIMEDOUT ${targetHost}:${targetPort}`;
+        }
+        destroyBoth();
+      });
+
+      const onConnected = () => {
+        upstream.setTimeout(30000);
+      };
+      upstream.on(isTls ? 'secureConnect' : 'connect', onConnected);
+
+      upstream.on('error', (err: NodeJS.ErrnoException) => {
+        lastUpstreamError = `${err.code || 'NET_ERR'}: ${err.message} (${targetHost}:${targetPort})`;
+        destroyBoth();
+      });
+
+      localSock.on('error', () => {
+        destroyBoth();
+      });
+
+      localSock.on('close', () => {
+        sockets.delete(localSock);
+        try { upstream.end(); } catch { /* ignore */ }
+      });
+
+      upstream.on('close', () => {
+        sockets.delete(upstream);
+        try { localSock.end(); } catch { /* ignore */ }
+      });
+
+      localSock.pipe(upstream);
+      upstream.pipe(localSock);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      tcpServer.once('error', reject);
+      tcpServer.listen(0, '127.0.0.1', () => resolve());
+    });
+
+    const addr = tcpServer.address();
+    const localPort = typeof addr === 'object' && addr ? addr.port : 0;
+    const safeAppPath = app ? `/${app}` : '';
+    const localUrl = `rtmp://127.0.0.1:${localPort}${safeAppPath}/${streamKey}`;
+
+    return {
+      localUrl,
+      tcUrl,
+      app,
+      targetHost,
+      targetPort,
+      isTls,
+      getLastError: () => lastUpstreamError,
+      close: () => {
+        for (const s of sockets) {
+          try { s.destroy(); } catch { /* ignore */ }
+        }
+        sockets.clear();
+        try { tcpServer.close(); } catch { /* ignore */ }
+      },
+    };
+  };
+
   const translateRtmpError = (raw: string, platform: string): string => {
     const low = raw.toLowerCase();
     const label = platform ? platform.charAt(0).toUpperCase() + platform.slice(1) : 'la plateforme';
-    if (low.includes('badname') || low.includes('403') || low.includes('unauthorized') || low.includes('forbidden')) {
-      return `Clé de stream refusée ou invalide par ${label}.`;
+    if (low.includes('sigsegv') || low.includes('exit 139')) {
+      return `Erreur interne du moteur FFmpeg vers ${label} (signal 139). Réessayez ou utilisez un relais externe wss://.`;
     }
-    if (low.includes('failed to resolve') || low.includes('name or service not known')) {
+    if (low.includes('badname') || low.includes('403') || low.includes('unauthorized') || low.includes('forbidden') || low.includes('rejected')) {
+      return `Clé de stream refusée ou session non prête sur ${label}.`;
+    }
+    if (low.includes('enotfound') || low.includes('eai_again') || low.includes('failed to resolve') || low.includes('name or service not known')) {
       return `Impossible de résoudre l’adresse du serveur RTMP de ${label}.`;
     }
-    if (low.includes('connection refused')) {
-      return `Connexion refusée par le serveur de ${label}. Vérifiez l’URL RTMP/RTMPS.`;
+    if (low.includes('econnrefused') || low.includes('connection refused')) {
+      return `Connexion refusée par le serveur de ${label}. Vérifiez l’URL RTMP/RTMPS et le port.`;
     }
-    if (low.includes('connection reset') || low.includes('broken pipe') || low.includes('end of file')) {
-      return `Connexion interrompue par ${label}. Vérifiez votre clé de stream et la session en direct.`;
+    if (low.includes('etimedout') || low.includes('timed out') || low.includes('timeout')) {
+      return `Délai de connexion dépassé vers ${label}. Ce serveur hébergé bloque peut-être le port RTMP/RTMPS sortant — utilisez le pack logiciel local ou un relais externe wss://.`;
     }
-    if (low.includes('tls') || low.includes('ssl')) {
+    if (low.includes('ehostunreach') || low.includes('enetunreach')) {
+      return `Réseau de ${label} inaccessible depuis cet hébergement. Utilisez le pack logiciel local ou un relais externe wss://.`;
+    }
+    if (low.includes('connection reset') || low.includes('econnreset') || low.includes('broken pipe') || low.includes('end of file')) {
+      return `Connexion interrompue par ${label}. Vérifiez votre clé de stream et que le direct est créé sur la plateforme.`;
+    }
+    if (low.includes('tls') || low.includes('ssl') || low.includes('cert_')) {
       return `Erreur TLS/SSL lors de la connexion RTMPS vers ${label}.`;
     }
     if (low.includes('404') || low.includes('not found')) {
       return `Chemin RTMP introuvable sur ${label}.`;
     }
-    if (low.includes('invalid data') || low.includes('error opening input')) {
+    if (low.includes('invalid data') || low.includes('error opening input') || low.includes('no filtered frames')) {
       return 'Format vidéo du navigateur non reconnu par le relais FFmpeg.';
-    }
-    if (low.includes('timed out') || low.includes('timeout')) {
-      return `Délai de connexion dépassé vers ${label}.`;
     }
     return `Échec de la diffusion vers ${label}. Vérifiez votre URL et votre clé de stream.`;
   };
@@ -1112,6 +1506,7 @@ async function startServer() {
     ws.isAlive = true;
 
     let ffmpegProc: ReturnType<typeof spawn> | null = null;
+    let rtmpBridge: RtmpBridgeHandle | null = null;
     let destId = '';
     let platform = 'plateforme';
     let streamKeySecret = '';
@@ -1131,26 +1526,32 @@ async function startServer() {
     const cleanupProc = () => {
       initializing = false;
       pendingChunks = [];
+      const bridge = rtmpBridge;
+      rtmpBridge = null;
       const proc = ffmpegProc;
       ffmpegProc = null;
-      if (!proc) return;
-      try {
-        proc.stdin?.end();
-      } catch {
-        // ignore
-      }
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        // ignore
-      }
-      setTimeout(() => {
+      if (proc) {
         try {
-          if (proc.exitCode === null) proc.kill('SIGKILL');
+          proc.stdin?.end();
         } catch {
           // ignore
         }
-      }, 2000).unref();
+        try {
+          proc.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        setTimeout(() => {
+          try {
+            if (proc.exitCode === null) proc.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }, 2000).unref();
+      }
+      if (bridge) {
+        setTimeout(() => bridge.close(), 300).unref();
+      }
     };
 
     ws.on('pong', () => {
@@ -1165,7 +1566,7 @@ async function startServer() {
         const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
         if (buf.length === 0) return;
         if (initializing) {
-          if (pendingChunks.length < 16) pendingChunks.push(buf);
+          if (pendingChunks.length < 32) pendingChunks.push(buf);
           return;
         }
         if (!ffmpegProc || !ffmpegProc.stdin || ffmpegProc.stdin.destroyed) return;
@@ -1344,16 +1745,32 @@ async function startServer() {
         const crfRaw = Number(msg.crfValue ?? 23);
         const crf = Number.isFinite(crfRaw) ? Math.max(16, Math.min(32, Math.round(crfRaw))) : 23;
 
-        const base = serverUrl.replace(/\/+$/, '');
-        const rtmpTarget = `${base}/${streamKey}`;
+        // Spin up local TCP/TLS loopback bridge so FFmpeg connects to 127.0.0.1
+        // (prevents static glibc DNS SIGSEGV and handles RTMPS TLS/SNI via Node.js)
+        let bridge: RtmpBridgeHandle;
+        try {
+          bridge = await createRtmpLoopbackBridge(serverUrl, streamKey);
+          rtmpBridge = bridge;
+        } catch (bridgeErr) {
+          initializing = false;
+          pendingChunks = [];
+          const errMsg = bridgeErr instanceof Error ? bridgeErr.message : String(bridgeErr);
+          sendJson(ws, {
+            type: 'rtmp:error',
+            id: destId,
+            message: translateRtmpError(errMsg, platform),
+          });
+          return;
+        }
 
         const args: string[] = [
           '-hide_banner',
           '-loglevel', 'warning',
           '-stats',
-          '-fflags', '+genpts+nobuffer',
-          '-analyzeduration', '1000000',
-          '-probesize', '1000000',
+          '-fflags', '+genpts',
+          '-analyzeduration', '2000000',
+          '-probesize', '2000000',
+          '-thread_queue_size', '1024',
           '-i', 'pipe:0',
         ];
         if (!hasAudio) {
@@ -1406,11 +1823,14 @@ async function startServer() {
           '-f', ffmpegFormat
         );
         if (ffmpegFormat === 'flv') {
-          args.push('-flvflags', 'no_duration_filesize', '-rtmp_live', 'live');
+          args.push('-flvflags', 'no_duration_filesize');
         } else if (ffmpegFormat === 'mp4') {
           args.push('-movflags', '+frag_keyframe+empty_moov+default_base_moof');
         }
-        args.push(rtmpTarget);
+        // Preserve exact target tcUrl/app for YouTube, Facebook, Twitch, Kick, TikTok, etc.
+        args.push('-rtmp_tcurl', bridge.tcUrl);
+        if (bridge.app) args.push('-rtmp_app', bridge.app);
+        args.push(bridge.localUrl);
 
         sendJson(ws, { type: 'rtmp:connecting', id: destId });
 
@@ -1421,6 +1841,10 @@ async function startServer() {
         } catch (syncErr) {
           const e = syncErr as NodeJS.ErrnoException;
           console.error('[ws/rtmp] sync spawn error:', e.code || e.message);
+          bridge.close();
+          rtmpBridge = null;
+          initializing = false;
+          pendingChunks = [];
           const msg =
             e.code === 'ENOENT'
               ? 'FFmpeg est introuvable sur ce serveur (installez FFmpeg ou utilisez un relais externe wss://).'
@@ -1515,14 +1939,21 @@ async function startServer() {
           }
         });
 
-        proc.on('close', (code) => {
+        proc.on('close', (code, signal) => {
+          const upstreamErr = rtmpBridge?.getLastError() || '';
+          if (rtmpBridge) {
+            rtmpBridge.close();
+            rtmpBridge = null;
+          }
           if (ffmpegProc === proc) ffmpegProc = null;
           if (closingByClient) return;
           if (code !== 0 || !confirmedLive) {
+            const detail = upstreamErr || lastErrorLine || (signal ? `${signal}` : `Exit ${code}`);
+            console.error(`[ws/rtmp] ${platform} failed (${code ?? signal}):`, maskSecret(detail));
             sendJson(ws, {
               type: 'rtmp:error',
               id: destId,
-              message: translateRtmpError(lastErrorLine || `Exit ${code}`, platform),
+              message: translateRtmpError(detail, platform),
             });
           } else {
             sendJson(ws, { type: 'rtmp:stopped', id: destId });
