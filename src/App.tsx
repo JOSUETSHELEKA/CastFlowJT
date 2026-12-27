@@ -7,17 +7,25 @@ import {
   BookOpen,
   Camera,
   CameraOff,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Columns2,
   Copy,
+  Crop,
   Disc,
   Eye,
   EyeOff,
   Film,
+  FlipHorizontal,
+  Folder,
+  FolderMinus,
   FolderOpen,
+  FolderPlus,
+  Gamepad2,
   Grid,
   History,
+  Keyboard,
   Layers,
   LayoutGrid,
   Lock,
@@ -33,6 +41,7 @@ import {
   Music,
   Pause,
   Pencil,
+  Phone,
   Play,
   Plus,
   Presentation,
@@ -62,7 +71,9 @@ import { AudioFiltersModal } from './components/AudioFiltersModal';
 import { AudioMixer } from './components/AudioMixer';
 import { BibleHymnsModal } from './components/BibleHymnsModal';
 import { CameraHubModal } from './components/CameraHubModal';
+import { CameraReturnModal } from './components/CameraReturnModal';
 import { CanvasViewport } from './components/CanvasViewport';
+import { ContextMenu, ContextMenuItem } from './components/ContextMenu';
 import { ChannelPlayer } from './components/ChannelPlayer';
 import { DestinationsModal } from './components/DestinationsModal';
 import { DevicesModal } from './components/DevicesModal';
@@ -79,8 +90,10 @@ import { PerformanceModal } from './components/PerformanceModal';
 import { ProjectModal } from './components/ProjectModal';
 import { ProjectorConfig, ProjectorModal } from './components/ProjectorModal';
 import { SettingsModal } from './components/SettingsModal';
+import { ShortcutsTransitionsModal } from './components/ShortcutsTransitionsModal';
 import { SourceModal } from './components/SourceModal';
 import { TemplatesModal } from './components/TemplatesModal';
+import { VideoStudioModal } from './components/VideoStudioModal';
 import { VirtualSetsModal } from './components/VirtualSetsModal';
 import { ParsedBibleRef } from './data/bibleBooks';
 import { saveCustomBibleVersions } from './data/bibleVersions';
@@ -113,11 +126,18 @@ import {
   DEFAULT_PERFORMANCE_LIMITS,
   DEFAULT_SCENES,
   DEFAULT_SETTINGS,
+  DEFAULT_SHORTCUTS,
+  DEFAULT_TRANSITION_PRESETS,
   getCanvasDimensions,
 } from './data/presets';
 import { FONT_OPTIONS, TRANSITION_OPTIONS } from './data/textTemplates';
 import { VirtualSetPreset } from './data/virtualSets';
 import { StudioAudioEngine } from './engine/audioEngine';
+import {
+  CameraFeedItem,
+  CameraReturnConfig,
+  renderCameraReturnCanvas,
+} from './engine/cameraReturnRenderer';
 import {
   RenderMediaSources,
   TransitionState,
@@ -133,6 +153,7 @@ import {
   MediaDeviceOption,
   selectSupportedRecorderMime,
   startCameraStream,
+  startGameCaptureStream,
   startMicrophoneStream,
   startScreenShareStream,
   stopStream,
@@ -145,6 +166,7 @@ import {
   AudioFilterSettings,
   DuplexGuestInfo,
   FollowedChannel,
+  IntercomMessage,
   LiveChatMessage,
   LiveChatPlatform,
   PerformanceLimits,
@@ -153,13 +175,22 @@ import {
   SceneSource,
   ScriptureOverlayState,
   SourceFitMode,
+  SourceGroup,
+  SourceType,
   StreamDestination,
+  StudioRecordingItem,
   StudioSettings,
   TallyState,
   TextFontFamily,
+  TransitionEasing,
+  TransitionPreset,
   TransitionType,
 } from './types/studio';
-import { formatMediaTime, getLocalMedia } from './utils/mediaStore';
+import {
+  formatMediaTime,
+  getLocalMedia,
+  hydratePersistedMedia,
+} from './utils/mediaStore';
 import { CastFlowProjectFile } from './utils/projectFile';
 import { parseStreamLink } from './utils/streamLinks';
 
@@ -234,6 +265,8 @@ function loadInitialState(): PersistedState {
       settings: {
         ...DEFAULT_SETTINGS,
         ...(parsed.settings || {}),
+        // Never prompt for confirmation when switching scenes
+        lockSceneSwitch: false,
       },
     };
   } catch {
@@ -282,6 +315,39 @@ function areScenesEqual(a: Scene, b: Scene): boolean {
   return JSON.stringify(a.sources) === JSON.stringify(b.sources);
 }
 
+/**
+ * Strips ephemeral blob: URLs and huge embedded slide images before writing to
+ * localStorage so saves stay fast and never overflow the 5 MB quota.
+ * All linked files are stored in IndexedDB and restored automatically on startup.
+ */
+function sanitizeScenesForStorage(list: Scene[]): Scene[] {
+  return list.map((sc) => ({
+    ...sc,
+    sources: sc.sources.map((src) => {
+      if (src.type === 'image' && src.mediaId) {
+        if (
+          src.imageUrl &&
+          (src.imageUrl.startsWith('blob:') || src.imageUrl.length > 32768)
+        ) {
+          return { ...src, imageUrl: undefined };
+        }
+      }
+      if (src.type === 'presentation' && src.mediaId && src.slides?.length) {
+        return {
+          ...src,
+          slides: src.slides.map((sl) =>
+            sl.imageUrl &&
+            (sl.imageUrl.startsWith('blob:') || sl.imageUrl.length > 24576)
+              ? { ...sl, imageUrl: undefined }
+              : sl
+          ),
+        };
+      }
+      return src;
+    }),
+  }));
+}
+
 export default function App() {
   const initialRef = useRef<PersistedState | null>(null);
   if (!initialRef.current) {
@@ -307,6 +373,7 @@ export default function App() {
   const [settings, setSettings] = useState<StudioSettings>(
     initialRef.current.settings
   );
+  const [mediaHydrationTick, setMediaHydrationTick] = useState(0);
 
   // Live hardware capture states
   const [cameraActive, setCameraActive] = useState(false);
@@ -333,6 +400,7 @@ export default function App() {
   const [showTemplates, setShowTemplates] = useState(false);
   const [showDuplex, setShowDuplex] = useState(false);
   const [showCameraHub, setShowCameraHub] = useState(false);
+  const [showCameraReturn, setShowCameraReturn] = useState(false);
   const [showDevices, setShowDevices] = useState(false);
   const [showMultiview, setShowMultiview] = useState(false);
   const [showBible, setShowBible] = useState(false);
@@ -344,7 +412,29 @@ export default function App() {
   const [showHistory, setShowHistory] = useState(false);
   const [showPerformance, setShowPerformance] = useState(false);
   const [showProjector, setShowProjector] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [showVideoStudio, setShowVideoStudio] = useState(false);
+  const [videoStudioRecId, setVideoStudioRecId] = useState<string | null>(null);
+  const [recentRecordings, setRecentRecordings] = useState<StudioRecordingItem[]>([]);
+  const [liveChatInitialTab, setLiveChatInitialTab] = useState<'live' | 'whatsapp'>('live');
+  const [cropMode, setCropMode] = useState(false);
+  const [gameActive, setGameActive] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    title?: string;
+    items: ContextMenuItem[];
+  } | null>(null);
   const [showHeaderMenu, setShowHeaderMenu] = useState(false);
+  const [intercomMessages, setIntercomMessages] = useState<IntercomMessage[]>([]);
+  const [unreadIntercomCount, setUnreadIntercomCount] = useState(0);
+  const showCameraHubRef = useRef(false);
+  useEffect(() => {
+    showCameraHubRef.current = showCameraHub;
+    if (showCameraHub) {
+      setUnreadIntercomCount(0);
+    }
+  }, [showCameraHub]);
   const [perfStats, setPerfStats] = useState<PerformanceStats>({
     fps: 0,
     targetFps: 30,
@@ -393,6 +483,50 @@ export default function App() {
   const projectorBcRef = useRef<BroadcastChannel | null>(null);
   const projectorOffscreenRef = useRef<HTMLCanvasElement | null>(null);
   const projectorScaleCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [cameraReturnConfig, setCameraReturnConfig] =
+    useState<CameraReturnConfig>(() => {
+      const defaults: CameraReturnConfig = {
+        active: false,
+        roomId: generateClientRoomId(),
+        fps: 10,
+        quality: 0.65,
+        layoutMode: 'auto',
+        customCols: 2,
+        pinnedFeedId: null,
+        hiddenFeedIds: [],
+        feedOrder: [],
+        tileAspect: '16:9',
+        gap: 10,
+        showLabels: true,
+        showTally: true,
+        showBattery: true,
+        showClock: true,
+        mirrorAll: false,
+        bgColor: '#090B0E',
+      };
+      try {
+        const raw = localStorage.getItem('castflow-camera-return-v1');
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<CameraReturnConfig>;
+          return {
+            ...defaults,
+            ...parsed,
+            active: false, // require explicit start each session
+            roomId: parsed.roomId || defaults.roomId,
+          };
+        }
+      } catch {
+        // ignore
+      }
+      return defaults;
+    });
+  const [camReturnViewers, setCamReturnViewers] = useState(0);
+  const [camReturnWsConnected, setCamReturnWsConnected] = useState(false);
+  const camReturnWsRef = useRef<WebSocket | null>(null);
+  const camReturnBcRef = useRef<BroadcastChannel | null>(null);
+  const camReturnCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
+  const [renameGroupDraft, setRenameGroupDraft] = useState('');
   const [layoutConfig, setLayoutConfig] = useState<StudioLayoutConfig>(() =>
     loadLayoutConfig()
   );
@@ -452,6 +586,7 @@ export default function App() {
   const [sourceModalState, setSourceModalState] = useState<{
     mode: 'create' | 'edit';
     source?: SceneSource;
+    defaultType?: SourceType;
   } | null>(null);
   const [toast, setToast] = useState<{
     text: string;
@@ -466,6 +601,8 @@ export default function App() {
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const extraCameraStreamsRef = useRef<Map<string, MediaStream>>(new Map());
   const screenStreamRef = useRef<MediaStream | null>(null);
+  const gameStreamRef = useRef<MediaStream | null>(null);
+  const recordingStartAtRef = useRef<number>(0);
   const micStreamRef = useRef<MediaStream | null>(null);
   const duplexHostRef = useRef<DuplexHostController | null>(null);
   const streamHlsRef = useRef<Map<string, Hls>>(new Map());
@@ -477,6 +614,8 @@ export default function App() {
     cameraVideos: new Map(),
     screenVideo: null,
     screenActive: false,
+    gameVideo: null,
+    gameActive: false,
     guestVideos: new Map(),
     guestZooms: new Map(),
     streamVideos: new Map(),
@@ -484,6 +623,8 @@ export default function App() {
     imageCache: new Map(),
   });
   const programCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const mediaSinkRef = useRef<HTMLDivElement | null>(null);
+  const saveDebounceRef = useRef<number | null>(null);
   const transitionRef = useRef<TransitionState | null>(null);
   const programActivatedAtRef = useRef<number>(performance.now());
   const previewActivatedAtRef = useRef<number>(performance.now());
@@ -498,6 +639,24 @@ export default function App() {
     Record<string, { playing: boolean; time: number; duration: number }>
   >({});
   const toastTimerRef = useRef<number | null>(null);
+
+  const mountHiddenVideo = useCallback((vid: HTMLVideoElement) => {
+    const sink = mediaSinkRef.current;
+    if (!sink || vid.parentElement === sink) return;
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.autoplay = true;
+    vid.disableRemotePlayback = true;
+    vid.style.width = '16px';
+    vid.style.height = '16px';
+    sink.appendChild(vid);
+  }, []);
+
+  const unmountHiddenVideo = useCallback((vid: HTMLVideoElement | null | undefined) => {
+    if (vid && vid.parentElement) {
+      vid.parentElement.removeChild(vid);
+    }
+  }, []);
 
   const showToast = useCallback(
     (text: string, tone: 'info' | 'success' | 'error' = 'info') => {
@@ -857,25 +1016,33 @@ export default function App() {
     }
   };
 
-  // Sync persisted state to localStorage + auto-save timestamp + debounced Undo/Redo history
+  // Sync persisted state to localStorage (debounced to prevent UI jank/CPU spikes) + Undo/Redo history
   useEffect(() => {
-    try {
-      const payload: PersistedState = {
-        scenes,
-        audioChannels,
-        destinations: destinations.map((d) => ({
-          ...d,
-          status: 'idle',
-          startedAt: undefined,
-          lastError: undefined,
-        })),
-        settings,
-      };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
-      setLastAutoSavedAt(Date.now());
-    } catch {
-      // ignore quota errors on large embedded data URLs
+    if (saveDebounceRef.current) {
+      window.clearTimeout(saveDebounceRef.current);
     }
+    saveDebounceRef.current = window.setTimeout(() => {
+      try {
+        const payload: PersistedState = {
+          scenes: sanitizeScenesForStorage(scenes),
+          audioChannels,
+          destinations: destinations.map((d) => ({
+            ...d,
+            status: 'idle',
+            startedAt: undefined,
+            lastError: undefined,
+            liveFps: undefined,
+            liveBitrateKbps: undefined,
+            liveFrames: undefined,
+          })),
+          settings,
+        };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+        setLastAutoSavedAt(Date.now());
+      } catch {
+        // ignore quota errors on legacy large embedded data URLs
+      }
+    }, 800);
 
     if (isRestoringHistoryRef.current) {
       isRestoringHistoryRef.current = false;
@@ -921,9 +1088,8 @@ export default function App() {
   }, [audioChannels]);
 
   // Derive active live destinations strictly from confirmed 'live' or 'local' statuses
-  const liveDestinations = destinations.filter(
-    (d) => d.status === 'live' || d.status === 'local'
-  );
+  // Live timer & EN DIRECT tally trigger ONLY when at least one platform confirms actual live reception
+  const liveDestinations = destinations.filter((d) => d.status === 'live');
   const connectingDestinations = destinations.filter(
     (d) => d.status === 'connecting'
   );
@@ -963,6 +1129,79 @@ export default function App() {
     },
     []
   );
+
+  // Automatically rehydrate all linked local files (video, audio, image, presentations) from IndexedDB on startup
+  useEffect(() => {
+    let active = true;
+    const refs: Array<{
+      mediaId: string;
+      type: 'video' | 'audio' | 'image' | 'presentation';
+    }> = [];
+    for (const sc of initialRef.current?.scenes || []) {
+      for (const src of sc.sources) {
+        if (
+          src.mediaId &&
+          (src.type === 'video' ||
+            src.type === 'audio' ||
+            src.type === 'image' ||
+            src.type === 'presentation')
+        ) {
+          refs.push({ mediaId: src.mediaId, type: src.type });
+        }
+      }
+    }
+    if (refs.length === 0) return;
+
+    void hydratePersistedMedia(refs).then((result) => {
+      if (!active) return;
+      const patchScene = (sc: Scene): Scene => {
+        let changed = false;
+        const nextSources = sc.sources.map((src) => {
+          if (src.type === 'image' && src.mediaId) {
+            const url = result.restoredImageUrls.get(src.mediaId);
+            if (url && src.imageUrl !== url) {
+              changed = true;
+              return { ...src, imageUrl: url };
+            }
+          }
+          if (src.type === 'presentation' && src.mediaId) {
+            const restoredSlides = result.restoredPresentations.get(src.mediaId);
+            if (restoredSlides && restoredSlides.length > 0) {
+              changed = true;
+              return { ...src, slides: restoredSlides };
+            }
+          }
+          return src;
+        });
+        return changed ? { ...sc, sources: nextSources } : sc;
+      };
+
+      if (
+        result.restoredImageUrls.size > 0 ||
+        result.restoredPresentations.size > 0
+      ) {
+        isRestoringHistoryRef.current = true;
+        setScenes((prev) => prev.map(patchScene));
+        setProgramScene((prev) => patchScene(prev));
+      }
+
+      if (result.restoredFiles.length > 0) {
+        setMediaHydrationTick((t) => t + 1);
+      }
+
+      if (result.missingIds.length > 0) {
+        showToast(
+          `${result.missingIds.length} fichier(s) local(aux) introuvable(s) sur cet appareil — ouvrez la source pour le relier.`,
+          'info'
+        );
+      }
+    });
+
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Sync local video & MP3 audio elements strictly isolating Aperçu vs Programme
   useEffect(() => {
@@ -1007,7 +1246,7 @@ export default function App() {
         el.preload = 'auto';
         if (el instanceof HTMLVideoElement) {
           el.playsInline = true;
-          el.crossOrigin = 'anonymous';
+          mountHiddenVideo(el);
         }
         bindLocalMediaListeners(el, mediaId);
         programMediaElsRef.current.set(src.id, el);
@@ -1063,7 +1302,7 @@ export default function App() {
         pEl.preload = 'metadata';
         if (pEl instanceof HTMLVideoElement) {
           pEl.playsInline = true;
-          pEl.crossOrigin = 'anonymous';
+          mountHiddenVideo(pEl);
         }
         bindLocalMediaListeners(pEl, mediaId);
         previewMediaElsRef.current.set(mediaId, pEl);
@@ -1089,7 +1328,7 @@ export default function App() {
         videoMap.delete(key);
       }
     }
-  }, [programScene, scenes, previewSceneId, bindLocalMediaListeners]);
+  }, [programScene, scenes, previewSceneId, bindLocalMediaListeners, mountHiddenVideo, mediaHydrationTick]);
 
   useEffect(() => {
     if (!isRecording) {
@@ -1143,6 +1382,7 @@ export default function App() {
         vid.pause();
         vid.removeAttribute('src');
         vid.load();
+        unmountHiddenVideo(vid);
         videos.delete(url);
       }
     }
@@ -1159,6 +1399,7 @@ export default function App() {
       vid.playsInline = true;
       vid.autoplay = true;
       vid.loop = parsed.kind === 'video';
+      mountHiddenVideo(vid);
 
       if (parsed.kind === 'hls') {
         if (vid.canPlayType('application/vnd.apple.mpegurl')) {
@@ -1233,6 +1474,7 @@ export default function App() {
         cameraVideos.clear();
       }
       stopStream(screenStreamRef.current);
+      stopStream(gameStreamRef.current);
       stopStream(micStreamRef.current);
       for (const rec of destRecorders.values()) {
         try {
@@ -1295,29 +1537,69 @@ export default function App() {
         }
         const zoomMap = mediaRef.current.guestZooms;
         for (const g of guests) {
-          zoomMap.set(g.id, g.zoom && g.zoom > 1 ? g.zoom : 1);
+          zoomMap.set(g.id, !g.zoomHw && g.zoom && g.zoom > 1 ? g.zoom : 1);
         }
         setDuplexGuests(guests);
       },
+      onIntercomHistory: (messages) => {
+        setIntercomMessages((prev) => {
+          const merged = new Map<string, IntercomMessage>();
+          for (const m of prev) merged.set(m.id, m);
+          for (const m of messages) merged.set(m.id, m);
+          return Array.from(merged.values())
+            .sort((a, b) => a.at - b.at)
+            .slice(-100);
+        });
+      },
+      onIntercomMessage: (msg) => {
+        let added = false;
+        setIntercomMessages((prev) => {
+          if (prev.some((m) => m.id === msg.id)) return prev;
+          added = true;
+          return [...prev, msg].slice(-100);
+        });
+        if (added && msg.sender === 'camera' && !showCameraHubRef.current) {
+          setUnreadIntercomCount((c) => c + 1);
+          showToast(`${msg.senderName} : ${msg.text}`, 'info');
+        }
+      },
       onGuestStream: (guestId, stream) => {
         let vid = mediaRef.current.guestVideos.get(guestId);
+        const isNew = !vid;
         if (!vid) {
           vid = document.createElement('video');
           vid.muted = true; // Audio routed through Web Audio mixer!
           vid.playsInline = true;
           vid.autoplay = true;
           vid.disableRemotePlayback = true;
+          vid.onloadedmetadata = () => {
+            void vid?.play().catch(() => {});
+          };
+          vid.oncanplay = () => {
+            void vid?.play().catch(() => {});
+          };
           mediaRef.current.guestVideos.set(guestId, vid);
         }
-        vid.srcObject = stream;
+        mountHiddenVideo(vid);
+        if (vid.srcObject !== stream) {
+          vid.srcObject = stream;
+        }
+        for (const track of stream.getTracks()) {
+          track.onunmute = () => {
+            void vid?.play().catch(() => {});
+          };
+        }
         void vid.play().catch(() => {});
         audioEngineRef.current?.attachGuestStream(guestId, stream);
-        showToast('Un invité duplex vient de se connecter', 'success');
+        if (isNew) {
+          showToast('Un invité duplex vient de se connecter', 'success');
+        }
       },
       onGuestStreamRemoved: (guestId) => {
         const vid = mediaRef.current.guestVideos.get(guestId);
         if (vid) {
           vid.srcObject = null;
+          unmountHiddenVideo(vid);
           mediaRef.current.guestVideos.delete(guestId);
         }
         mediaRef.current.guestZooms?.delete(guestId);
@@ -1731,6 +2013,7 @@ export default function App() {
         video.autoplay = true;
         mediaRef.current.cameraVideo = video;
       }
+      mountHiddenVideo(mediaRef.current.cameraVideo);
       mediaRef.current.cameraVideo.srcObject = stream;
       await mediaRef.current.cameraVideo.play();
       mediaRef.current.cameraActive = true;
@@ -1764,9 +2047,15 @@ export default function App() {
     }
   };
 
-  // Toggle Screen Share
-  const handleToggleScreen = async () => {
-    if (screenActive) {
+  // Toggle Screen Share (supports choosing window / monitor / tab and controlling captured audio)
+  const handleToggleScreen = async (opts?: {
+    surface?: 'monitor' | 'window' | 'browser';
+    captureAudio?: boolean;
+    muted?: boolean;
+    forceRepick?: boolean;
+  }) => {
+    const forceRepick = Boolean(opts?.forceRepick);
+    if (screenActive && !forceRepick) {
       stopStream(screenStreamRef.current);
       screenStreamRef.current = null;
       if (mediaRef.current.screenVideo) {
@@ -1780,8 +2069,27 @@ export default function App() {
       return;
     }
 
+    // Close previous capture before re-opening the window picker
+    if (screenActive && forceRepick) {
+      stopStream(screenStreamRef.current);
+      screenStreamRef.current = null;
+      if (mediaRef.current.screenVideo) {
+        mediaRef.current.screenVideo.srcObject = null;
+      }
+      mediaRef.current.screenActive = false;
+      audioEngineRef.current?.detachStream('desktop');
+      setScreenActive(false);
+      setScreenAudioActive(false);
+    }
+
+    const captureAudio = opts?.captureAudio !== false;
+    const surface = opts?.surface ?? 'window';
+
     try {
-      const stream = await startScreenShareStream(settings.resolution);
+      const stream = await startScreenShareStream(settings.resolution, {
+        surface,
+        captureAudio,
+      });
       screenStreamRef.current = stream;
 
       if (!mediaRef.current.screenVideo) {
@@ -1791,14 +2099,35 @@ export default function App() {
         video.autoplay = true;
         mediaRef.current.screenVideo = video;
       }
+      mountHiddenVideo(mediaRef.current.screenVideo);
       mediaRef.current.screenVideo.srcObject = stream;
       await mediaRef.current.screenVideo.play();
       mediaRef.current.screenActive = true;
       setScreenActive(true);
 
+      const audioTracks = stream.getAudioTracks();
+      const shouldMute =
+        opts?.muted !== undefined
+          ? opts.muted
+          : Boolean(audioChannels.find((c) => c.id === 'desktop')?.muted);
+
+      if (audioTracks.length > 0) {
+        audioTracks.forEach((t) => {
+          t.enabled = !shouldMute;
+        });
+      }
+
       const hasSysAudio =
         audioEngineRef.current?.attachStream('desktop', stream) ?? false;
       setScreenAudioActive(hasSysAudio);
+
+      if (opts?.muted !== undefined) {
+        setAudioChannels((prev) =>
+          prev.map((ch) =>
+            ch.id === 'desktop' ? { ...ch, muted: shouldMute } : ch
+          )
+        );
+      }
 
       stream.getVideoTracks()[0]?.addEventListener('ended', () => {
         mediaRef.current.screenActive = false;
@@ -1807,17 +2136,70 @@ export default function App() {
         setScreenAudioActive(false);
       });
 
-      showToast(
-        hasSysAudio
-          ? 'Écran et audio système connectés'
-          : 'Partage d’écran activé',
-        'success'
-      );
+      const surfaceLabel =
+        surface === 'window'
+          ? 'Fenêtre'
+          : surface === 'browser'
+            ? 'Onglet'
+            : 'Écran';
+
+      if (hasSysAudio) {
+        showToast(
+          shouldMute
+            ? `${surfaceLabel} capturé (audio inclus, coupé)`
+            : `${surfaceLabel} et audio capturés`,
+          'success'
+        );
+      } else if (captureAudio) {
+        showToast(
+          `${surfaceLabel} capturé (aucun son détecté sur cette source)`,
+          'info'
+        );
+      } else {
+        showToast(`${surfaceLabel} capturé (sans audio)`, 'success');
+      }
     } catch (err) {
       const msg =
         err instanceof Error ? err.message : 'Capture d’écran refusée.';
       showToast(msg, 'error');
     }
+  };
+
+  const handleToggleScreenAudioMute = (source?: SceneSource) => {
+    const desktopCh = audioChannels.find((c) => c.id === 'desktop');
+    const currentlyMuted =
+      source?.screenAudioMuted !== undefined
+        ? source.screenAudioMuted
+        : Boolean(desktopCh?.muted);
+    const nextMuted = !currentlyMuted;
+
+    screenStreamRef.current?.getAudioTracks().forEach((t) => {
+      t.enabled = !nextMuted;
+    });
+
+    setAudioChannels((prev) =>
+      prev.map((ch) =>
+        ch.id === 'desktop' ? { ...ch, muted: nextMuted } : ch
+      )
+    );
+
+    setScenes((prev) =>
+      prev.map((sc) =>
+        sc.id === editableScene.id
+          ? {
+              ...sc,
+              sources: sc.sources.map((s) =>
+                s.type === 'screen' ? { ...s, screenAudioMuted: nextMuted } : s
+              ),
+            }
+          : sc
+      )
+    );
+
+    showToast(
+      nextMuted ? 'Son de la fenêtre coupé' : 'Son de la fenêtre réactivé',
+      'info'
+    );
   };
 
   // Start or reuse a specific physical camera / capture device stream
@@ -1847,6 +2229,7 @@ export default function App() {
           video.autoplay = true;
           mediaRef.current.cameraVideos.set(deviceId, video);
         }
+        mountHiddenVideo(video);
         video.srcObject = stream;
         await video.play();
         setActiveCamDeviceIds(Array.from(extraCameraStreamsRef.current.keys()));
@@ -1911,7 +2294,102 @@ export default function App() {
     return new MediaStream(tracks);
   };
 
-  // Start / Stop local recording (real downloadable video!)
+  // Toggle Game Capture (60 fps optimized window/fullscreen capture with system audio)
+  const handleToggleGameCapture = async (opts?: {
+    surface?: 'monitor' | 'window' | 'browser';
+    captureAudio?: boolean;
+    muted?: boolean;
+    forceRepick?: boolean;
+  }) => {
+    const forceRepick = Boolean(opts?.forceRepick);
+    if (gameActive && !forceRepick) {
+      stopStream(gameStreamRef.current);
+      gameStreamRef.current = null;
+      if (mediaRef.current.gameVideo) {
+        mediaRef.current.gameVideo.srcObject = null;
+      }
+      mediaRef.current.gameActive = false;
+      setGameActive(false);
+      showToast('Capture de jeu arrêtée', 'info');
+      return;
+    }
+
+    if (gameActive && forceRepick) {
+      stopStream(gameStreamRef.current);
+      gameStreamRef.current = null;
+      if (mediaRef.current.gameVideo) {
+        mediaRef.current.gameVideo.srcObject = null;
+      }
+      mediaRef.current.gameActive = false;
+      setGameActive(false);
+    }
+
+    const captureAudio = opts?.captureAudio !== false;
+    const surface = opts?.surface ?? 'window';
+
+    try {
+      const stream = await startGameCaptureStream(settings.resolution, {
+        surface,
+        captureAudio,
+      });
+      gameStreamRef.current = stream;
+
+      if (!mediaRef.current.gameVideo) {
+        const video = document.createElement('video');
+        video.muted = true;
+        video.playsInline = true;
+        video.autoplay = true;
+        mediaRef.current.gameVideo = video;
+      }
+      mountHiddenVideo(mediaRef.current.gameVideo);
+      mediaRef.current.gameVideo.srcObject = stream;
+      await mediaRef.current.gameVideo.play();
+      mediaRef.current.gameActive = true;
+      setGameActive(true);
+
+      const audioTracks = stream.getAudioTracks();
+      const shouldMute =
+        opts?.muted !== undefined
+          ? opts.muted
+          : Boolean(audioChannels.find((c) => c.id === 'desktop')?.muted);
+      audioTracks.forEach((t) => {
+        t.enabled = !shouldMute;
+      });
+      if (audioTracks.length > 0 && !screenAudioActive) {
+        audioEngineRef.current?.attachStream('desktop', stream);
+      }
+
+      const vTrack = stream.getVideoTracks()[0];
+      if (vTrack) {
+        vTrack.onended = () => {
+          stopStream(gameStreamRef.current);
+          gameStreamRef.current = null;
+          if (mediaRef.current.gameVideo) {
+            mediaRef.current.gameVideo.srcObject = null;
+          }
+          mediaRef.current.gameActive = false;
+          setGameActive(false);
+          showToast('Capture de jeu terminée', 'info');
+        };
+      }
+      showToast(
+        audioTracks.length > 0
+          ? 'Capture de jeu active (60 fps + audio)'
+          : 'Capture de jeu active (60 fps)',
+        'success'
+      );
+    } catch (err) {
+      if (err instanceof Error && err.name === 'NotAllowedError') return;
+      showToast(
+        err instanceof Error
+          ? err.message
+          : 'Impossible de démarrer la capture de jeu.',
+        'error'
+      );
+    }
+  };
+
+  // Start / Stop local recording (configurable format, MP4 by default + Studio Vidéo)
   const handleToggleRecording = () => {
     if (isRecording) {
       recorderRef.current?.stop();
@@ -1925,15 +2403,37 @@ export default function App() {
       return;
     }
 
-    const mime = selectSupportedRecorderMime(settings.outputFormat);
+    const preferredFmt = settings.recordingFormat || 'mp4';
+    const recEnc = settings.recordingEncoder || settings.videoEncoder || 'libx264';
+    const codecPref =
+      preferredFmt === 'webm'
+        ? recEnc === 'libvpx' || settings.outputFormat === 'webm-vp8'
+          ? 'webm-vp8'
+          : 'webm-vp9'
+        : 'mp4-h264';
+    const mime = selectSupportedRecorderMime(codecPref);
+    const recQuality = settings.recordingQuality || 'high';
+    const targetRecBitrateKbps =
+      recQuality === 'same'
+        ? settings.videoBitrateKbps
+        : recQuality === 'lossless'
+          ? 14000
+          : recQuality === 'medium'
+            ? 4500
+            : recQuality === 'low'
+              ? 2500
+              : Math.max(settings.recordingBitrateKbps || 8000, 1500);
+    const targetRecAudioKbps =
+      settings.recordingAudioBitrateKbps || settings.audioBitrateKbps;
     try {
       const recorder = new MediaRecorder(composite, {
         ...(mime ? { mimeType: mime } : {}),
-        videoBitsPerSecond: settings.videoBitrateKbps * 1000,
-        audioBitsPerSecond: settings.audioBitrateKbps * 1000,
+        videoBitsPerSecond: targetRecBitrateKbps * 1000,
+        audioBitsPerSecond: targetRecAudioKbps * 1000,
       });
 
       recordedChunksRef.current = [];
+      recordingStartAtRef.current = Date.now();
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
           recordedChunksRef.current.push(ev.data);
@@ -1941,26 +2441,60 @@ export default function App() {
       };
       recorder.onstop = () => {
         const type = mime || 'video/webm';
-        const ext = type.includes('mp4') ? 'mp4' : 'webm';
+        const isNativeMp4 = type.includes('mp4');
+        const actualExt = isNativeMp4 ? 'mp4' : 'webm';
         const blob = new Blob(recordedChunksRef.current, { type });
+        const durationSec = Math.max(
+          1,
+          Math.round((Date.now() - recordingStartAtRef.current) / 1000)
+        );
+        const recName = `castflow-${new Date()
+          .toISOString()
+          .slice(0, 19)
+          .replace(/[:T]/g, '-')}.${actualExt}`;
+        const recItem: StudioRecordingItem = {
+          id: `rec-${Date.now()}`,
+          name: recName,
+          blob,
+          mimeType: type,
+          format: isNativeMp4 ? 'mp4' : 'webm',
+          sizeBytes: blob.size,
+          createdAt: Date.now(),
+          durationSec,
+        };
+        setRecentRecordings((prev) => [recItem, ...prev].slice(0, 10));
+
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `castflow-${new Date()
-          .toISOString()
-          .slice(0, 19)
-          .replace(/[:T]/g, '-')}.${ext}`;
+        a.download = recName;
         document.body.appendChild(a);
         a.click();
         a.remove();
         window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-        showToast(`Enregistrement téléchargé (.${ext})`, 'success');
+
+        if (preferredFmt !== actualExt) {
+          setVideoStudioRecId(recItem.id);
+          setShowVideoStudio(true);
+          showToast(
+            `Enregistré en .${actualExt} — Studio Vidéo ouvert pour convertir en .${preferredFmt.toUpperCase()}`,
+            'info'
+          );
+        } else {
+          showToast(
+            `Enregistrement téléchargé (.${actualExt}) · Disponible dans Studio Vidéo`,
+            'success'
+          );
+        }
       };
 
       recorder.start(1000);
       recorderRef.current = recorder;
       setIsRecording(true);
-      showToast('Enregistrement local démarré', 'success');
+      showToast(
+        `Enregistrement démarré (format cible : ${preferredFmt.toUpperCase()})`,
+        'success'
+      );
     } catch {
       showToast(
         'Votre navigateur ne prend pas en charge l’enregistrement vidéo.',
@@ -1982,9 +2516,13 @@ export default function App() {
     }
     const ws = destSocketsRef.current.get(id);
     if (ws) {
+      ws.onmessage = null;
       ws.onclose = null;
       ws.onerror = null;
       try {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'stop' }));
+        }
         ws.close();
       } catch {
         // ignore
@@ -1993,71 +2531,226 @@ export default function App() {
     }
   }, []);
 
+  const pickLiveRelayMime = (): string => {
+    const preferH264 =
+      settings.videoEncoder === 'copy' || settings.outputFormat === 'mp4-h264';
+    const candidates = preferH264
+      ? [
+          'video/webm;codecs=h264,opus',
+          'video/webm;codecs=vp8,opus',
+          'video/webm;codecs=vp9,opus',
+          'video/webm',
+          'video/webm;codecs=vp8',
+        ]
+      : [
+          'video/webm;codecs=vp8,opus',
+          'video/webm;codecs=h264,opus',
+          'video/webm;codecs=vp9,opus',
+          'video/webm',
+          'video/webm;codecs=vp8',
+        ];
+    if (typeof MediaRecorder !== 'undefined' && typeof MediaRecorder.isTypeSupported === 'function') {
+      for (const mime of candidates) {
+        if (MediaRecorder.isTypeSupported(mime)) return mime;
+      }
+    }
+    return selectSupportedRecorderMime('auto');
+  };
+
   const handleStartDestination = (id: string) => {
     const dest = destinations.find((d) => d.id === id);
     if (!dest) return;
-    if (
-      dest.status === 'live' ||
-      dest.status === 'local' ||
-      dest.status === 'connecting'
-    ) {
+    if (dest.status === 'live' || dest.status === 'connecting') {
       return;
     }
 
-    const relayUrl = settings.relayWsUrl.trim();
-    if (relayUrl) {
-      const composite = buildCompositeStream();
-      if (!composite) return;
+    const serverUrl = (dest.serverUrl || '').trim();
+    const streamKey = (dest.streamKey || '').trim();
 
-      // Status becomes 'connecting' first — timer does NOT start until confirmed 'live'
+    if (!/^rtmps?:\/\//i.test(serverUrl)) {
       setDestinations((prev) =>
         prev.map((d) =>
           d.id === id
-            ? { ...d, status: 'connecting', startedAt: undefined, lastError: undefined }
+            ? {
+                ...d,
+                status: 'error',
+                startedAt: undefined,
+                lastError: 'URL RTMP/RTMPS invalide',
+              }
             : d
         )
       );
+      showToast(
+        `${dest.name} : renseignez une URL rtmp:// ou rtmps:// valide.`,
+        'error'
+      );
+      setShowDestinations(true);
+      return;
+    }
 
-      try {
-        const ws = new WebSocket(relayUrl);
-        destSocketsRef.current.set(id, ws);
-        ws.onopen = () => {
-          ws.send(
-            JSON.stringify({
-              type: 'init',
-              destinations: [
-                {
-                  id: dest.id,
-                  platform: dest.platform,
-                  serverUrl: dest.serverUrl,
-                  streamKey: dest.streamKey,
-                  bitrateKbps: dest.bitrateKbps,
-                },
-              ],
-            })
-          );
-          const mime = selectSupportedRecorderMime(settings.outputFormat);
-          const rec = new MediaRecorder(composite, {
-            ...(mime ? { mimeType: mime } : {}),
-            videoBitsPerSecond:
-              (dest.bitrateKbps || settings.videoBitrateKbps) * 1000,
-            audioBitsPerSecond: settings.audioBitrateKbps * 1000,
-          });
-          rec.ondataavailable = (ev) => {
-            if (ev.data.size > 0 && ws.readyState === WebSocket.OPEN) {
-              ws.send(ev.data);
+    if (!streamKey) {
+      setDestinations((prev) =>
+        prev.map((d) =>
+          d.id === id
+            ? {
+                ...d,
+                status: 'error',
+                startedAt: undefined,
+                lastError: 'Clé de stream manquante',
+              }
+            : d
+        )
+      );
+      showToast(
+        `${dest.name} : ajoutez votre clé de stream avant de lancer le direct.`,
+        'error'
+      );
+      setShowDestinations(true);
+      return;
+    }
+
+    const composite = buildCompositeStream();
+    if (!composite) {
+      showToast('Aperçu programme indisponible pour démarrer le flux.', 'error');
+      return;
+    }
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const relayUrl =
+      settings.relayWsUrl.trim() || `${proto}//${window.location.host}/ws/rtmp`;
+    const hasAudio = composite.getAudioTracks().length > 0;
+
+    // Status becomes 'connecting' first — chrono does NOT start until confirmed 'rtmp:live' by the platform
+    setDestinations((prev) =>
+      prev.map((d) =>
+        d.id === id
+          ? {
+              ...d,
+              status: 'connecting',
+              startedAt: undefined,
+              lastError: undefined,
+              liveFps: undefined,
+              liveBitrateKbps: undefined,
+              liveFrames: undefined,
             }
-          };
-          rec.start(250);
-          destRecordersRef.current.set(id, rec);
+          : d
+      )
+    );
+    showToast(`Connexion directe vers ${dest.name}…`, 'info');
+
+    try {
+      const ws = new WebSocket(relayUrl);
+      destSocketsRef.current.set(id, ws);
+
+      ws.onopen = () => {
+        const mime = pickLiveRelayMime();
+        ws.send(
+          JSON.stringify({
+            type: 'init',
+            hasAudio,
+            inputMime: mime,
+            fps: settings.fps,
+            audioBitrateKbps: settings.audioBitrateKbps,
+            streamFormat: settings.streamFormat || 'flv',
+            videoEncoder: settings.videoEncoder || 'libx264',
+            audioEncoder: settings.audioEncoder || 'aac',
+            audioSampleRate: settings.audioSampleRate || 44100,
+            rateControl: settings.rateControl || 'CBR',
+            crfValue: settings.crfValue ?? 23,
+            x264Preset: settings.x264Preset || 'ultrafast',
+            x264Profile: settings.x264Profile || 'main',
+            x264Tune: settings.x264Tune || 'zerolatency',
+            keyframeIntervalSec: settings.keyframeIntervalSec || 2,
+            destination: {
+              id: dest.id,
+              platform: dest.platform,
+              serverUrl,
+              streamKey,
+              bitrateKbps: dest.bitrateKbps || settings.videoBitrateKbps,
+              audioBitrateKbps: settings.audioBitrateKbps,
+            },
+            destinations: [
+              {
+                id: dest.id,
+                platform: dest.platform,
+                serverUrl,
+                streamKey,
+                bitrateKbps: dest.bitrateKbps || settings.videoBitrateKbps,
+              },
+            ],
+          })
+        );
+
+        const rec = new MediaRecorder(composite, {
+          ...(mime ? { mimeType: mime } : {}),
+          videoBitsPerSecond:
+            (dest.bitrateKbps || settings.videoBitrateKbps) * 1000,
+          audioBitsPerSecond: settings.audioBitrateKbps * 1000,
+        });
+        rec.ondataavailable = (ev) => {
+          if (
+            ev.data.size > 0 &&
+            ws.readyState === WebSocket.OPEN &&
+            ws.bufferedAmount < 4_000_000
+          ) {
+            ws.send(ev.data);
+          }
+        };
+        rec.start(250);
+        destRecordersRef.current.set(id, rec);
+      };
+
+      ws.onmessage = (ev) => {
+        let msg: {
+          type?: string;
+          startedAt?: number;
+          fps?: number;
+          bitrateKbps?: number;
+          frames?: number;
+          message?: string;
+        };
+        try {
+          msg = JSON.parse(String(ev.data));
+        } catch {
+          return;
+        }
+        if (msg.type === 'rtmp:live' || msg.type === 'live') {
+          const confirmedAt = msg.startedAt || Date.now();
           setDestinations((prev) =>
             prev.map((d) =>
-              d.id === id ? { ...d, status: 'live', startedAt: Date.now() } : d
+              d.id === id
+                ? {
+                    ...d,
+                    status: 'live',
+                    startedAt: d.startedAt || confirmedAt,
+                    lastError: undefined,
+                    liveFps: msg.fps,
+                    liveBitrateKbps: msg.bitrateKbps,
+                    liveFrames: msg.frames,
+                  }
+                : d
             )
           );
-          showToast(`En direct sur ${dest.name}`, 'success');
-        };
-        ws.onerror = () => {
+          showToast(
+            `En direct sur ${dest.name} ! Le chrono a démarré.`,
+            'success'
+          );
+        } else if (msg.type === 'rtmp:stats') {
+          setDestinations((prev) =>
+            prev.map((d) =>
+              d.id === id && d.status === 'live'
+                ? {
+                    ...d,
+                    liveFps: msg.fps ?? d.liveFps,
+                    liveBitrateKbps: msg.bitrateKbps ?? d.liveBitrateKbps,
+                    liveFrames: msg.frames ?? d.liveFrames,
+                  }
+                : d
+            )
+          );
+        } else if (msg.type === 'rtmp:error' || msg.type === 'error') {
+          const errMsg =
+            msg.message || `Connexion refusée par ${dest.name}.`;
           stopDestinationInternal(id);
           setDestinations((prev) =>
             prev.map((d) =>
@@ -2066,51 +2759,96 @@ export default function App() {
                     ...d,
                     status: 'error',
                     startedAt: undefined,
-                    lastError: 'Connexion au relais impossible',
+                    lastError: errMsg,
+                    liveFps: undefined,
+                    liveBitrateKbps: undefined,
                   }
                 : d
             )
           );
-          showToast(
-            `${dest.name} : connexion au relais WebSocket impossible.`,
-            'error'
-          );
-        };
-        ws.onclose = () => {
-          destRecordersRef.current.get(id)?.stop();
-          destRecordersRef.current.delete(id);
-          destSocketsRef.current.delete(id);
+          showToast(`${dest.name} : ${errMsg}`, 'error');
+        } else if (msg.type === 'rtmp:stopped') {
+          stopDestinationInternal(id);
           setDestinations((prev) =>
             prev.map((d) =>
-              d.id === id && (d.status === 'live' || d.status === 'connecting')
-                ? { ...d, status: 'idle', startedAt: undefined }
+              d.id === id
+                ? {
+                    ...d,
+                    status: 'idle',
+                    startedAt: undefined,
+                    liveFps: undefined,
+                    liveBitrateKbps: undefined,
+                  }
                 : d
             )
           );
-        };
-      } catch {
+        }
+      };
+
+      ws.onerror = () => {
+        stopDestinationInternal(id);
         setDestinations((prev) =>
           prev.map((d) =>
             d.id === id
-              ? { ...d, status: 'error', startedAt: undefined }
+              ? {
+                  ...d,
+                  status: 'error',
+                  startedAt: undefined,
+                  lastError: 'Connexion au relais impossible',
+                }
               : d
           )
         );
-        showToast('URL de relais WebSocket invalide.', 'error');
-      }
-      return;
-    }
+        showToast(
+          `${dest.name} : connexion au relais RTMP impossible.`,
+          'error'
+        );
+      };
 
-    // Honest local broadcast mode when no external WS->RTMP relay is configured
-    setDestinations((prev) =>
-      prev.map((d) =>
-        d.id === id ? { ...d, status: 'local', startedAt: Date.now() } : d
-      )
-    );
-    showToast(
-      `${dest.name} actif en direct local (test). Ajoutez un relais wss:// pour diffuser en RTMP.`,
-      'info'
-    );
+      ws.onclose = () => {
+        const rec = destRecordersRef.current.get(id);
+        if (rec) {
+          try {
+            if (rec.state !== 'inactive') rec.stop();
+          } catch {
+            // ignore
+          }
+          destRecordersRef.current.delete(id);
+        }
+        destSocketsRef.current.delete(id);
+        setDestinations((prev) =>
+          prev.map((d) =>
+            d.id === id && (d.status === 'live' || d.status === 'connecting')
+              ? {
+                  ...d,
+                  status: d.status === 'connecting' ? 'error' : 'idle',
+                  lastError:
+                    d.status === 'connecting'
+                      ? d.lastError || 'Connexion fermée avant réception du flux'
+                      : d.lastError,
+                  startedAt: undefined,
+                  liveFps: undefined,
+                  liveBitrateKbps: undefined,
+                }
+              : d
+          )
+        );
+      };
+    } catch {
+      setDestinations((prev) =>
+        prev.map((d) =>
+          d.id === id
+            ? {
+                ...d,
+                status: 'error',
+                startedAt: undefined,
+                lastError: 'URL de relais invalide',
+              }
+            : d
+        )
+      );
+      showToast('URL de relais WebSocket invalide.', 'error');
+    }
   };
 
   const handleStopDestination = (id: string) => {
@@ -2119,7 +2857,15 @@ export default function App() {
     setDestinations((prev) =>
       prev.map((d) =>
         d.id === id
-          ? { ...d, status: 'idle', startedAt: undefined, lastError: undefined }
+          ? {
+              ...d,
+              status: 'idle',
+              startedAt: undefined,
+              lastError: undefined,
+              liveFps: undefined,
+              liveBitrateKbps: undefined,
+              liveFrames: undefined,
+            }
           : d
       )
     );
@@ -2135,20 +2881,13 @@ export default function App() {
       setShowDestinations(true);
       return;
     }
-    const relayUrl = settings.relayWsUrl.trim();
-    if (!relayUrl) {
-      const now = Date.now();
-      setDestinations((prev) =>
-        prev.map((d) =>
-          d.enabled && d.status !== 'live' && d.status !== 'local'
-            ? { ...d, status: 'local', startedAt: now }
-            : d
-        )
-      );
+    const missingKey = enabled.filter((d) => !(d.streamKey || '').trim());
+    if (missingKey.length === enabled.length) {
       showToast(
-        `Direct local actif sur ${enabled.length} plateforme${enabled.length > 1 ? 's' : ''}. Ajoutez un relais wss:// pour pousser en RTMP.`,
-        'info'
+        'Ajoutez au moins une clé de stream (Facebook, YouTube, Twitch…) avant de lancer.',
+        'error'
       );
+      setShowDestinations(true);
       return;
     }
     enabled.forEach((d) => {
@@ -2258,7 +2997,7 @@ export default function App() {
       el.muted = !!src.mediaMuted;
       if (el instanceof HTMLVideoElement) {
         el.playsInline = true;
-        el.crossOrigin = 'anonymous';
+        mountHiddenVideo(el);
         mediaRef.current.localVideos?.set(src.mediaId, el);
       }
       bindLocalMediaListeners(el, src.mediaId);
@@ -2492,7 +3231,9 @@ export default function App() {
   const triggerTransition = (
     targetScene?: Scene,
     overrideType?: TransitionType,
-    bypassLock = false
+    bypassLock = false,
+    overrideDurationMs?: number,
+    overrideEasing?: TransitionEasing
   ) => {
     const next = cloneScene(targetScene || previewScene);
     const sceneChanged = !areScenesEqual(next, programScene);
@@ -2502,35 +3243,23 @@ export default function App() {
 
     if (!sceneChanged && !scriptureChanged) return;
 
-    // Scene protection: require explicit confirmation before switching away from the active program scene
-    const programMeta = scenes.find((s) => s.id === programScene.id);
-    const lockActive =
-      (settings.lockSceneSwitch ?? true) || Boolean(programMeta?.locked);
-    if (
-      !bypassLock &&
-      sceneChanged &&
-      next.id !== programScene.id &&
-      lockActive
-    ) {
-      setPendingSceneLeave({
-        kind: 'transition',
-        targetSceneId: next.id,
-        overrideType,
-        fromName: programScene.name,
-        targetName: next.name,
-      });
-      return;
-    }
+    // Instant scene transitions with zero confirmation dialog
+    void bypassLock;
 
     if (sceneChanged) {
       const now = performance.now();
       programActivatedAtRef.current = now;
+      const chosenType = overrideType || settings.transitionType;
       transitionRef.current = {
         fromScene: programScene,
         toScene: next,
-        type: overrideType || settings.transitionType,
+        type: chosenType,
         startTimeMs: now,
-        durationMs: overrideType === 'cut' ? 0 : settings.transitionDurationMs,
+        durationMs:
+          chosenType === 'cut'
+            ? 0
+            : (overrideDurationMs ?? settings.transitionDurationMs),
+        easing: overrideEasing || settings.transitionEasing || 'easeOut',
       };
       setProgramScene(cloneScene(next));
     }
@@ -2551,32 +3280,17 @@ export default function App() {
       type: settings.transitionType === 'cut' ? 'fade' : settings.transitionType,
       startTimeMs: performance.now(),
       durationMs: settings.transitionDurationMs,
+      easing: settings.transitionEasing || 'easeOut',
       manualProgress: progress,
     };
   };
 
   const handleTBarRelease = (progress: number, bypassLock = false) => {
+    void bypassLock;
     transitionRef.current = null;
     if (progress >= 0.5) {
       const next = cloneScene(previewScene);
       const sceneChanged = !areScenesEqual(next, programScene);
-      const programMeta = scenes.find((s) => s.id === programScene.id);
-      const lockActive =
-        (settings.lockSceneSwitch ?? true) || Boolean(programMeta?.locked);
-      if (
-        !bypassLock &&
-        sceneChanged &&
-        next.id !== programScene.id &&
-        lockActive
-      ) {
-        setPendingSceneLeave({
-          kind: 'tbar',
-          targetSceneId: next.id,
-          fromName: programScene.name,
-          targetName: next.name,
-        });
-        return;
-      }
       if (sceneChanged) {
         programActivatedAtRef.current = performance.now();
         setProgramScene(next);
@@ -2590,24 +3304,11 @@ export default function App() {
     }
   };
 
-  const handleSelectScene = (sceneId: string, bypassLock = false) => {
+  const handleSelectScene = (sceneId: string) => {
     if (sceneId === previewSceneId) return;
-    const currentPreview = scenes.find((s) => s.id === previewSceneId);
-    const targetScene = scenes.find((s) => s.id === sceneId);
-    const lockActive =
-      (settings.lockSceneSwitch ?? true) || Boolean(currentPreview?.locked);
-    if (!bypassLock && currentPreview && targetScene && lockActive) {
-      setPendingSceneLeave({
-        kind: 'preview',
-        targetSceneId: sceneId,
-        fromName: currentPreview.name,
-        targetName: targetScene.name,
-      });
-      return;
-    }
     setSelectedSourceId(null);
     previewActivatedAtRef.current = performance.now();
-    // Always stage in PREVIEW first — never switch Direct until operator clicks Transition
+    // Instant cursor selection in Aperçu with zero confirmation dialog
     setPreviewSceneId(sceneId);
   };
 
@@ -2616,7 +3317,7 @@ export default function App() {
     setPendingSceneLeave(null);
     if (!req) return;
     if (req.kind === 'preview' && req.targetSceneId) {
-      handleSelectScene(req.targetSceneId, true);
+      handleSelectScene(req.targetSceneId);
     } else if (req.kind === 'transition') {
       const target = req.targetSceneId
         ? scenes.find((s) => s.id === req.targetSceneId)
@@ -2772,16 +3473,6 @@ export default function App() {
       showToast('Vous devez conserver au moins une scène.', 'info');
       return;
     }
-    const target = scenes.find((s) => s.id === sceneId);
-    if (target && (target.locked || (settings.lockSceneSwitch ?? true))) {
-      setPendingSceneLeave({
-        kind: 'delete',
-        targetSceneId: sceneId,
-        fromName: target.name,
-        targetName: 'Supprimer définitivement',
-      });
-      return;
-    }
     const nextList = scenes.filter((s) => s.id !== sceneId);
     setScenes(nextList);
     if (previewSceneId === sceneId) setPreviewSceneId(nextList[0].id);
@@ -2907,6 +3598,7 @@ export default function App() {
   };
 
   const handleSaveSourceModal = (source: SceneSource) => {
+    const alreadyExists = editableScene.sources.some((s) => s.id === source.id);
     setScenes((prev) =>
       prev.map((sc) => {
         if (sc.id !== editableScene.id) return sc;
@@ -2921,7 +3613,54 @@ export default function App() {
     );
     setSelectedSourceId(source.id);
     setSourceModalState(null);
-    if (source.type === 'camera' && source.deviceId) {
+    if (source.type === 'screen') {
+      const muted = Boolean(source.screenAudioMuted);
+      const captureAudio = source.screenAudioEnabled !== false;
+      const surface = source.screenSurface || 'window';
+      if (!alreadyExists || !screenActive) {
+        void handleToggleScreen({
+          surface,
+          captureAudio,
+          muted,
+          forceRepick: false,
+        });
+      } else {
+        screenStreamRef.current?.getAudioTracks().forEach((t) => {
+          t.enabled = !muted;
+        });
+        setAudioChannels((prev) =>
+          prev.map((ch) => (ch.id === 'desktop' ? { ...ch, muted } : ch))
+        );
+        showToast(
+          muted
+            ? 'Capture mise à jour (son coupé)'
+            : 'Capture d’écran mise à jour',
+          'success'
+        );
+      }
+    } else if (source.type === 'gameCapture') {
+      const muted = Boolean(source.screenAudioMuted);
+      const captureAudio = source.screenAudioEnabled !== false;
+      const surface = source.screenSurface || 'window';
+      if (!alreadyExists || !gameActive) {
+        void handleToggleGameCapture({
+          surface,
+          captureAudio,
+          muted,
+          forceRepick: false,
+        });
+      } else {
+        gameStreamRef.current?.getAudioTracks().forEach((t) => {
+          t.enabled = !muted;
+        });
+        showToast(
+          muted
+            ? 'Capture de jeu mise à jour (son coupé)'
+            : 'Capture de jeu mise à jour',
+          'success'
+        );
+      }
+    } else if (source.type === 'camera' && source.deviceId) {
       void ensureCameraDeviceStream(
         source.deviceId,
         source.cameraResolution || settings.resolution
@@ -2989,6 +3728,579 @@ export default function App() {
     );
   };
 
+  const handleDuplicateSource = (sourceId: string) => {
+    const src = editableScene.sources.find((s) => s.id === sourceId);
+    if (!src) return;
+    const copy: SceneSource = {
+      ...src,
+      id: `src-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      name: `${src.name} (copie)`,
+      x: Math.min(0.85, src.x + 0.03),
+      y: Math.min(0.85, src.y + 0.03),
+      crop: src.crop ? { ...src.crop } : undefined,
+      chromaKey: src.chromaKey ? { ...src.chromaKey } : undefined,
+    };
+    setScenes((prev) =>
+      prev.map((sc) =>
+        sc.id === editableScene.id
+          ? { ...sc, sources: [...sc.sources, copy] }
+          : sc
+      )
+    );
+    setSelectedSourceId(copy.id);
+    showToast(`Source « ${src.name} » dupliquée`, 'success');
+  };
+
+  const handleOrderSourceExtreme = (
+    sourceId: string,
+    position: 'front' | 'back'
+  ) => {
+    setScenes((prev) =>
+      prev.map((sc) => {
+        if (sc.id !== editableScene.id) return sc;
+        const idx = sc.sources.findIndex((s) => s.id === sourceId);
+        if (idx === -1) return sc;
+        const next = [...sc.sources];
+        const [item] = next.splice(idx, 1);
+        if (position === 'front') next.push(item);
+        else next.unshift(item);
+        return { ...sc, sources: next };
+      })
+    );
+  };
+
+  // --- OBS-style Source Groups ---
+  const handleCreateGroup = (name?: string, initialSourceId?: string) => {
+    const existingCount = (editableScene.groups || []).length;
+    const grp: SourceGroup = {
+      id: `grp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      name: (name || `Groupe ${existingCount + 1}`).trim() || `Groupe ${existingCount + 1}`,
+      visible: true,
+      locked: false,
+      collapsed: false,
+      opacity: 1,
+    };
+    setScenes((prev) =>
+      prev.map((sc) => {
+        if (sc.id !== editableScene.id) return sc;
+        return {
+          ...sc,
+          groups: [...(sc.groups || []), grp],
+          sources: initialSourceId
+            ? sc.sources.map((s) =>
+                s.id === initialSourceId ? { ...s, groupId: grp.id } : s
+              )
+            : sc.sources,
+        };
+      })
+    );
+    showToast(`Groupe « ${grp.name} » créé`, 'success');
+    return grp.id;
+  };
+
+  const handleRenameGroup = (groupId: string, name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    setScenes((prev) =>
+      prev.map((sc) =>
+        sc.id === editableScene.id
+          ? {
+              ...sc,
+              groups: (sc.groups || []).map((g) =>
+                g.id === groupId ? { ...g, name: trimmed } : g
+              ),
+            }
+          : sc
+      )
+    );
+  };
+
+  const handleUpdateGroup = (groupId: string, patch: Partial<SourceGroup>) => {
+    setScenes((prev) =>
+      prev.map((sc) =>
+        sc.id === editableScene.id
+          ? {
+              ...sc,
+              groups: (sc.groups || []).map((g) =>
+                g.id === groupId ? { ...g, ...patch } : g
+              ),
+            }
+          : sc
+      )
+    );
+  };
+
+  const handleAssignSourceToGroup = (
+    sourceId: string,
+    groupId: string | undefined
+  ) => {
+    setScenes((prev) =>
+      prev.map((sc) =>
+        sc.id === editableScene.id
+          ? {
+              ...sc,
+              sources: sc.sources.map((s) =>
+                s.id === sourceId ? { ...s, groupId } : s
+              ),
+            }
+          : sc
+      )
+    );
+    const targetGrp = (editableScene.groups || []).find((g) => g.id === groupId);
+    showToast(
+      targetGrp
+        ? `Source ajoutée au groupe « ${targetGrp.name} »`
+        : 'Source retirée du groupe',
+      'info'
+    );
+  };
+
+  const handleMoveGroupLayer = (groupId: string, direction: 'up' | 'down') => {
+    setScenes((prev) =>
+      prev.map((sc) => {
+        if (sc.id !== editableScene.id) return sc;
+        const next = [...sc.sources];
+        if (direction === 'up') {
+          for (let i = next.length - 2; i >= 0; i--) {
+            if (next[i].groupId === groupId && next[i + 1].groupId !== groupId) {
+              const tmp = next[i];
+              next[i] = next[i + 1];
+              next[i + 1] = tmp;
+            }
+          }
+        } else {
+          for (let i = 1; i < next.length; i++) {
+            if (next[i].groupId === groupId && next[i - 1].groupId !== groupId) {
+              const tmp = next[i];
+              next[i] = next[i - 1];
+              next[i - 1] = tmp;
+            }
+          }
+        }
+        return { ...sc, sources: next };
+      })
+    );
+  };
+
+  const handleDuplicateGroup = (groupId: string) => {
+    const grp = (editableScene.groups || []).find((g) => g.id === groupId);
+    if (!grp) return;
+    const newGrpId = `grp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+    const newGrp: SourceGroup = { ...grp, id: newGrpId, name: `${grp.name} (copie)` };
+    const copies = editableScene.sources
+      .filter((s) => s.groupId === groupId)
+      .map((s) => ({
+        ...s,
+        id: `src-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: `${s.name} (copie)`,
+        groupId: newGrpId,
+        x: Math.min(0.85, s.x + 0.025),
+        y: Math.min(0.85, s.y + 0.025),
+        crop: s.crop ? { ...s.crop } : undefined,
+        chromaKey: s.chromaKey ? { ...s.chromaKey } : undefined,
+      }));
+    setScenes((prev) =>
+      prev.map((sc) =>
+        sc.id === editableScene.id
+          ? {
+              ...sc,
+              groups: [...(sc.groups || []), newGrp],
+              sources: [...sc.sources, ...copies],
+            }
+          : sc
+      )
+    );
+    showToast(`Groupe « ${grp.name} » dupliqué`, 'success');
+  };
+
+  const handleDeleteGroup = (groupId: string, deleteSources: boolean) => {
+    const grp = (editableScene.groups || []).find((g) => g.id === groupId);
+    setScenes((prev) =>
+      prev.map((sc) => {
+        if (sc.id !== editableScene.id) return sc;
+        return {
+          ...sc,
+          groups: (sc.groups || []).filter((g) => g.id !== groupId),
+          sources: deleteSources
+            ? sc.sources.filter((s) => s.groupId !== groupId)
+            : sc.sources.map((s) =>
+                s.groupId === groupId ? { ...s, groupId: undefined } : s
+              ),
+        };
+      })
+    );
+    showToast(
+      deleteSources
+        ? `Groupe « ${grp?.name || ''} » et ses sources supprimés`
+        : `Groupe dissous (sources conservées)`,
+      'info'
+    );
+  };
+
+  const openGroupContextMenu = (
+    grp: SourceGroup,
+    clientX: number,
+    clientY: number
+  ) => {
+    setContextMenu({
+      x: clientX,
+      y: clientY,
+      title: `Groupe · ${grp.name}`,
+      items: [
+        {
+          id: 'grp-rename',
+          label: 'Renommer le groupe',
+          icon: Pencil,
+          onSelect: () => {
+            setRenamingGroupId(grp.id);
+            setRenameGroupDraft(grp.name);
+          },
+        },
+        {
+          id: 'grp-vis',
+          label: grp.visible ? 'Masquer tout le groupe' : 'Afficher tout le groupe',
+          icon: grp.visible ? EyeOff : Eye,
+          onSelect: () => handleUpdateGroup(grp.id, { visible: !grp.visible }),
+        },
+        {
+          id: 'grp-lock',
+          label: grp.locked ? 'Déverrouiller le groupe' : 'Verrouiller le groupe',
+          icon: grp.locked ? Unlock : Lock,
+          onSelect: () => handleUpdateGroup(grp.id, { locked: !grp.locked }),
+        },
+        {
+          id: 'grp-up',
+          label: 'Monter tout le groupe',
+          icon: ArrowUp,
+          dividerAbove: true,
+          onSelect: () => handleMoveGroupLayer(grp.id, 'up'),
+        },
+        {
+          id: 'grp-down',
+          label: 'Descendre tout le groupe',
+          icon: ArrowDown,
+          onSelect: () => handleMoveGroupLayer(grp.id, 'down'),
+        },
+        {
+          id: 'grp-dup',
+          label: 'Dupliquer le groupe',
+          icon: Copy,
+          onSelect: () => handleDuplicateGroup(grp.id),
+        },
+        {
+          id: 'grp-ungroup',
+          label: 'Dégrouper (conserver les sources)',
+          icon: FolderMinus,
+          dividerAbove: true,
+          onSelect: () => handleDeleteGroup(grp.id, false),
+        },
+        {
+          id: 'grp-delete-all',
+          label: 'Supprimer le groupe et ses sources',
+          icon: Trash2,
+          danger: true,
+          onSelect: () => handleDeleteGroup(grp.id, true),
+        },
+      ],
+    });
+  };
+
+  const openSourceContextMenu = (
+    sourceId: string | null,
+    clientX: number,
+    clientY: number
+  ) => {
+    if (!sourceId) {
+      setContextMenu({
+        x: clientX,
+        y: clientY,
+        title: `Scène · ${editableScene.name}`,
+        items: [
+          {
+            id: 'add-source',
+            label: 'Ajouter une source…',
+            icon: Plus,
+            onSelect: () => setSourceModalState({ mode: 'create' }),
+          },
+          {
+            id: 'add-game',
+            label: 'Ajouter une capture de jeu…',
+            icon: Gamepad2,
+            onSelect: () =>
+              setSourceModalState({ mode: 'create', defaultType: 'gameCapture' }),
+          },
+          {
+            id: 'fit-scene',
+            label: 'Adapter la scène au format',
+            icon: Maximize2,
+            onSelect: () => handleFitSceneToFormat(),
+          },
+          {
+            id: 'open-video-studio',
+            label: 'Ouvrir Studio Vidéo / Convertisseur',
+            icon: Film,
+            dividerAbove: true,
+            onSelect: () => setShowVideoStudio(true),
+          },
+          {
+            id: 'open-whatsapp',
+            label: 'Ouvrir l’onglet WhatsApp',
+            icon: Phone,
+            onSelect: () => {
+              setLiveChatInitialTab('whatsapp');
+              setShowLiveChat(true);
+            },
+          },
+        ],
+      });
+      return;
+    }
+
+    const src = editableScene.sources.find((s) => s.id === sourceId);
+    if (!src) return;
+    setSelectedSourceId(src.id);
+    const hasCrop = Boolean(
+      src.crop &&
+        (src.crop.top > 0 ||
+          src.crop.right > 0 ||
+          src.crop.bottom > 0 ||
+          src.crop.left > 0)
+    );
+    const isMediaLike =
+      src.type === 'camera' ||
+      src.type === 'phoneCam' ||
+      src.type === 'guest' ||
+      src.type === 'video' ||
+      src.type === 'screen' ||
+      src.type === 'gameCapture' ||
+      src.type === 'streamLink' ||
+      src.type === 'image' ||
+      src.type === 'presentation' ||
+      src.type === 'scene';
+
+    const items: ContextMenuItem[] = [
+      {
+        id: 'edit-params',
+        label: 'Paramètres de l’élément…',
+        icon: Settings,
+        onSelect: () => setSourceModalState({ mode: 'edit', source: src }),
+      },
+      ...(isMediaLike
+        ? [
+            {
+              id: 'toggle-crop',
+              label:
+                cropMode && selectedSourceId === src.id
+                  ? 'Quitter le mode rognage'
+                  : 'Rogner sur l’aperçu',
+              icon: Crop,
+              active: cropMode && selectedSourceId === src.id,
+              disabled: src.locked,
+              onSelect: () => {
+                setSelectedSourceId(src.id);
+                setCropMode((prev) =>
+                  selectedSourceId === src.id ? !prev : true
+                );
+              },
+            },
+          ]
+        : []),
+      ...(hasCrop
+        ? [
+            {
+              id: 'reset-crop',
+              label: 'Réinitialiser le rognage',
+              icon: RefreshCw,
+              onSelect: () => handleUpdateSource(src.id, { crop: undefined }),
+            },
+          ]
+        : []),
+      ...(src.type === 'gameCapture'
+        ? [
+            {
+              id: 'repick-game',
+              label: 'Choisir / changer le jeu capturé',
+              icon: Gamepad2,
+              onSelect: () =>
+                void handleToggleGameCapture({
+                  surface: src.screenSurface || 'window',
+                  captureAudio: src.screenAudioEnabled !== false,
+                  muted: Boolean(src.screenAudioMuted),
+                  forceRepick: true,
+                }),
+            },
+          ]
+        : []),
+      ...(src.type === 'screen'
+        ? [
+            {
+              id: 'repick-screen',
+              label: 'Choisir / changer la fenêtre',
+              icon: Monitor,
+              onSelect: () =>
+                void handleToggleScreen({
+                  surface: src.screenSurface || 'window',
+                  captureAudio: src.screenAudioEnabled !== false,
+                  muted: Boolean(src.screenAudioMuted),
+                  forceRepick: true,
+                }),
+            },
+          ]
+        : []),
+      {
+        id: 'visibility',
+        label: src.visible ? 'Masquer' : 'Afficher',
+        icon: src.visible ? EyeOff : Eye,
+        dividerAbove: true,
+        onSelect: () => handleUpdateSource(src.id, { visible: !src.visible }),
+      },
+      {
+        id: 'lock',
+        label: src.locked ? 'Déverrouiller' : 'Verrouiller la position',
+        icon: src.locked ? Unlock : Lock,
+        onSelect: () => handleUpdateSource(src.id, { locked: !src.locked }),
+      },
+      {
+        id: 'flip',
+        label: 'Miroir horizontal',
+        icon: FlipHorizontal,
+        active: src.flipX,
+        onSelect: () => handleUpdateSource(src.id, { flipX: !src.flipX }),
+      },
+      {
+        id: 'fullscreen',
+        label: 'Adapter plein écran (100%)',
+        icon: Maximize2,
+        onSelect: () =>
+          handleUpdateSource(src.id, { x: 0, y: 0, width: 1, height: 1 }),
+      },
+      {
+        id: 'duplicate',
+        label: 'Dupliquer',
+        icon: Copy,
+        dividerAbove: true,
+        onSelect: () => handleDuplicateSource(src.id),
+      },
+      {
+        id: 'front',
+        label: 'Mettre au premier plan',
+        icon: ArrowUp,
+        onSelect: () => handleOrderSourceExtreme(src.id, 'front'),
+      },
+      {
+        id: 'back',
+        label: 'Mettre à l’arrière-plan',
+        icon: ArrowDown,
+        onSelect: () => handleOrderSourceExtreme(src.id, 'back'),
+      },
+      {
+        id: 'group-new',
+        label: 'Nouveau groupe avec cette source',
+        icon: FolderPlus,
+        dividerAbove: true,
+        onSelect: () => handleCreateGroup(undefined, src.id),
+      },
+      ...(editableScene.groups || [])
+        .filter((g) => g.id !== src.groupId)
+        .map((g) => ({
+          id: `group-move-${g.id}`,
+          label: `Déplacer vers « ${g.name} »`,
+          icon: Folder,
+          onSelect: () => handleAssignSourceToGroup(src.id, g.id),
+        })),
+      ...(src.groupId
+        ? [
+            {
+              id: 'group-remove',
+              label: 'Retirer du groupe',
+              icon: FolderMinus,
+              onSelect: () => handleAssignSourceToGroup(src.id, undefined),
+            },
+          ]
+        : []),
+      {
+        id: 'delete',
+        label: 'Supprimer la source',
+        icon: Trash2,
+        danger: true,
+        dividerAbove: true,
+        onSelect: () => handleDeleteSource(src.id),
+      },
+    ];
+
+    setContextMenu({
+      x: clientX,
+      y: clientY,
+      title: src.name,
+      items,
+    });
+  };
+
+  const openSceneContextMenu = (
+    scene: Scene,
+    clientX: number,
+    clientY: number
+  ) => {
+    setContextMenu({
+      x: clientX,
+      y: clientY,
+      title: `Scène · ${scene.name}`,
+      items: [
+        {
+          id: 'preview',
+          label: 'Ouvrir dans l’aperçu',
+          icon: Eye,
+          onSelect: () => handleSelectScene(scene.id),
+        },
+        {
+          id: 'live',
+          label: 'Passer directement en direct',
+          icon: Radio,
+          onSelect: () => triggerTransition(scene, undefined, true),
+        },
+        {
+          id: 'rename',
+          label: 'Renommer',
+          icon: Pencil,
+          dividerAbove: true,
+          onSelect: () => {
+            setRenamingSceneId(scene.id);
+            setRenameDraft(scene.name);
+          },
+        },
+        {
+          id: 'add-src',
+          label: 'Ajouter une source…',
+          icon: Plus,
+          onSelect: () => {
+            handleSelectScene(scene.id);
+            setSourceModalState({ mode: 'create' });
+          },
+        },
+        {
+          id: 'lock-scene',
+          label: scene.locked ? 'Déverrouiller la scène' : 'Verrouiller la scène',
+          icon: scene.locked ? Unlock : Lock,
+          onSelect: () =>
+            setScenes((prev) =>
+              prev.map((sc) =>
+                sc.id === scene.id ? { ...sc, locked: !sc.locked } : sc
+              )
+            ),
+        },
+        {
+          id: 'delete-scene',
+          label: 'Supprimer la scène',
+          icon: Trash2,
+          danger: true,
+          dividerAbove: true,
+          disabled: scenes.length <= 1,
+          onSelect: () => handleDeleteScene(scene.id),
+        },
+      ],
+    });
+  };
+
   // Audio channel updates
   const handleUpdateAudioChannel = (
     id: AudioChannelId,
@@ -2997,6 +4309,24 @@ export default function App() {
     setAudioChannels((prev) =>
       prev.map((ch) => (ch.id === id ? { ...ch, ...patch } : ch))
     );
+    if (id === 'desktop' && patch.muted !== undefined) {
+      const nextMuted = patch.muted;
+      screenStreamRef.current?.getAudioTracks().forEach((t) => {
+        t.enabled = !nextMuted;
+      });
+      setScenes((prev) =>
+        prev.map((sc) =>
+          sc.sources.some((s) => s.type === 'screen')
+            ? {
+                ...sc,
+                sources: sc.sources.map((s) =>
+                  s.type === 'screen' ? { ...s, screenAudioMuted: nextMuted } : s
+                ),
+              }
+            : sc
+        )
+      );
+    }
   };
 
   const handleChangeFilters = (
@@ -3122,6 +4452,10 @@ export default function App() {
     toggleCam: () => void;
     fitScene: () => void;
     selectSceneIndex: (idx: number) => void;
+    selectSceneById: (sceneId: string) => void;
+    toggleSourceVisible: (sourceId: string) => void;
+    runPreset: (preset: TransitionPreset) => void;
+    stepPreviewSlide: (delta: number) => boolean;
   }>({
     transition: () => {},
     cut: () => {},
@@ -3130,6 +4464,10 @@ export default function App() {
     toggleCam: () => {},
     fitScene: () => {},
     selectSceneIndex: () => {},
+    selectSceneById: () => {},
+    toggleSourceVisible: () => {},
+    runPreset: () => {},
+    stepPreviewSlide: () => false,
   });
 
   shortcutActionsRef.current = {
@@ -3143,6 +4481,61 @@ export default function App() {
       const target = scenes[idx];
       if (target) handleSelectScene(target.id);
     },
+    selectSceneById: (sceneId: string) => {
+      if (scenes.some((s) => s.id === sceneId)) handleSelectScene(sceneId);
+    },
+    toggleSourceVisible: (sourceId: string) => {
+      setScenes((prev) =>
+        prev.map((sc) =>
+          sc.id === editableScene.id
+            ? {
+                ...sc,
+                sources: sc.sources.map((src) =>
+                  src.id === sourceId ? { ...src, visible: !src.visible } : src
+                ),
+              }
+            : sc
+        )
+      );
+    },
+    runPreset: (preset: TransitionPreset) => {
+      triggerTransition(
+        undefined,
+        preset.type,
+        true,
+        preset.durationMs,
+        preset.easing
+      );
+    },
+    stepPreviewSlide: (delta: number) => {
+      const presList = previewScene.sources.filter(
+        (s) => s.type === 'presentation' && (s.slides?.length ?? 0) > 0
+      );
+      if (presList.length === 0) return false;
+      const target =
+        presList.find((s) => s.id === selectedSourceId) ||
+        presList.find((s) => s.visible) ||
+        presList[0];
+      const total = target.slides?.length ?? 0;
+      if (total <= 1) return false;
+      const current = target.activeSlideIndex ?? 0;
+      const next = Math.max(0, Math.min(total - 1, current + delta));
+      if (next !== current) {
+        setScenes((prev) =>
+          prev.map((sc) =>
+            sc.id === previewScene.id
+              ? {
+                  ...sc,
+                  sources: sc.sources.map((s) =>
+                    s.id === target.id ? { ...s, activeSlideIndex: next } : s
+                  ),
+                }
+              : sc
+          )
+        );
+      }
+      return true;
+    },
   };
 
   // Live Projector streaming loop (BroadcastChannel for 2nd monitor + WebSocket /ws/projector for phones/tablets)
@@ -3153,6 +4546,295 @@ export default function App() {
     settings,
     projectorConfig,
   });
+  // Persist adaptable Camera Return Wall configuration
+  useEffect(() => {
+    try {
+      const { active: _a, ...toSave } = cameraReturnConfig;
+      void _a;
+      localStorage.setItem('castflow-camera-return-v1', JSON.stringify(toSave));
+    } catch {
+      // ignore
+    }
+  }, [cameraReturnConfig]);
+
+  // Build unified live camera feeds list for Camera Return Wall
+  const buildCameraReturnFeeds = useCallback((): CameraFeedItem[] => {
+    const items: CameraFeedItem[] = [];
+    const media = mediaRef.current;
+
+    const programSourceIds = new Set(
+      programScene.sources.filter((s) => s.visible).map((s) => s.id)
+    );
+    const previewSourceIds = new Set(
+      previewScene.sources.filter((s) => s.visible).map((s) => s.id)
+    );
+
+    const tallyFor = (
+      match: (s: SceneSource) => boolean
+    ): TallyState => {
+      if (programScene.sources.some((s) => s.visible && match(s) && programSourceIds.has(s.id))) {
+        return 'live';
+      }
+      if (previewScene.sources.some((s) => s.visible && match(s) && previewSourceIds.has(s.id))) {
+        return 'preview';
+      }
+      return 'standby';
+    };
+
+    // Primary local webcam
+    items.push({
+      id: 'local-camera',
+      name: 'Webcam principale',
+      kind: 'camera',
+      video: media.cameraVideo,
+      active: cameraActive,
+      tally: tallyFor((s) => s.type === 'camera' && !s.deviceId),
+    });
+
+    // Extra local webcams (if multiple USB cameras attached)
+    if (media.cameraVideos) {
+      let idx = 2;
+      for (const [deviceId, video] of media.cameraVideos.entries()) {
+        const matched = scenes
+          .flatMap((sc) => sc.sources)
+          .find((s) => s.type === 'camera' && s.deviceId === deviceId);
+        items.push({
+          id: `cam-dev-${deviceId}`,
+          name: matched?.name || `Webcam ${idx++}`,
+          kind: 'camera',
+          video,
+          active: video.readyState >= 2,
+          tally: tallyFor((s) => s.type === 'camera' && s.deviceId === deviceId),
+        });
+      }
+    }
+
+    // All connected wireless phone cameras
+    for (const cam of phoneCameras) {
+      items.push({
+        id: `phone-${cam.id}`,
+        name: cam.name,
+        kind: 'phoneCam',
+        video: media.guestVideos.get(cam.id) || null,
+        active: cam.connectionState === 'connected' && !cam.videoMuted,
+        tally: cam.tally || tallyFor((s) => s.type === 'phoneCam' && s.guestId === cam.id),
+        batteryPct: cam.batteryLevel,
+        batteryCharging: Boolean(cam.batteryCharging),
+        zoom: cam.zoom ?? media.guestZooms?.get(cam.id) ?? 1,
+        guestId: cam.id,
+      });
+    }
+
+    // All connected remote Duplex guests
+    for (const g of remoteGuests) {
+      items.push({
+        id: `guest-${g.id}`,
+        name: g.name,
+        kind: 'guest',
+        video: media.guestVideos.get(g.id) || null,
+        active: g.connectionState === 'connected' && !g.videoMuted,
+        tally: g.tally || tallyFor((s) => s.type === 'guest' && s.guestId === g.id),
+        guestId: g.id,
+      });
+    }
+
+    // Screen capture
+    if (screenActive || scenes.some((sc) => sc.sources.some((s) => s.type === 'screen'))) {
+      items.push({
+        id: 'local-screen',
+        name: 'Capture d’écran',
+        kind: 'screen',
+        video: media.screenVideo,
+        active: screenActive,
+        tally: tallyFor((s) => s.type === 'screen'),
+      });
+    }
+
+    // Game capture 60 fps
+    if (gameActive || scenes.some((sc) => sc.sources.some((s) => s.type === 'gameCapture'))) {
+      items.push({
+        id: 'local-game',
+        name: 'Capture de jeu',
+        kind: 'gameCapture',
+        video: media.gameVideo || null,
+        active: gameActive,
+        tally: tallyFor((s) => s.type === 'gameCapture'),
+      });
+    }
+
+    // Active stream link feeds
+    for (const [srcId, vid] of media.streamVideos.entries()) {
+      const matched = scenes
+        .flatMap((sc) => sc.sources)
+        .find((s) => s.id === srcId);
+      items.push({
+        id: `stream-${srcId}`,
+        name: matched?.name || 'Flux externe',
+        kind: 'streamLink',
+        video: vid,
+        active: vid.readyState >= 2,
+        tally: tallyFor((s) => s.id === srcId),
+      });
+    }
+
+    return items;
+  }, [cameraActive, gameActive, phoneCameras, previewScene, programScene, remoteGuests, scenes, screenActive]);
+
+  const cameraReturnActive =
+    showCameraReturn ||
+    cameraReturnConfig.active ||
+    localFullscreenTarget === 'cameras' ||
+    (projectorConfig.active && projectorConfig.target === 'cameras');
+  const cameraReturnFeeds = cameraReturnActive ? buildCameraReturnFeeds() : [];
+  const cameraReturnFeedsRef = useRef(cameraReturnFeeds);
+  cameraReturnFeedsRef.current = cameraReturnFeeds;
+  const cameraReturnConfigRef = useRef(cameraReturnConfig);
+  cameraReturnConfigRef.current = cameraReturnConfig;
+
+  // Dedicated streaming loop for Camera Return Wall (2nd monitor + phone/tablet via /ws/projector)
+  useEffect(() => {
+    if (!cameraReturnConfig.active) {
+      if (camReturnWsRef.current) {
+        try {
+          camReturnWsRef.current.send(JSON.stringify({ type: 'projector:stop' }));
+          camReturnWsRef.current.close();
+        } catch {
+          // ignore
+        }
+        camReturnWsRef.current = null;
+      }
+      if (camReturnBcRef.current) {
+        try {
+          camReturnBcRef.current.postMessage({
+            roomId: cameraReturnConfig.roomId,
+            stopped: true,
+          });
+          camReturnBcRef.current.close();
+        } catch {
+          // ignore
+        }
+        camReturnBcRef.current = null;
+      }
+      setCamReturnWsConnected(false);
+      setCamReturnViewers(0);
+      return;
+    }
+
+    let closed = false;
+    try {
+      camReturnBcRef.current = new BroadcastChannel('castflow-projector-v1');
+    } catch {
+      camReturnBcRef.current = null;
+    }
+
+    const connectWs = () => {
+      if (closed) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws/projector`);
+      camReturnWsRef.current = ws;
+      ws.onopen = () => {
+        setCamReturnWsConnected(true);
+        ws.send(
+          JSON.stringify({
+            type: 'projector:join',
+            role: 'host',
+            roomId: cameraReturnConfigRef.current.roomId,
+          })
+        );
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data)) as {
+            type?: string;
+            count?: number;
+            viewers?: number;
+          };
+          if (msg.type === 'projector:viewers' && typeof msg.count === 'number') {
+            setCamReturnViewers(msg.count);
+          } else if (
+            msg.type === 'projector:host-ready' &&
+            typeof msg.viewers === 'number'
+          ) {
+            setCamReturnViewers(msg.viewers);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      ws.onclose = () => {
+        setCamReturnWsConnected(false);
+        if (!closed) window.setTimeout(connectWs, 2500);
+      };
+      ws.onerror = () => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      };
+    };
+    connectWs();
+
+    if (!camReturnCanvasRef.current) {
+      camReturnCanvasRef.current = document.createElement('canvas');
+    }
+    const intervalMs = Math.max(66, Math.round(1000 / cameraReturnConfig.fps));
+    const timer = window.setInterval(() => {
+      const cfg = cameraReturnConfigRef.current;
+      const outW = 960;
+      const outH = 540;
+      const c = camReturnCanvasRef.current!;
+      if (c.width !== outW || c.height !== outH) {
+        c.width = outW;
+        c.height = outH;
+      }
+      const ctx = c.getContext('2d');
+      if (!ctx) return;
+      renderCameraReturnCanvas(
+        ctx,
+        outW,
+        outH,
+        cameraReturnFeedsRef.current,
+        cfg,
+        performance.now()
+      );
+      let frame = '';
+      try {
+        frame = c.toDataURL('image/jpeg', cfg.quality);
+      } catch {
+        return;
+      }
+      const meta = {
+        label: 'Retour Caméras',
+        width: outW,
+        height: outH,
+        viewTarget: 'cameras',
+      };
+      try {
+        camReturnBcRef.current?.postMessage({
+          roomId: cfg.roomId,
+          frame,
+          meta,
+        });
+      } catch {
+        // ignore
+      }
+      const ws = camReturnWsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 1_000_000) {
+        try {
+          ws.send(JSON.stringify({ type: 'projector:frame', frame, meta }));
+        } catch {
+          // ignore
+        }
+      }
+    }, intervalMs);
+
+    return () => {
+      closed = true;
+      window.clearInterval(timer);
+    };
+  }, [cameraReturnConfig.active, cameraReturnConfig.fps, cameraReturnConfig.roomId]);
+
   projectorRefsRef.current = {
     scenes,
     previewScene,
@@ -3276,6 +4958,25 @@ export default function App() {
       if (pCfg.target === 'program' && programCanvasRef.current) {
         srcCanvas = programCanvasRef.current;
         label = `Direct · ${progSc.name}`;
+      } else if (pCfg.target === 'cameras') {
+        const off = projectorOffscreenRef.current!;
+        if (off.width !== outW || off.height !== outH) {
+          off.width = outW;
+          off.height = outH;
+        }
+        const ctx = off.getContext('2d');
+        if (ctx) {
+          renderCameraReturnCanvas(
+            ctx,
+            outW,
+            outH,
+            cameraReturnFeedsRef.current,
+            cameraReturnConfigRef.current,
+            performance.now()
+          );
+          srcCanvas = off;
+        }
+        label = 'Retour Caméras';
       } else {
         const chosen =
           pCfg.target === 'preview'
@@ -3394,6 +5095,15 @@ export default function App() {
               dims.width,
               dims.height
             );
+          } else if (localFullscreenTarget === 'cameras') {
+            renderCameraReturnCanvas(
+              ctx,
+              dims.width,
+              dims.height,
+              cameraReturnFeedsRef.current,
+              cameraReturnConfigRef.current,
+              now
+            );
           } else {
             const targetScene =
               localFullscreenTarget === 'preview'
@@ -3485,34 +5195,91 @@ export default function App() {
         showVirtualSets ||
         showHistory ||
         showPerformance ||
+        showCameraReturn ||
         showProjector ||
+        showShortcuts ||
+        showVideoStudio ||
         showLicense ||
-        !!pendingSceneLeave ||
+        !!contextMenu ||
         !!localFullscreenTarget ||
         !!sourceModalState ||
         !!activeFilterChannelId ||
-        !!renamingSceneId
+        !!renamingSceneId ||
+        !!renamingGroupId
       ) {
         return;
       }
 
+      const code = e.code;
       const key = e.key.toLowerCase();
-      if (key === ' ' || key === 't') {
+
+      if (e.key === 'ArrowLeft') {
+        if (shortcutActionsRef.current.stepPreviewSlide(-1)) {
+          e.preventDefault();
+          return;
+        }
+      } else if (e.key === 'ArrowRight') {
+        if (shortcutActionsRef.current.stepPreviewSlide(1)) {
+          e.preventDefault();
+          return;
+        }
+      }
+
+      // Custom programmable transition presets
+      const presetsList = settings.transitionPresets || DEFAULT_TRANSITION_PRESETS;
+      const matchedPreset = presetsList.find(
+        (p) => p.hotkey && p.hotkey === code
+      );
+      if (matchedPreset) {
+        e.preventDefault();
+        shortcutActionsRef.current.runPreset(matchedPreset);
+        return;
+      }
+
+      const sc = {
+        ...DEFAULT_SHORTCUTS,
+        ...(settings.shortcuts || {}),
+        sceneKeys: settings.shortcuts?.sceneKeys || {},
+        sourceKeys: settings.shortcuts?.sourceKeys || {},
+      };
+
+      // Custom scene hotkeys
+      const matchedSceneEntry = Object.entries(sc.sceneKeys).find(
+        ([, assigned]) => assigned && assigned === code
+      );
+      if (matchedSceneEntry) {
+        e.preventDefault();
+        shortcutActionsRef.current.selectSceneById(matchedSceneEntry[0]);
+        return;
+      }
+
+      // Custom source visibility hotkeys
+      const matchedSourceEntry = Object.entries(sc.sourceKeys).find(
+        ([, assigned]) => assigned && assigned === code
+      );
+      if (matchedSourceEntry) {
+        e.preventDefault();
+        shortcutActionsRef.current.toggleSourceVisible(matchedSourceEntry[0]);
+        return;
+      }
+
+      // Custom global hotkeys
+      if (sc.transitionKey && code === sc.transitionKey) {
         e.preventDefault();
         shortcutActionsRef.current.transition();
-      } else if (key === 'c') {
+      } else if (sc.cutKey && code === sc.cutKey) {
         e.preventDefault();
         shortcutActionsRef.current.cut();
-      } else if (key === 'r') {
+      } else if (sc.recordKey && code === sc.recordKey) {
         e.preventDefault();
         shortcutActionsRef.current.toggleRec();
-      } else if (key === 'm') {
+      } else if (sc.micKey && code === sc.micKey) {
         e.preventDefault();
         shortcutActionsRef.current.toggleMic();
-      } else if (key === 'v') {
+      } else if (sc.camKey && code === sc.camKey) {
         e.preventDefault();
         shortcutActionsRef.current.toggleCam();
-      } else if (key === 'f') {
+      } else if (sc.fitKey && code === sc.fitKey) {
         e.preventDefault();
         shortcutActionsRef.current.fitScene();
       } else if (key >= '1' && key <= '9') {
@@ -3536,13 +5303,19 @@ export default function App() {
     showVirtualSets,
     showHistory,
     showPerformance,
+    showCameraReturn,
     showProjector,
+    showShortcuts,
+    showVideoStudio,
     showLicense,
-    pendingSceneLeave,
+    contextMenu,
     localFullscreenTarget,
     sourceModalState,
     activeFilterChannelId,
     renamingSceneId,
+    renamingGroupId,
+    settings.shortcuts,
+    settings.transitionPresets,
     handleUndo,
     handleRedo,
   ]);
@@ -3555,35 +5328,9 @@ export default function App() {
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={() =>
-              setSettings((prev) => ({
-                ...prev,
-                lockSceneSwitch: !(prev.lockSceneSwitch ?? true),
-              }))
-            }
-            className={`flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
-              settings.lockSceneSwitch ?? true
-                ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
-                : 'border-transparent text-[#64748B] hover:bg-[#232830] hover:text-white'
-            }`}
-            title={
-              settings.lockSceneSwitch ?? true
-                ? 'Protection active : votre confirmation est demandée avant de quitter une scène'
-                : 'Protection désactivée : clic pour exiger une confirmation avant de quitter une scène'
-            }
-            aria-label="Basculer le verrouillage de changement de scène"
-          >
-            {settings.lockSceneSwitch ?? true ? (
-              <ShieldCheck className="h-3.5 w-3.5" />
-            ) : (
-              <Unlock className="h-3.5 w-3.5" />
-            )}
-          </button>
-          <button
-            type="button"
             onClick={handleAddScene}
             className="flex h-7 w-7 items-center justify-center rounded-md text-[#94A3B8] hover:bg-[#232830] hover:text-white"
-            title="Nouvelle scène"
+            title="Nouvelle scène (sélection instantanée sans confirmation)"
             aria-label="Nouvelle scène"
           >
             <Plus className="h-4 w-4" />
@@ -3606,13 +5353,17 @@ export default function App() {
                 setRenamingSceneId(sc.id);
                 setRenameDraft(sc.name);
               }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                openSceneContextMenu(sc, e.clientX, e.clientY);
+              }}
               role="button"
               tabIndex={0}
               onKeyDown={(e) => {
                 if (isRenaming) return;
                 if (e.key === 'Enter' || e.key === ' ') handleSelectScene(sc.id);
               }}
-              title="Cliquer pour préparer en aperçu · Double-cliquer pour renommer"
+              title="Cliquer pour préparer · Double-cliquer pour renommer · Clic droit : options"
               className={`group flex min-h-[40px] lg:min-h-[34px] cursor-pointer items-center justify-between gap-2 rounded-md border px-2 text-xs transition-colors ${
                 isProgram && !settings.studioMode
                   ? 'border-[#E53935]/60 bg-[#E53935]/15 text-white'
@@ -3939,6 +5690,15 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => handleCreateGroup()}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[#94A3B8] hover:bg-[#232830] hover:text-[#60A5FA]"
+              title="Créer un groupe de sources (dossier)"
+              aria-label="Créer un groupe de sources"
+            >
+              <FolderPlus className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
               onClick={() => setSourceModalState({ mode: 'create' })}
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[#94A3B8] hover:bg-[#232830] hover:text-white"
               title="Ajouter une source"
@@ -3949,7 +5709,7 @@ export default function App() {
           </div>
         </div>
         <div className="flex-1 overflow-y-auto p-1.5 space-y-1">
-          {reversed.length === 0 ? (
+          {reversed.length === 0 && (editableScene.groups || []).length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center p-4 text-center">
               <p className="text-xs text-[#64748B]">Aucune source dans cette scène</p>
               <button
@@ -3960,13 +5720,24 @@ export default function App() {
                 Ajouter une source
               </button>
             </div>
-          ) : (
-            reversed.map((src) => {
+          ) : (() => {
+            const groups = editableScene.groups || [];
+            const groupMap = new Map(groups.map((g) => [g.id, g]));
+            const renderedGroups = new Set<string>();
+            const nodes: React.ReactNode[] = [];
+
+            const renderSourceItem = (src: SceneSource, indented: boolean) => {
               const selected = src.id === selectedSourceId;
+              const parentGrp = src.groupId ? groupMap.get(src.groupId) : undefined;
+              const effectivelyHidden = !src.visible || (parentGrp && !parentGrp.visible);
               return (
                 <div
                   key={src.id}
                   onClick={() => setSelectedSourceId(src.id)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    openSourceContextMenu(src.id, e.clientX, e.clientY);
+                  }}
                   role="button"
                   tabIndex={0}
                   onKeyDown={(e) => {
@@ -3974,7 +5745,10 @@ export default function App() {
                       setSelectedSourceId(src.id);
                     }
                   }}
+                  title="Clic droit : paramètres, rognage, grouper, dupliquer et ordre"
                   className={`flex min-h-[40px] lg:min-h-[34px] cursor-pointer items-center justify-between gap-1.5 rounded-md border px-2 text-xs transition-colors ${
+                    indented ? 'ml-4 border-l-[#3B82F6]/35' : ''
+                  } ${
                     selected
                       ? 'border-[#3B82F6]/60 bg-[#3B82F6]/15 text-white'
                       : 'border-transparent text-[#CBD5E1] hover:bg-[#1C2128]'
@@ -3982,7 +5756,7 @@ export default function App() {
                 >
                   <span
                     className={`flex items-center gap-1.5 truncate font-medium min-w-0 flex-1 ${
-                      !src.visible ? 'opacity-45 line-through' : ''
+                      effectivelyHidden ? 'opacity-45 line-through' : ''
                     }`}
                   >
                     {src.type === 'audio' && (
@@ -3994,10 +5768,25 @@ export default function App() {
                     {src.type === 'presentation' && (
                       <Presentation className="h-3 w-3 shrink-0 text-amber-400" />
                     )}
+                    {src.type === 'screen' && (
+                      <Monitor className="h-3 w-3 shrink-0 text-sky-400" />
+                    )}
+                    {src.type === 'gameCapture' && (
+                      <Gamepad2 className="h-3 w-3 shrink-0 text-[#34D399]" />
+                    )}
                     {src.type === 'scene' && (
                       <Layers className="h-3 w-3 shrink-0 text-[#93C5FD]" />
                     )}
                     <span className="truncate">{src.name}</span>
+                    {src.crop &&
+                      (src.crop.top > 0 ||
+                        src.crop.right > 0 ||
+                        src.crop.bottom > 0 ||
+                        src.crop.left > 0) && (
+                        <span className="shrink-0 font-mono text-[9px] text-[#34D399]">
+                          Rogné
+                        </span>
+                      )}
                     {src.chromaKey?.enabled && (
                       <span className="shrink-0 font-mono text-[9px] text-[#4ADE80]">
                         Incrust.
@@ -4005,6 +5794,87 @@ export default function App() {
                     )}
                   </span>
                   <div className="flex items-center gap-0.5 shrink-0">
+                    {src.type === 'gameCapture' && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleToggleGameCapture({
+                            surface: src.screenSurface || 'window',
+                            captureAudio: src.screenAudioEnabled !== false,
+                            muted: Boolean(src.screenAudioMuted),
+                            forceRepick: true,
+                          });
+                        }}
+                        className={`flex h-7 w-7 lg:h-6 lg:w-6 items-center justify-center rounded ${
+                          gameActive
+                            ? 'bg-[#10B981]/25 text-[#6EE7B7]'
+                            : 'text-[#34D399] hover:bg-[#10B981]/20 hover:text-white'
+                        }`}
+                        title="Choisir / changer la fenêtre de jeu"
+                        aria-label="Choisir la fenêtre de jeu"
+                      >
+                        <Gamepad2 className="h-3 w-3" />
+                      </button>
+                    )}
+                    {src.type === 'screen' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleToggleScreen({
+                              surface: src.screenSurface || 'window',
+                              captureAudio: src.screenAudioEnabled !== false,
+                              muted: Boolean(src.screenAudioMuted),
+                              forceRepick: true,
+                            });
+                          }}
+                          className={`flex h-7 w-7 lg:h-6 lg:w-6 items-center justify-center rounded ${
+                            screenActive
+                              ? 'bg-sky-500/20 text-sky-300 hover:bg-sky-500/30 hover:text-white'
+                              : 'text-[#60A5FA] hover:bg-[#3B82F6]/20 hover:text-white'
+                          }`}
+                          title="Choisir / changer la fenêtre capturée"
+                          aria-label="Choisir la fenêtre capturée"
+                        >
+                          <Monitor className="h-3 w-3" />
+                        </button>
+                        {(src.screenAudioEnabled !== false ||
+                          screenAudioActive) && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleScreenAudioMute(src);
+                            }}
+                            className={`flex h-7 w-7 lg:h-6 lg:w-6 items-center justify-center rounded ${
+                              src.screenAudioMuted ||
+                              audioChannels.find((c) => c.id === 'desktop')
+                                ?.muted
+                                ? 'bg-red-500/20 text-red-400 hover:bg-red-500/30'
+                                : 'text-[#34D399] hover:bg-[#22C55E]/20 hover:text-white'
+                            }`}
+                            title={
+                              src.screenAudioMuted ||
+                              audioChannels.find((c) => c.id === 'desktop')
+                                ?.muted
+                                ? 'Réactiver le son de la fenêtre'
+                                : 'Couper le son de la fenêtre'
+                            }
+                            aria-label="Couper ou réactiver le son de la fenêtre"
+                          >
+                            {src.screenAudioMuted ||
+                            audioChannels.find((c) => c.id === 'desktop')
+                              ?.muted ? (
+                              <VolumeX className="h-3 w-3" />
+                            ) : (
+                              <Volume2 className="h-3 w-3" />
+                            )}
+                          </button>
+                        )}
+                      </>
+                    )}
                     {(src.type === 'audio' || src.type === 'video') &&
                       src.mediaId && (
                         <button
@@ -4139,8 +6009,161 @@ export default function App() {
                   </div>
                 </div>
               );
-            })
-          )}
+            };
+
+            const renderGroupBlock = (grp: SourceGroup) => {
+              const members = reversed.filter((s) => s.groupId === grp.id);
+              const isRenaming = renamingGroupId === grp.id;
+              return (
+                <div key={`grp-${grp.id}`} className="space-y-0.5">
+                  <div
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      openGroupContextMenu(grp, e.clientX, e.clientY);
+                    }}
+                    onDoubleClick={() => {
+                      setRenamingGroupId(grp.id);
+                      setRenameGroupDraft(grp.name);
+                    }}
+                    title="Groupe de sources · Double-clic pour renommer · Clic droit pour options"
+                    className="flex min-h-[36px] lg:min-h-[32px] items-center justify-between gap-1.5 rounded-md border border-[#2A313D] bg-[#161B23] px-2 text-xs text-[#E2E8F0] hover:bg-[#1C222D]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateGroup(grp.id, { collapsed: !grp.collapsed })
+                      }
+                      className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                    >
+                      {grp.collapsed ? (
+                        <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[#64748B]" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#60A5FA]" />
+                      )}
+                      {grp.collapsed ? (
+                        <Folder className="h-3.5 w-3.5 shrink-0 text-[#60A5FA]" />
+                      ) : (
+                        <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[#60A5FA]" />
+                      )}
+                      {isRenaming ? (
+                        <input
+                          type="text"
+                          autoFocus
+                          value={renameGroupDraft}
+                          onChange={(e) => setRenameGroupDraft(e.target.value)}
+                          onClick={(e) => e.stopPropagation()}
+                          onBlur={() => {
+                            handleRenameGroup(grp.id, renameGroupDraft);
+                            setRenamingGroupId(null);
+                          }}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.key === 'Enter') {
+                              handleRenameGroup(grp.id, renameGroupDraft);
+                              setRenamingGroupId(null);
+                            } else if (e.key === 'Escape') {
+                              setRenamingGroupId(null);
+                            }
+                          }}
+                          className="w-full min-w-0 rounded border border-[#3B82F6] bg-[#0D0F12] px-1.5 py-0.5 text-xs text-white focus:outline-none"
+                        />
+                      ) : (
+                        <span
+                          className={`truncate font-semibold ${
+                            !grp.visible ? 'opacity-45 line-through' : ''
+                          }`}
+                        >
+                          {grp.name}
+                        </span>
+                      )}
+                      <span className="shrink-0 font-mono text-[10px] text-[#64748B]">
+                        ({members.length})
+                      </span>
+                    </button>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleMoveGroupLayer(grp.id, 'up')}
+                        className="flex h-6 w-6 items-center justify-center rounded text-[#64748B] hover:bg-[#2A313C] hover:text-white"
+                        title="Monter le groupe"
+                      >
+                        <ArrowUp className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleMoveGroupLayer(grp.id, 'down')}
+                        className="flex h-6 w-6 items-center justify-center rounded text-[#64748B] hover:bg-[#2A313C] hover:text-white"
+                        title="Descendre le groupe"
+                      >
+                        <ArrowDown className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleUpdateGroup(grp.id, { visible: !grp.visible })
+                        }
+                        className="flex h-6 w-6 items-center justify-center rounded text-[#64748B] hover:bg-[#2A313C] hover:text-white"
+                        title={grp.visible ? 'Masquer tout le groupe' : 'Afficher tout le groupe'}
+                      >
+                        {grp.visible ? (
+                          <Eye className="h-3 w-3" />
+                        ) : (
+                          <EyeOff className="h-3 w-3 text-amber-400" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleUpdateGroup(grp.id, { locked: !grp.locked })
+                        }
+                        className="flex h-6 w-6 items-center justify-center rounded text-[#64748B] hover:bg-[#2A313C] hover:text-white"
+                        title={grp.locked ? 'Déverrouiller le groupe' : 'Verrouiller le groupe'}
+                      >
+                        {grp.locked ? (
+                          <Lock className="h-3 w-3 text-amber-400" />
+                        ) : (
+                          <Unlock className="h-3 w-3" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteGroup(grp.id, false)}
+                        className="flex h-6 w-6 items-center justify-center rounded text-[#64748B] hover:bg-[#2A313C] hover:text-amber-300"
+                        title="Dégrouper (conserver les sources)"
+                      >
+                        <FolderMinus className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                  {!grp.collapsed &&
+                    (members.length === 0 ? (
+                      <div className="ml-5 rounded border border-dashed border-[#262B34] px-2 py-1.5 text-[10px] text-[#64748B]">
+                        Vide · Clic droit sur une source pour la déplacer ici
+                      </div>
+                    ) : (
+                      members.map((m) => renderSourceItem(m, true))
+                    ))}
+                </div>
+              );
+            };
+
+            for (const src of reversed) {
+              if (src.groupId && groupMap.has(src.groupId)) {
+                if (!renderedGroups.has(src.groupId)) {
+                  renderedGroups.add(src.groupId);
+                  nodes.push(renderGroupBlock(groupMap.get(src.groupId)!));
+                }
+              } else {
+                nodes.push(renderSourceItem(src, false));
+              }
+            }
+            for (const grp of groups) {
+              if (!renderedGroups.has(grp.id)) {
+                nodes.push(renderGroupBlock(grp));
+              }
+            }
+            return nodes;
+          })()}
         </div>
 
         {/* Selected source quick fit & alignment bar */}
@@ -4765,9 +6788,7 @@ export default function App() {
                 .filter((d) => d.enabled || d.status !== 'idle')
                 .map((d) => {
                   const active =
-                    d.status === 'live' ||
-                    d.status === 'local' ||
-                    d.status === 'connecting';
+                    d.status === 'live' || d.status === 'connecting';
                   return (
                     <button
                       key={d.id}
@@ -4780,36 +6801,40 @@ export default function App() {
                       className={`flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold transition-colors whitespace-nowrap ${
                         d.status === 'live'
                           ? 'border-[#22C55E]/70 bg-[#16A34A]/20 text-[#4ADE80]'
-                          : d.status === 'local'
-                            ? 'border-[#3B82F6]/70 bg-[#3B82F6]/20 text-[#93C5FD]'
-                            : d.status === 'connecting'
-                              ? 'border-amber-500/70 bg-amber-500/15 text-amber-300'
-                              : d.status === 'error'
-                                ? 'border-[#E53935]/70 bg-[#E53935]/15 text-[#FCA5A5]'
-                                : 'border-[#2C333F] bg-[#181C22] text-[#CBD5E1] hover:border-[#22C55E]/60 hover:text-white'
+                          : d.status === 'connecting'
+                            ? 'border-amber-500/70 bg-amber-500/15 text-amber-300'
+                            : d.status === 'error'
+                              ? 'border-[#E53935]/70 bg-[#E53935]/15 text-[#FCA5A5]'
+                              : 'border-[#2C333F] bg-[#181C22] text-[#CBD5E1] hover:border-[#22C55E]/60 hover:text-white'
                       }`}
                       title={
-                        active
-                          ? `Cliquez pour arrêter ${d.name}`
-                          : `Cliquez pour lancer ${d.name}`
+                        d.status === 'live'
+                          ? `En direct sur ${d.name} — cliquez pour arrêter`
+                          : d.status === 'connecting'
+                            ? `Connexion à ${d.name}… — cliquez pour annuler`
+                            : d.status === 'error'
+                              ? `${d.name} : ${d.lastError || 'Erreur de connexion'}`
+                              : `Cliquez pour lancer directement sur ${d.name}`
                       }
                     >
                       <span
                         className={`h-1.5 w-1.5 rounded-full ${
                           d.status === 'live'
                             ? 'bg-[#22C55E] animate-pulse'
-                            : d.status === 'local'
-                              ? 'bg-[#60A5FA] animate-pulse'
-                              : d.status === 'connecting'
-                                ? 'bg-amber-400 animate-pulse'
-                                : d.status === 'error'
-                                  ? 'bg-[#E53935]'
-                                  : 'bg-[#64748B]'
+                            : d.status === 'connecting'
+                              ? 'bg-amber-400 animate-pulse'
+                              : d.status === 'error'
+                                ? 'bg-[#E53935]'
+                                : 'bg-[#64748B]'
                         }`}
                       />
                       <span>{PLATFORM_SHORT_LABELS[d.platform]}</span>
                       <span className="font-normal opacity-75">
-                        {active ? 'Stop' : 'Go'}
+                        {d.status === 'live'
+                          ? 'Stop'
+                          : d.status === 'connecting'
+                            ? 'Conn.'
+                            : 'Go'}
                       </span>
                     </button>
                   );
@@ -4877,7 +6902,10 @@ export default function App() {
 
         <button
           type="button"
-          onClick={() => setShowLiveChat(true)}
+          onClick={() => {
+            setLiveChatInitialTab('live');
+            setShowLiveChat(true);
+          }}
           className="flex min-h-[34px] w-full items-center justify-between rounded-md border border-[#2C333F] bg-[#1A1E24] px-3 text-xs font-medium text-[#CBD5E1] hover:bg-[#232830] hover:text-white"
         >
           <span className="flex items-center gap-1.5 whitespace-nowrap">
@@ -4889,6 +6917,38 @@ export default function App() {
             )}
           </span>
           <MessageCircle className="h-3.5 w-3.5 text-[#60A5FA]" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setLiveChatInitialTab('whatsapp');
+            setShowLiveChat(true);
+          }}
+          className="flex min-h-[34px] w-full items-center justify-between rounded-md border border-[#25D366]/35 bg-[#0F1F16] px-3 text-xs font-medium text-[#86EFAC] hover:bg-[#143020] hover:text-white"
+        >
+          <span className="whitespace-nowrap">Tchat WhatsApp</span>
+          <Phone className="h-3.5 w-3.5 text-[#25D366]" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setShowVideoStudio(true)}
+          className="flex min-h-[34px] w-full items-center justify-between rounded-md border border-[#2C333F] bg-[#1A1E24] px-3 text-xs font-medium text-[#CBD5E1] hover:bg-[#232830] hover:text-white"
+        >
+          <span className="whitespace-nowrap">
+            Studio Vidéo{recentRecordings.length > 0 ? ` (${recentRecordings.length})` : ''}
+          </span>
+          <Film className="h-3.5 w-3.5 text-[#60A5FA]" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setShowShortcuts(true)}
+          className="flex min-h-[34px] w-full items-center justify-between rounded-md border border-[#2C333F] bg-[#1A1E24] px-3 text-xs font-medium text-[#CBD5E1] hover:bg-[#232830] hover:text-white"
+        >
+          <span className="whitespace-nowrap">Raccourcis & transitions</span>
+          <Keyboard className="h-3.5 w-3.5 text-[#60A5FA]" />
         </button>
 
         <button
@@ -5080,7 +7140,7 @@ export default function App() {
     >
       {[
         {
-          label: `Caméras mobile${phoneCameras.length > 0 ? ` (${phoneCameras.length})` : ''}`,
+          label: `Caméras mobile${phoneCameras.length > 0 ? ` (${phoneCameras.length})` : ''}${unreadIntercomCount > 0 ? ` · ${unreadIntercomCount} msg` : ''}`,
           action: () => setShowCameraHub(true),
           hideOnWide: true,
         },
@@ -5091,8 +7151,27 @@ export default function App() {
         },
         {
           label: `Chat en direct${unreadChatCount > 0 ? ` (${unreadChatCount})` : ''}`,
-          action: () => setShowLiveChat(true),
+          action: () => {
+            setLiveChatInitialTab('live');
+            setShowLiveChat(true);
+          },
           hideOnWide: true,
+        },
+        {
+          label: 'Tchat WhatsApp',
+          action: () => {
+            setLiveChatInitialTab('whatsapp');
+            setShowLiveChat(true);
+          },
+        },
+        {
+          label: `Studio Vidéo & Conversion${recentRecordings.length > 0 ? ` (${recentRecordings.length})` : ''}`,
+          action: () => setShowVideoStudio(true),
+        },
+        {
+          label: 'Capture de jeu (60 fps)',
+          action: () =>
+            setSourceModalState({ mode: 'create', defaultType: 'gameCapture' }),
         },
         {
           label: `Duplex${remoteGuests.length > 0 ? ` (${remoteGuests.length})` : ''}`,
@@ -5105,6 +7184,10 @@ export default function App() {
         {
           label: 'Plateaux virtuels',
           action: () => setShowVirtualSets(true),
+        },
+        {
+          label: `Écran retour caméras${cameraReturnConfig.active ? ' (Actif)' : ''}`,
+          action: () => setShowCameraReturn(true),
         },
         {
           label: `Projecteur${projectorConfig.active ? ' (Actif)' : ''}`,
@@ -5121,6 +7204,10 @@ export default function App() {
         {
           label: 'Modèles & titres',
           action: () => setShowTemplates(true),
+        },
+        {
+          label: 'Raccourcis & transitions',
+          action: () => setShowShortcuts(true),
         },
         {
           label: 'Multi-flux RTMP',
@@ -5202,6 +7289,9 @@ export default function App() {
           setLayoutConfig((prev) => ({ ...prev, monitorLayout: nextMode }))
         }
         viewportWidth={viewport.width}
+        cropMode={cropMode}
+        onToggleCropMode={() => setCropMode((c) => !c)}
+        onContextMenuSource={openSourceContextMenu}
       />
 
       {isDesktopLayout && !layoutConfig.showDock && (
@@ -5382,6 +7472,25 @@ export default function App() {
             <span>
               Caméras{phoneCameras.length > 0 ? ` (${phoneCameras.length})` : ''}
             </span>
+            {unreadIntercomCount > 0 && (
+              <span className="rounded-full bg-[#3B82F6] px-1.5 py-0.5 font-mono text-[9px] font-bold text-white leading-none">
+                {unreadIntercomCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowCameraReturn(true)}
+            className={`hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1 ${
+              cameraReturnConfig.active ? 'text-[#4ADE80]' : ''
+            }`}
+            title="Écran de retour adaptable de toutes les caméras (PC, téléphone, tablette)"
+          >
+            {cameraReturnConfig.active && (
+              <span className="h-2 w-2 rounded-full bg-[#22C55E] animate-pulse" />
+            )}
+            <Grid className="h-3 w-3" />
+            <span>Retour Cam.</span>
           </button>
           <button
             type="button"
@@ -5395,7 +7504,10 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setShowLiveChat(true)}
+            onClick={() => {
+              setLiveChatInitialTab('live');
+              setShowLiveChat(true);
+            }}
             className="hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5"
           >
             <span>Chat</span>
@@ -5404,6 +7516,27 @@ export default function App() {
                 {unreadChatCount}
               </span>
             )}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setLiveChatInitialTab('whatsapp');
+              setShowLiveChat(true);
+            }}
+            className="hover:text-[#4ADE80] text-[#86EFAC] transition-colors whitespace-nowrap shrink-0 flex items-center gap-1"
+            title="Ouvrir l’onglet tchat WhatsApp"
+          >
+            <Phone className="h-3 w-3" />
+            <span>WhatsApp</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowVideoStudio(true)}
+            className="hover:text-white transition-colors whitespace-nowrap shrink-0 flex items-center gap-1"
+            title="Rogner, traiter et convertir vos vidéos (MP4, WebM, MOV, MKV, MP3…)"
+          >
+            <Film className="h-3 w-3" />
+            <span>Studio Vidéo</span>
           </button>
           {isWideHeader && (
             <>
@@ -5471,6 +7604,15 @@ export default function App() {
               </button>
             </>
           )}
+          <button
+            type="button"
+            onClick={() => setShowShortcuts(true)}
+            className="flex items-center gap-1.5 hover:text-white transition-colors whitespace-nowrap shrink-0"
+            title="Configurer les raccourcis clavier et les transitions programmables"
+          >
+            <Keyboard className="h-3.5 w-3.5" />
+            <span>Raccourcis</span>
+          </button>
           <button
             type="button"
             onClick={() => setShowLayout(true)}
@@ -6092,21 +8234,18 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() =>
-              setSettings((prev) => ({
-                ...prev,
-                lockSceneSwitch: !(prev.lockSceneSwitch ?? true),
-              }))
-            }
-            className={`hidden md:flex h-5 items-center gap-1 rounded px-1.5 text-[10px] whitespace-nowrap ${
-              settings.lockSceneSwitch ?? true
-                ? 'text-amber-300'
-                : 'text-[#64748B] hover:text-white'
+            onClick={() => setShowCameraReturn(true)}
+            className={`flex h-5 items-center gap-1 rounded px-1.5 text-[10px] hover:bg-[#1A1E24] whitespace-nowrap ${
+              cameraReturnConfig.active ? 'text-[#4ADE80]' : 'hover:text-white'
             }`}
-            title="Protection des changements de scène"
+            title="Ouvrir l’écran de retour de toutes les caméras"
           >
-            <ShieldCheck className="h-3 w-3" />
-            <span>{settings.lockSceneSwitch ?? true ? 'Verrou actif' : 'Verrou off'}</span>
+            <Grid className="h-3 w-3" />
+            <span>
+              {cameraReturnConfig.active
+                ? `Retour Cam.${camReturnViewers > 0 ? ` (${camReturnViewers})` : ''}`
+                : 'Retour Cam.'}
+            </span>
           </button>
         </div>
       </footer>
@@ -6254,6 +8393,7 @@ export default function App() {
           roomId={duplexRoomId}
           connected={chatConnected}
           messages={chatMessages}
+          initialTab={liveChatInitialTab}
           onSendManualMessage={handleSendManualChatMessage}
           onStageMessageToPreview={handleStageChatMessageToPreview}
           onToggleRead={(id) =>
@@ -6274,6 +8414,25 @@ export default function App() {
         />
       )}
 
+      {showVideoStudio && (
+        <VideoStudioModal
+          recordings={recentRecordings}
+          initialRecordingId={videoStudioRecId}
+          onNotify={showToast}
+          onClose={() => setShowVideoStudio(false)}
+        />
+      )}
+
+      {contextMenu && (
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          title={contextMenu.title}
+          items={contextMenu.items}
+          onClose={() => setContextMenu(null)}
+        />
+      )}
+
       {showFeedback && (
         <FeedbackModal onClose={() => setShowFeedback(false)} />
       )}
@@ -6291,10 +8450,15 @@ export default function App() {
         <SourceModal
           mode={sourceModalState.mode}
           initialSource={sourceModalState.source}
+          defaultType={sourceModalState.defaultType}
           scenes={scenes}
           currentSceneId={editableScene.id}
           onSave={handleSaveSourceModal}
           onClose={() => setSourceModalState(null)}
+          onOpenTemplatesGallery={() => {
+            setSourceModalState(null);
+            setShowTemplates(true);
+          }}
         />
       )}
 
@@ -6330,6 +8494,7 @@ export default function App() {
           roomId={duplexRoomId}
           status={duplexStatus}
           cameras={phoneCameras}
+          intercomMessages={intercomMessages}
           onRegenerateRoom={handleRegenerateDuplexRoom}
           onSetCameraLive={handleSetPhoneCameraLive}
           onAddCameraToScene={handleAddPhoneCameraToScene}
@@ -6337,6 +8502,12 @@ export default function App() {
             duplexHostRef.current?.muteGuest(id, muted)
           }
           onKickCamera={(id) => duplexHostRef.current?.kickGuest(id)}
+          onZoomCamera={(id, zoom) =>
+            duplexHostRef.current?.setCameraZoom(id, zoom)
+          }
+          onSendIntercom={(text, targetId) =>
+            duplexHostRef.current?.sendIntercomMessage(text, targetId)
+          }
           onClose={() => setShowCameraHub(false)}
         />
       )}
@@ -6465,53 +8636,58 @@ export default function App() {
         />
       )}
 
-      {/* Scene leave confirmation dialog (requires explicit user intervention) */}
-      {pendingSceneLeave && (
-        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-xl border border-[#2C333F] bg-[#13161B] p-5 text-[#F1F5F9] shadow-2xl">
-            <div className="flex items-start gap-3">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-amber-300">
-                <ShieldCheck className="h-5 w-5" />
-              </div>
-              <div className="min-w-0">
-                <h3 className="font-[Manrope] text-sm font-semibold text-white">
-                  {pendingSceneLeave.kind === 'delete'
-                    ? `Supprimer la scène « ${pendingSceneLeave.fromName} » ?`
-                    : `Quitter la scène « ${pendingSceneLeave.fromName} » ?`}
-                </h3>
-                <p className="mt-1 text-xs leading-relaxed text-[#94A3B8]">
-                  {pendingSceneLeave.kind === 'preview'
-                    ? `Vous êtes sur le point de quitter l’aperçu actuel pour charger « ${pendingSceneLeave.targetName} ». Confirmez pour continuer.`
-                    : pendingSceneLeave.kind === 'delete'
-                      ? 'Cette scène est protégée. Confirmez pour la supprimer définitivement.'
-                      : `Le direct affiche actuellement « ${pendingSceneLeave.fromName} ». Confirmez la transition vers « ${pendingSceneLeave.targetName} ».`}
-                </p>
-              </div>
-            </div>
-            <div className="mt-5 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setPendingSceneLeave(null)}
-                className="min-h-[38px] rounded-lg border border-[#2C333F] bg-[#1A1E24] px-4 text-xs font-medium text-[#CBD5E1] hover:text-white"
-              >
-                Rester sur cette scène
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmSceneLeave}
-                className={`min-h-[38px] rounded-lg px-4 text-xs font-semibold text-white ${
-                  pendingSceneLeave.kind === 'delete'
-                    ? 'bg-[#E53935] hover:bg-[#DC2626]'
-                    : 'bg-[#3B82F6] hover:bg-[#2563EB]'
-                }`}
-              >
-                {pendingSceneLeave.kind === 'delete'
-                  ? 'Confirmer la suppression'
-                  : 'Confirmer le changement'}
-              </button>
-            </div>
-          </div>
-        </div>
+      {showShortcuts && (
+        <ShortcutsTransitionsModal
+          settings={settings}
+          scenes={scenes}
+          activeScene={editableScene}
+          onUpdateSettings={(patch) =>
+            setSettings((prev) => ({ ...prev, ...patch }))
+          }
+          onTestTransition={(type, durationMs, easing) => {
+            triggerTransition(undefined, type, true, durationMs, easing);
+          }}
+          onClose={() => setShowShortcuts(false)}
+        />
+      )}
+
+      {showCameraReturn && (
+        <CameraReturnModal
+          feeds={cameraReturnFeeds}
+          config={cameraReturnConfig}
+          viewersCount={camReturnViewers}
+          connected={camReturnWsConnected}
+          onChangeConfig={(patch) =>
+            setCameraReturnConfig((prev) => ({ ...prev, ...patch }))
+          }
+          onEnterFullscreen={() => {
+            setShowCameraReturn(false);
+            setLocalFullscreenTarget('cameras');
+          }}
+          onSetPhoneZoom={(guestId, zoom) => {
+            duplexHostRef.current?.setCameraZoom(guestId, zoom);
+          }}
+          onSelectFeedForPreview={(feed) => {
+            const match = scenes.find((sc) =>
+              sc.sources.some(
+                (s) =>
+                  (feed.kind === 'phoneCam' && s.type === 'phoneCam' && s.guestId === feed.guestId) ||
+                  (feed.kind === 'guest' && s.type === 'guest' && s.guestId === feed.guestId) ||
+                  (feed.kind === 'camera' && feed.id === 'local-camera' && s.type === 'camera' && !s.deviceId) ||
+                  (feed.kind === 'screen' && s.type === 'screen') ||
+                  (feed.kind === 'gameCapture' && s.type === 'gameCapture')
+              )
+            );
+            if (match) {
+              setPreviewSceneId(match.id);
+              setShowCameraReturn(false);
+              showToast(`Scène « ${match.name} » chargée en aperçu`, 'success');
+            } else {
+              showToast(`Aucune scène ne contient encore « ${feed.name} »`, 'info');
+            }
+          }}
+          onClose={() => setShowCameraReturn(false)}
+        />
       )}
 
       {/* Local Fullscreen Projection Overlay */}
@@ -6539,6 +8715,13 @@ export default function App() {
           </button>
         </div>
       )}
+
+      {/* Offscreen DOM sink keeps WebRTC/camera/capture <video> elements decoding smoothly */}
+      <div
+        ref={mediaSinkRef}
+        aria-hidden="true"
+        className="pointer-events-none fixed -left-[9999px] -top-[9999px] h-4 w-4 overflow-hidden opacity-0"
+      />
 
       <OfflineIndicator />
     </div>

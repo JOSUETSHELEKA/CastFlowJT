@@ -1,14 +1,19 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Battery,
+  BatteryCharging,
+  BatteryLow,
   Camera,
   CameraOff,
   Check,
   FlipHorizontal2,
+  MessageSquare,
   Mic,
   MicOff,
   PhoneOff,
   Radio,
   RefreshCw,
+  Send,
   SlidersHorizontal,
   Smartphone,
   Wifi,
@@ -31,7 +36,12 @@ import {
   tuneVideoSenderQuality,
 } from '../engine/duplexClient';
 import { stopStream } from '../engine/mediaManager';
-import { PeerTelemetry, TallyState, VideoQualityId } from '../types/studio';
+import {
+  IntercomMessage,
+  PeerTelemetry,
+  TallyState,
+  VideoQualityId,
+} from '../types/studio';
 
 interface PhoneCameraViewProps {
   roomId: string;
@@ -106,10 +116,29 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
   const [uptimeSec, setUptimeSec] = useState(0);
   const [connectedSinceMs, setConnectedSinceMs] = useState<number | null>(null);
 
+  // Battery telemetry (reported to studio control room)
+  const [batteryLevel, setBatteryLevel] = useState<number | null>(null);
+  const [batteryCharging, setBatteryCharging] = useState<boolean | null>(null);
+
+  // Private two-way off-air intercom chat with the régie
+  const [intercomOpen, setIntercomOpen] = useState(false);
+  const [intercomMessages, setIntercomMessages] = useState<IntercomMessage[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [chatDraft, setChatDraft] = useState('');
+  const intercomScrollRef = useRef<HTMLDivElement | null>(null);
+  const intercomOpenRef = useRef(false);
+  intercomOpenRef.current = intercomOpen;
+  const applyZoomRef = useRef<((z: number, fromRemote?: boolean) => Promise<void>) | null>(null);
+  const batteryRef = useRef<{ level: number | null; charging: boolean | null }>({
+    level: null,
+    charging: null,
+  });
+
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const prevStatsRef = useRef<StatsPrevSample | null>(null);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const cueTimerRef = useRef<number | null>(null);
@@ -233,6 +262,59 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
     return () => window.clearInterval(timer);
   }, [phase]);
 
+  // Monitor phone battery level & charging state and report it to the studio régie
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    type BatteryLike = {
+      level: number;
+      charging: boolean;
+      addEventListener: (ev: string, fn: () => void) => void;
+      removeEventListener: (ev: string, fn: () => void) => void;
+    };
+    const nav = navigator as Navigator & { getBattery?: () => Promise<BatteryLike> };
+    if (typeof nav.getBattery === 'function') {
+      nav
+        .getBattery()
+        .then((bat) => {
+          const pushBattery = () => {
+            const pct = Math.max(0, Math.min(100, Math.round(bat.level * 100)));
+            const chg = Boolean(bat.charging);
+            batteryRef.current = { level: pct, charging: chg };
+            setBatteryLevel(pct);
+            setBatteryCharging(chg);
+            if (wsRef.current?.readyState === WebSocket.OPEN) {
+              wsRef.current.send(
+                JSON.stringify({
+                  type: 'guest:media',
+                  batteryLevel: pct,
+                  batteryCharging: chg,
+                })
+              );
+            }
+          };
+          pushBattery();
+          bat.addEventListener('levelchange', pushBattery);
+          bat.addEventListener('chargingchange', pushBattery);
+          const interval = window.setInterval(pushBattery, 30000);
+          cleanup = () => {
+            bat.removeEventListener('levelchange', pushBattery);
+            bat.removeEventListener('chargingchange', pushBattery);
+            window.clearInterval(interval);
+          };
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cleanup?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (intercomOpen && intercomScrollRef.current) {
+      intercomScrollRef.current.scrollTop = intercomScrollRef.current.scrollHeight;
+    }
+  }, [intercomOpen, intercomMessages.length]);
+
   const attachLocalStream = useCallback((stream: MediaStream | null) => {
     if (localVideoRef.current) {
       localVideoRef.current.srcObject = stream;
@@ -265,14 +347,36 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
       caps.zoom.max > caps.zoom.min
     ) {
       setHwZoomSupported(true);
+      const zMin = caps.zoom.min;
+      const zMax = Math.min(8, caps.zoom.max);
       setZoomRange({
-        min: caps.zoom.min,
-        max: Math.min(8, caps.zoom.max),
+        min: zMin,
+        max: zMax,
         step: caps.zoom.step && caps.zoom.step > 0 ? caps.zoom.step : 0.1,
       });
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'guest:media',
+            zoomMin: zMin,
+            zoomMax: zMax,
+            zoomHw: true,
+          })
+        );
+      }
     } else {
       setHwZoomSupported(false);
       setZoomRange({ min: 1, max: 4, step: 0.1 });
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'guest:media',
+            zoomMin: 1,
+            zoomMax: 4,
+            zoomHw: false,
+          })
+        );
+      }
     }
   }, []);
 
@@ -280,11 +384,11 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
     if (zoomEmitTimerRef.current) window.clearTimeout(zoomEmitTimerRef.current);
     zoomEmitTimerRef.current = window.setTimeout(() => {
       if (wsRef.current?.readyState === WebSocket.OPEN) {
-        // When hardware zoom is active, the video track itself is already zoomed — send 1 so studio doesn't double-zoom!
         wsRef.current.send(
           JSON.stringify({
             type: 'guest:media',
-            zoom: isHardware ? 1 : Number(nextZoom.toFixed(2)),
+            zoom: Number(nextZoom.toFixed(2)),
+            zoomHw: isHardware,
           })
         );
       }
@@ -316,6 +420,8 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
     },
     [emitZoomMetadata, hwZoomSupported, zoomRange.max, zoomRange.min]
   );
+
+  applyZoomRef.current = applyZoom;
 
   const initCamera = useCallback(
     async (
@@ -441,6 +547,7 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
         pcRef.current = null;
       }
 
+      pendingIceRef.current = [];
       const pc = new RTCPeerConnection(RTC_CONFIG);
       pcRef.current = pc;
 
@@ -572,7 +679,12 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
             name: label,
             audioMuted,
             videoMuted,
-            zoom: hwZoomSupported ? 1 : zoom,
+            zoom: zoom,
+            zoomMin: zoomRange.min,
+            zoomMax: zoomRange.max,
+            zoomHw: hwZoomSupported,
+            batteryLevel: batteryRef.current.level,
+            batteryCharging: batteryRef.current.charging,
             qualityLabel: activePreset.label,
           })
         );
@@ -624,6 +736,15 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
             await pcRef.current.setRemoteDescription(
               new RTCSessionDescription(msg.sdp as RTCSessionDescriptionInit)
             );
+            const queued = pendingIceRef.current;
+            pendingIceRef.current = [];
+            for (const cand of queued) {
+              try {
+                await pcRef.current.addIceCandidate(new RTCIceCandidate(cand));
+              } catch {
+                // ignore stale candidate
+              }
+            }
             applyLowLatencyReceiver(pcRef.current);
             await tuneVideoSenderQuality(pcRef.current, activePreset, latencyMode);
           } catch {
@@ -632,11 +753,16 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
           return;
         }
 
-        if (type === 'webrtc:ice' && msg.candidate && pcRef.current) {
+        if (type === 'webrtc:ice' && msg.candidate) {
+          const candidate = msg.candidate as RTCIceCandidateInit;
+          if (!pcRef.current || !pcRef.current.remoteDescription) {
+            if (pendingIceRef.current.length < 64) {
+              pendingIceRef.current.push(candidate);
+            }
+            return;
+          }
           try {
-            await pcRef.current.addIceCandidate(
-              new RTCIceCandidate(msg.candidate as RTCIceCandidateInit)
-            );
+            await pcRef.current.addIceCandidate(new RTCIceCandidate(candidate));
           } catch {
             // ignore
           }
@@ -656,6 +782,44 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
           setCueText(msg.text);
           if (cueTimerRef.current) window.clearTimeout(cueTimerRef.current);
           cueTimerRef.current = window.setTimeout(() => setCueText(null), 8000);
+          return;
+        }
+
+        if (type === 'director:zoom' && typeof msg.zoom === 'number') {
+          void applyZoomRef.current?.(msg.zoom, true);
+          return;
+        }
+
+        if (type === 'intercom:history' && Array.isArray(msg.messages)) {
+          const hist = msg.messages as IntercomMessage[];
+          setIntercomMessages((prev) => {
+            const seen = new Set(prev.map((m) => m.id));
+            const merged = [...prev];
+            for (const m of hist) {
+              if (!seen.has(m.id)) merged.push(m);
+            }
+            return merged.slice(-100);
+          });
+          return;
+        }
+
+        if (type === 'intercom:message' && msg.message && typeof msg.message === 'object') {
+          const incoming = msg.message as IntercomMessage;
+          setIntercomMessages((prev) => {
+            if (prev.some((m) => m.id === incoming.id)) return prev;
+            return [...prev.slice(-99), incoming];
+          });
+          if (incoming.sender === 'studio' && !intercomOpenRef.current) {
+            setUnreadCount((c) => c + 1);
+            setCueText(incoming.text);
+            if (cueTimerRef.current) window.clearTimeout(cueTimerRef.current);
+            cueTimerRef.current = window.setTimeout(() => setCueText(null), 6000);
+            try {
+              navigator.vibrate?.([80, 40, 80]);
+            } catch {
+              // ignore
+            }
+          }
           return;
         }
 
@@ -1251,6 +1415,26 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
             {telemetry?.rttMs !== null && telemetry?.rttMs !== undefined && (
               <span>{telemetry.rttMs} ms</span>
             )}
+            {typeof batteryLevel === 'number' && (
+              <span
+                className={`flex items-center gap-0.5 font-bold ${
+                  batteryCharging
+                    ? 'text-[#38BDF8]'
+                    : batteryLevel <= 20
+                      ? 'text-[#F87171]'
+                      : 'text-[#86EFAC]'
+                }`}
+              >
+                {batteryCharging ? (
+                  <BatteryCharging className="h-3 w-3" />
+                ) : batteryLevel <= 20 ? (
+                  <BatteryLow className="h-3 w-3" />
+                ) : (
+                  <Battery className="h-3 w-3" />
+                )}
+                {batteryLevel}%
+              </span>
+            )}
           </div>
 
           {/* Director Cue Banner */}
@@ -1366,6 +1550,27 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
 
             <button
               type="button"
+              onClick={() => {
+                setIntercomOpen((v) => !v);
+                setUnreadCount(0);
+              }}
+              className={`relative flex h-12 w-12 items-center justify-center rounded-full border transition-colors ${
+                intercomOpen
+                  ? 'border-[#3B82F6] bg-[#2563EB] text-white'
+                  : 'border-[#2C333F] bg-[#1A1E24] text-white'
+              }`}
+              aria-label="Messages privés avec la régie"
+            >
+              <MessageSquare className="h-5 w-5" />
+              {unreadCount > 0 && (
+                <span className="absolute -right-0.5 -top-0.5 flex h-5 min-w-[20px] items-center justify-center rounded-full bg-[#EF4444] px-1 text-[10px] font-bold text-white">
+                  {unreadCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={handleLeave}
               className="flex h-12 w-12 items-center justify-center rounded-full bg-[#E53935] text-white hover:bg-[#DC2626]"
               aria-label="Déconnecter"
@@ -1373,6 +1578,94 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
               <PhoneOff className="h-5 w-5" />
             </button>
           </div>
+
+          {/* Private Off-Air Intercom Drawer (never shown on live broadcast) */}
+          {intercomOpen && (
+            <div className="absolute inset-x-3 bottom-[88px] z-30 mx-auto flex max-h-[55vh] max-w-md flex-col overflow-hidden rounded-2xl border border-[#2C333F] bg-[#0F1217]/95 shadow-2xl backdrop-blur-md">
+              <div className="flex items-center justify-between border-b border-[#232830] px-4 py-2.5">
+                <div>
+                  <div className="text-xs font-semibold text-white">
+                    Intercom privé · Régie
+                  </div>
+                  <div className="text-[10px] text-[#94A3B8]">
+                    Messages hors direct uniquement
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIntercomOpen(false)}
+                  className="flex h-7 w-7 items-center justify-center rounded-md text-[#94A3B8] hover:bg-[#1E242E] hover:text-white"
+                  aria-label="Fermer le chat"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div
+                ref={intercomScrollRef}
+                className="flex-1 overflow-y-auto p-3 space-y-2 min-h-[140px]"
+              >
+                {intercomMessages.length === 0 ? (
+                  <p className="py-6 text-center text-xs text-[#64748B]">
+                    Écrivez à la régie sans passer à l’antenne.
+                  </p>
+                ) : (
+                  intercomMessages.map((m) => {
+                    const isMe = m.sender === 'camera';
+                    return (
+                      <div
+                        key={m.id}
+                        className={`flex flex-col ${
+                          isMe ? 'items-end' : 'items-start'
+                        }`}
+                      >
+                        <span className="mb-0.5 text-[10px] text-[#64748B]">
+                          {isMe ? 'Vous' : 'Régie'}
+                        </span>
+                        <div
+                          className={`max-w-[85%] rounded-xl px-3 py-1.5 text-xs ${
+                            isMe
+                              ? 'bg-[#16A34A] text-white'
+                              : 'border border-[#2C333F] bg-[#181C22] text-[#F1F5F9]'
+                          }`}
+                        >
+                          {m.text}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const txt = chatDraft.trim();
+                  if (!txt || wsRef.current?.readyState !== WebSocket.OPEN) return;
+                  wsRef.current.send(
+                    JSON.stringify({ type: 'guest:message', text: txt })
+                  );
+                  setChatDraft('');
+                }}
+                className="flex items-center gap-1.5 border-t border-[#232830] p-2.5"
+              >
+                <input
+                  type="text"
+                  value={chatDraft}
+                  onChange={(e) => setChatDraft(e.target.value)}
+                  maxLength={300}
+                  placeholder="Répondre à la régie…"
+                  className="min-w-0 flex-1 rounded-lg border border-[#2C333F] bg-[#161A20] px-3 py-2 text-xs text-white placeholder:text-[#64748B] outline-none focus:border-[#22C55E]"
+                />
+                <button
+                  type="submit"
+                  disabled={!chatDraft.trim()}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#16A34A] text-white hover:bg-[#15803D] disabled:opacity-40"
+                  aria-label="Envoyer"
+                >
+                  <Send className="h-4 w-4" />
+                </button>
+              </form>
+            </div>
+          )}
         </main>
       )}
     </div>

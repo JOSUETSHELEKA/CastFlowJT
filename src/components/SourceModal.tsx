@@ -2,10 +2,13 @@ import React, { useState } from 'react';
 import {
   Camera,
   Clock,
+  Crop,
   Film,
+  Gamepad2,
   Image as ImageIcon,
   Layers,
   Link2,
+  Maximize2,
   Monitor,
   Music,
   Palette,
@@ -18,13 +21,16 @@ import {
   Type,
   Upload,
   Users,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import {
   formatBytes,
   imagesToSlides,
-  parsePptxFile,
+  parseOfficeFile,
   registerLocalMedia,
+  registerPresentationMedia,
 } from '../utils/mediaStore';
 import {
   listMediaDevices,
@@ -43,6 +49,7 @@ import {
   PresentationSlide,
   Scene,
   SceneSource,
+  SourceCrop,
   SourceFitMode,
   SourceType,
   TextAnimationType,
@@ -53,8 +60,10 @@ import {
 interface SourceModalProps {
   mode: 'create' | 'edit';
   initialSource?: SceneSource;
+  defaultType?: SourceType;
   scenes?: Scene[];
   currentSceneId?: string;
+  onOpenTemplatesGallery?: () => void;
   onSave: (source: SceneSource) => void;
   onClose: () => void;
 }
@@ -82,6 +91,12 @@ const SOURCE_TYPES: {
     label: 'Capture d’écran',
     desc: 'Écran, fenêtre ou onglet',
     icon: Monitor,
+  },
+  {
+    type: 'gameCapture',
+    label: 'Capture de jeu',
+    desc: 'Jeu en 60 fps avec audio système',
+    icon: Gamepad2,
   },
   {
     type: 'guest',
@@ -154,14 +169,22 @@ const SOURCE_TYPES: {
 export const SourceModal: React.FC<SourceModalProps> = ({
   mode,
   initialSource,
+  defaultType,
   scenes = [],
   currentSceneId,
+  onOpenTemplatesGallery,
   onSave,
   onClose,
 }) => {
-  const [type, setType] = useState<SourceType>(initialSource?.type || 'camera');
+  const initialType: SourceType = initialSource?.type || defaultType || 'camera';
+  const [type, setType] = useState<SourceType>(initialType);
   const [name, setName] = useState(
-    initialSource?.name || 'Nouvelle caméra'
+    initialSource?.name ||
+      (initialType === 'gameCapture'
+        ? 'Capture de jeu'
+        : initialType === 'screen'
+          ? 'Capture d’écran'
+          : 'Nouvelle caméra')
   );
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>(
     initialSource?.facingMode || 'user'
@@ -296,6 +319,21 @@ export const SourceModal: React.FC<SourceModalProps> = ({
       spill: 0.35,
     }
   );
+  const [screenSurface, setScreenSurface] = useState<
+    'monitor' | 'window' | 'browser'
+  >(initialSource?.screenSurface || 'window');
+  const [screenAudioEnabled, setScreenAudioEnabled] = useState<boolean>(
+    initialSource?.screenAudioEnabled ?? true
+  );
+  const [screenAudioMuted, setScreenAudioMuted] = useState<boolean>(
+    initialSource?.screenAudioMuted ?? false
+  );
+  const [crop, setCrop] = useState<SourceCrop>({
+    top: initialSource?.crop?.top ?? 0,
+    right: initialSource?.crop?.right ?? 0,
+    bottom: initialSource?.crop?.bottom ?? 0,
+    left: initialSource?.crop?.left ?? 0,
+  });
 
   const handleSelectType = (next: SourceType) => {
     setType(next);
@@ -343,13 +381,14 @@ export const SourceModal: React.FC<SourceModalProps> = ({
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setImageUrl(reader.result);
-      }
-    };
-    reader.readAsDataURL(file);
+    setMediaError(null);
+    const stored = registerLocalMedia(file, 'image');
+    setMediaId(stored.id);
+    setMediaName(`${stored.name} (${formatBytes(stored.size)})`);
+    setImageUrl(stored.url);
+    if (mode === 'create' && (!name || name === 'Image / Logo')) {
+      setName(file.name.replace(/\.[^.]+$/, ''));
+    }
   };
 
   const handleVideoOrAudioUpload = (
@@ -377,36 +416,44 @@ export const SourceModal: React.FC<SourceModalProps> = ({
     try {
       const first = files[0];
       const lower = first.name.toLowerCase();
-      if (lower.endsWith('.pptx')) {
-        const parsed = await parsePptxFile(first);
-        setSlides(parsed);
-        setActiveSlideIndex(0);
-        setMediaName(`${first.name} (${parsed.length} diapositives)`);
-        if (
-          mode === 'create' &&
-          (!name || name === 'PowerPoint / Slides')
-        ) {
-          setName(first.name.replace(/\.pptx$/i, ''));
-        }
-      } else if (lower.endsWith('.ppt')) {
-        setMediaError(
-          'Les anciens fichiers .ppt doivent être enregistrés en .pptx (ou exportés en images PNG/JPG) pour être lus directement.'
-        );
-      } else if (lower.endsWith('.pdf')) {
-        setMediaError(
-          'Pour un PDF, exportez les pages en images PNG/JPG ou utilisez la capture d’écran (onglet navigateur).'
-        );
-      } else {
+      const isImageOnly = Array.from(files).every((f) =>
+        f.type.startsWith('image/')
+      );
+      if (isImageOnly && files.length >= 1) {
         const imgSlides = await imagesToSlides(files);
+        const label = `${imgSlides.length} diapositive${imgSlides.length > 1 ? 's' : ''}`;
+        const savedPres = registerPresentationMedia(label, imgSlides);
+        setMediaId(savedPres.id);
         setSlides(imgSlides);
         setActiveSlideIndex(0);
-        setMediaName(`${imgSlides.length} diapositive${imgSlides.length > 1 ? 's' : ''}`);
+        setMediaName(label);
+      } else {
+        const parsed = await parseOfficeFile(first);
+        const label = `${first.name} (${parsed.length} page${parsed.length > 1 ? 's' : ''})`;
+        const savedPres = registerPresentationMedia(label, parsed, first);
+        setMediaId(savedPres.id);
+        setSlides(parsed);
+        setActiveSlideIndex(0);
+        setMediaName(label);
+        if (
+          mode === 'create' &&
+          (!name || name === 'PowerPoint / Slides' || name === 'Présentation')
+        ) {
+          setName(first.name.replace(/\.[^.]+$/, ''));
+        }
+        if (
+          lower.endsWith('.ppt') ||
+          lower.endsWith('.doc') ||
+          lower.endsWith('.xls')
+        ) {
+          return;
+        }
       }
     } catch (err) {
       setMediaError(
         err instanceof Error
           ? err.message
-          : 'Impossible de lire cette présentation.'
+          : 'Impossible de lire ce document.'
       );
     } finally {
       setParsingSlides(false);
@@ -434,6 +481,7 @@ export const SourceModal: React.FC<SourceModalProps> = ({
             : type === 'text'
               ? { x: 0.2, y: 0.35, width: 0.6, height: 0.16 }
               : type === 'screen' ||
+                  type === 'gameCapture' ||
                   type === 'streamLink' ||
                   type === 'phoneCam' ||
                   type === 'video' ||
@@ -469,6 +517,16 @@ export const SourceModal: React.FC<SourceModalProps> = ({
       cameraSaturation: type === 'camera' ? cameraSaturation : undefined,
       cameraZoom: type === 'camera' ? cameraZoom : undefined,
       cameraRotation: type === 'camera' ? cameraRotation : undefined,
+      screenSurface:
+        type === 'screen' || type === 'gameCapture' ? screenSurface : undefined,
+      screenAudioEnabled:
+        type === 'screen' || type === 'gameCapture'
+          ? screenAudioEnabled
+          : undefined,
+      screenAudioMuted:
+        type === 'screen' || type === 'gameCapture'
+          ? screenAudioMuted
+          : undefined,
       imageUrl,
       mediaId: mediaId || undefined,
       mediaName: mediaName || undefined,
@@ -499,6 +557,11 @@ export const SourceModal: React.FC<SourceModalProps> = ({
       nestedSceneId:
         type === 'scene' ? nestedSceneId || selectableScenes[0]?.id : undefined,
       chromaKey: supportsChromaKey ? chromaKey : undefined,
+      crop:
+        supportsChromaKey &&
+        (crop.top > 0 || crop.right > 0 || crop.bottom > 0 || crop.left > 0)
+          ? crop
+          : undefined,
       animationTrigger: triggerReplay
         ? performance.now()
         : (initialSource?.animationTrigger ?? performance.now()),
@@ -529,9 +592,11 @@ export const SourceModal: React.FC<SourceModalProps> = ({
     type === 'guest' ||
     type === 'video' ||
     type === 'screen' ||
+    type === 'gameCapture' ||
     type === 'streamLink' ||
     type === 'image' ||
-    type === 'scene';
+    type === 'scene' ||
+    type === 'presentation';
   const relevantTemplates = TEXT_TEMPLATES.filter((t) =>
     mode === 'create' ? true : t.sourceType === type
   );
@@ -593,13 +658,25 @@ export const SourceModal: React.FC<SourceModalProps> = ({
           {/* Quick template picker for text & lower-thirds */}
           {isTextLike && (
             <div className="space-y-2 rounded-lg border border-[#232830] bg-[#181C22] p-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[#E2E8F0]">
                   Appliquer un modèle modifiable
                 </span>
-                <span className="text-[11px] text-[#64748B]">
-                  {relevantTemplates.length} modèles
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] text-[#64748B]">
+                    {relevantTemplates.length} modèles
+                  </span>
+                  {onOpenTemplatesGallery && (
+                    <button
+                      type="button"
+                      onClick={onOpenTemplatesGallery}
+                      className="flex items-center gap-1 rounded border border-[#3B82F6]/40 bg-[#3B82F6]/15 px-2 py-1 text-[11px] font-medium text-[#93C5FD] hover:bg-[#3B82F6]/25"
+                    >
+                      <Maximize2 className="h-3 w-3" />
+                      <span>Ouvrir en grand</span>
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="flex gap-1.5 overflow-x-auto pb-1">
                 {relevantTemplates.map((tpl) => (
@@ -835,6 +912,93 @@ export const SourceModal: React.FC<SourceModalProps> = ({
             </div>
           )}
 
+          {(type === 'screen' || type === 'gameCapture') && (
+            <div className="space-y-3 rounded-lg border border-[#232830] bg-[#181C22] p-3.5">
+              <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                {type === 'gameCapture' ? (
+                  <Gamepad2 className="h-3.5 w-3.5 text-[#34D399]" />
+                ) : (
+                  <Monitor className="h-3.5 w-3.5 text-[#60A5FA]" />
+                )}
+                <span>
+                  {type === 'gameCapture'
+                    ? 'Capture de jeu (60 fps optimisé + son)'
+                    : 'Choix de la fenêtre / capture d’écran'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    {
+                      id: 'window',
+                      label: 'Fenêtre',
+                      desc: 'Application précise',
+                    },
+                    {
+                      id: 'monitor',
+                      label: 'Écran entier',
+                      desc: 'Tout le bureau',
+                    },
+                    {
+                      id: 'browser',
+                      label: 'Onglet',
+                      desc: 'Onglet + son clair',
+                    },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setScreenSurface(opt.id)}
+                    className={`rounded-lg border p-2.5 text-left transition-colors ${
+                      screenSurface === opt.id
+                        ? 'border-[#3B82F6] bg-[#3B82F6]/15 text-white'
+                        : 'border-[#262B34] bg-[#13161B] text-[#CBD5E1] hover:border-[#3A4352]'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">{opt.label}</div>
+                    <div className="text-[10px] text-[#94A3B8]">{opt.desc}</div>
+                  </button>
+                ))}
+              </div>
+
+              <div className="space-y-2 rounded-md border border-[#262B34] bg-[#13161B] p-3">
+                <label className="flex items-center justify-between gap-3 text-xs text-[#E2E8F0] cursor-pointer">
+                  <span className="flex items-center gap-2">
+                    <Volume2 className="h-3.5 w-3.5 text-[#4ADE80]" />
+                    <span>Inclure le son de la fenêtre / du système</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={screenAudioEnabled}
+                    onChange={(e) => setScreenAudioEnabled(e.target.checked)}
+                    className="h-4 w-4 accent-[#3B82F6]"
+                  />
+                </label>
+
+                {screenAudioEnabled && (
+                  <label className="flex items-center justify-between gap-3 text-xs text-[#CBD5E1] cursor-pointer pt-1 border-t border-[#232830]">
+                    <span className="flex items-center gap-2">
+                      <VolumeX className="h-3.5 w-3.5 text-[#F87171]" />
+                      <span>Couper ce son (muet)</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={screenAudioMuted}
+                      onChange={(e) => setScreenAudioMuted(e.target.checked)}
+                      className="h-4 w-4 accent-[#E53935]"
+                    />
+                  </label>
+                )}
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-[#94A3B8]">
+                En cliquant sur <strong>{mode === 'create' ? 'Ajouter à la scène' : 'Enregistrer'}</strong>, votre navigateur ouvrira le sélecteur de fenêtres pour choisir exactement la fenêtre à diffuser. Vous pourrez couper ou rallumer son son à tout moment depuis la liste des sources ou le mixeur audio.
+              </p>
+            </div>
+          )}
+
           {type === 'streamLink' && (
             <div className="space-y-2.5 rounded-lg border border-[#232830] bg-[#181C22] p-3.5">
               <div>
@@ -902,12 +1066,17 @@ export const SourceModal: React.FC<SourceModalProps> = ({
                 />
               </label>
               {imageUrl && (
-                <div className="overflow-hidden rounded-lg border border-[#262B34] bg-[#090B0E] p-2">
+                <div className="space-y-1.5 overflow-hidden rounded-lg border border-[#262B34] bg-[#090B0E] p-2">
                   <img
                     src={imageUrl}
                     alt="Aperçu"
                     className="mx-auto max-h-32 rounded object-contain"
                   />
+                  {mediaId && (
+                    <div className="text-center text-[10px] text-[#4ADE80]">
+                      Lien conservé localement — chargé automatiquement au démarrage
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1011,6 +1180,11 @@ export const SourceModal: React.FC<SourceModalProps> = ({
                   </label>
                 </div>
               </div>
+              {mediaId && (
+                <p className="text-[10px] text-[#4ADE80]">
+                  Lien conservé localement — cette vidéo sera prête directement au prochain démarrage.
+                </p>
+              )}
               <p className="text-[11px] text-[#94A3B8]">
                 La vidéo reste d’abord en aperçu avec lecture/pause indépendante avant d’appuyer sur <strong>Transition</strong>.
               </p>
@@ -1061,6 +1235,11 @@ export const SourceModal: React.FC<SourceModalProps> = ({
                   </label>
                 </div>
               </div>
+              {mediaId && (
+                <p className="text-[10px] text-[#4ADE80]">
+                  Lien conservé localement — ce fichier audio sera prêt directement au prochain démarrage.
+                </p>
+              )}
               <p className="text-[11px] text-[#94A3B8]">
                 Vous pouvez pré-écouter ce MP3 dans <strong>Sources</strong> en aperçu, puis le faire passer en direct avec <strong>Transition</strong> (il sera intégré à l’enregistrement et au flux).
               </p>
@@ -1070,23 +1249,27 @@ export const SourceModal: React.FC<SourceModalProps> = ({
           {type === 'presentation' && (
             <div className="space-y-3 rounded-lg border border-[#232830] bg-[#181C22] p-3.5">
               <label className="block text-xs font-semibold text-white">
-                Importer un PowerPoint (.pptx) ou des diapositives (images)
+                Importer un document Office (PowerPoint, Word, Excel), PDF ou images
               </label>
               <label className="flex min-h-[44px] cursor-pointer items-center justify-center gap-2 rounded-lg border border-dashed border-[#3A4352] bg-[#13161B] px-4 py-3 text-xs font-medium text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white">
                 <Presentation className="h-4 w-4 text-[#93C5FD]" />
                 <span>
                   {parsingSlides
-                    ? 'Lecture de la présentation…'
-                    : mediaName || 'Choisir un .pptx ou plusieurs images'}
+                    ? 'Lecture du document…'
+                    : mediaName ||
+                      'PowerPoint (.pptx), Word (.docx), Excel (.xlsx), PDF, ODP/ODT/ODS, CSV, TXT…'}
                 </span>
                 <input
                   type="file"
-                  accept=".pptx,.ppt,.pdf,image/*"
+                  accept=".pptx,.ppsx,.potx,.pptm,.ppt,.docx,.docm,.dotx,.doc,.xlsx,.xlsm,.xltx,.xls,.odp,.odt,.ods,.pdf,.csv,.tsv,.txt,.md,.rtf,.html,.htm,image/*"
                   multiple
                   onChange={(e) => void handlePresentationUpload(e)}
                   className="hidden"
                 />
               </label>
+              <p className="text-[10px] text-[#94A3B8]">
+                Formats lus localement : PowerPoint (.pptx/.ppsx), Word (.docx), Excel (.xlsx), OpenDocument (.odp/.odt/.ods), PDF, CSV, TXT, RTF, HTML et jeux d’images.
+              </p>
               {mediaError && (
                 <p className="rounded-md border border-[#E53935]/40 bg-[#1F1214] px-3 py-2 text-[11px] text-[#FCA5A5]">
                   {mediaError}
@@ -1095,7 +1278,8 @@ export const SourceModal: React.FC<SourceModalProps> = ({
               {slides.length > 0 && (
                 <div className="space-y-2">
                   <div className="text-[11px] text-[#4ADE80]">
-                    {slides.length} diapositive{slides.length > 1 ? 's' : ''} prête{slides.length > 1 ? 's' : ''} — changez de slide dans <strong>Sources</strong> avant d’appuyer sur Transition.
+                    {slides.length} diapositive{slides.length > 1 ? 's' : ''} prête{slides.length > 1 ? 's' : ''}
+                    {mediaId ? ' · lien conservé pour le démarrage automatique' : ''} — changez de slide dans <strong>Sources</strong> avant d’appuyer sur Transition.
                   </div>
                   <div className="flex gap-1.5 overflow-x-auto pb-1">
                     {slides.slice(0, 16).map((sl, i) => (
@@ -1720,6 +1904,73 @@ export const SourceModal: React.FC<SourceModalProps> = ({
                   </div>
                 </div>
               )}
+            </div>
+          )}
+
+          {supportsChromaKey && (
+            <div className="space-y-3 rounded-lg border border-[#232830] bg-[#181C22] p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                  <Crop className="h-3.5 w-3.5 text-[#34D399]" />
+                  <span>Rognage des bords (Crop)</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCrop({ top: 0.08, right: 0.08, bottom: 0.08, left: 0.08 })
+                    }
+                    className="rounded border border-[#2C333F] bg-[#13161B] px-2 py-0.5 text-[10px] text-[#CBD5E1] hover:text-white"
+                  >
+                    8%
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCrop({ top: 0, right: 0, bottom: 0, left: 0 })
+                    }
+                    className="rounded border border-[#2C333F] bg-[#13161B] px-2 py-0.5 text-[10px] text-[#94A3B8] hover:text-white"
+                  >
+                    Réinitialiser
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                {(
+                  [
+                    { key: 'top', label: 'Haut' },
+                    { key: 'bottom', label: 'Bas' },
+                    { key: 'left', label: 'Gauche' },
+                    { key: 'right', label: 'Droite' },
+                  ] as const
+                ).map((side) => (
+                  <div key={side.key}>
+                    <div className="mb-1 flex justify-between text-[11px] text-[#94A3B8]">
+                      <span>{side.label}</span>
+                      <span className="font-mono text-[#34D399]">
+                        {Math.round(crop[side.key] * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={0.45}
+                      step={0.01}
+                      value={crop[side.key]}
+                      onChange={(e) =>
+                        setCrop((prev) => ({
+                          ...prev,
+                          [side.key]: Number(e.target.value),
+                        }))
+                      }
+                      className="studio-slider w-full"
+                    />
+                  </div>
+                ))}
+              </div>
+              <p className="text-[10px] text-[#64748B]">
+                Astuce : vous pouvez aussi rogner directement à la souris depuis l’aperçu (bouton « Rogner » ou clic droit sur la source).
+              </p>
             </div>
           )}
         </div>

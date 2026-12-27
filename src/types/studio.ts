@@ -4,10 +4,60 @@ export type SourceFitMode = 'cover' | 'contain' | 'stretch';
 
 export type OutputFormatId = 'auto' | 'webm-vp9' | 'webm-vp8' | 'mp4-h264';
 
+export type OutputMode = 'simple' | 'advanced';
+
+export type StreamFormatId = 'flv' | 'mpegts' | 'mp4' | 'mkv';
+
+export type VideoEncoderId =
+  | 'libx264'
+  | 'h264_nvenc'
+  | 'h264_qsv'
+  | 'h264_vaapi'
+  | 'libvpx'
+  | 'copy';
+
+export type AudioEncoderId = 'aac' | 'libmp3lame' | 'opus';
+
+export type X264PresetId =
+  | 'ultrafast'
+  | 'superfast'
+  | 'veryfast'
+  | 'faster'
+  | 'fast'
+  | 'medium';
+
+export type X264ProfileId = 'baseline' | 'main' | 'high';
+
+export type X264TuneId = 'zerolatency' | 'film' | 'animation' | 'none';
+
+export type RateControlMode = 'CBR' | 'VBR' | 'CRF';
+
+export type RecordingQualityId = 'same' | 'high' | 'medium' | 'low' | 'lossless';
+
+export type RecordingFormatId = 'mp4' | 'webm' | 'mkv' | 'mov';
+
+export type ConvertFormatId =
+  | 'mp4'
+  | 'webm'
+  | 'mov'
+  | 'mkv'
+  | 'avi'
+  | 'gif'
+  | 'mp3'
+  | 'wav';
+
+export interface SourceCrop {
+  top: number; // 0..0.48
+  right: number; // 0..0.48
+  bottom: number; // 0..0.48
+  left: number; // 0..0.48
+}
+
 export type SourceType =
   | 'camera'
   | 'phoneCam'
   | 'screen'
+  | 'gameCapture'
   | 'guest'
   | 'streamLink'
   | 'scripture'
@@ -92,6 +142,9 @@ export interface SceneSource {
   cameraZoom?: number; // 1 to 3 (default 1)
   cameraRotation?: 0 | 90 | 180 | 270;
   guestId?: string;
+  screenSurface?: 'monitor' | 'window' | 'browser';
+  screenAudioEnabled?: boolean;
+  screenAudioMuted?: boolean;
   streamUrl?: string;
   imageUrl?: string;
   mediaId?: string;
@@ -120,14 +173,28 @@ export interface SceneSource {
   nestedSceneId?: string;
   /** Real-time green/blue screen or luma key incrustation */
   chromaKey?: ChromaKeySettings;
+  /** Non-destructive edge crop (normalized 0..0.48 per side) */
+  crop?: SourceCrop;
+  /** Optional parent group ID (OBS-style folder) */
+  groupId?: string;
   /** Timestamp bumped to replay entrance animation on demand */
   animationTrigger?: number;
+}
+
+export interface SourceGroup {
+  id: string;
+  name: string;
+  visible: boolean;
+  locked: boolean;
+  collapsed?: boolean;
+  opacity?: number; // 0..1
 }
 
 export interface Scene {
   id: string;
   name: string;
   locked?: boolean;
+  groups?: SourceGroup[];
   sources: SceneSource[];
 }
 
@@ -135,13 +202,45 @@ export type TransitionType =
   | 'cut'
   | 'fade'
   | 'fadeBlack'
+  | 'fadeWhite'
   | 'slide'
   | 'slideRight'
   | 'slideUp'
+  | 'slideDown'
   | 'wipe'
+  | 'wipeRight'
+  | 'wipeUp'
   | 'circleWipe'
+  | 'diamondWipe'
+  | 'barnDoor'
   | 'zoom'
+  | 'zoomOut'
+  | 'blurFade'
   | 'flip';
+
+export type TransitionEasing = 'easeOut' | 'easeInOut' | 'linear' | 'bounce';
+
+export interface TransitionPreset {
+  id: string;
+  name: string;
+  type: TransitionType;
+  durationMs: number;
+  easing: TransitionEasing;
+  hotkey?: string;
+}
+
+export interface ShortcutBinding {
+  transitionKey: string;
+  cutKey: string;
+  recordKey: string;
+  micKey: string;
+  camKey: string;
+  fitKey: string;
+  /** Map sceneId -> KeyboardEvent.code (e.g. 'Digit1', 'F1') */
+  sceneKeys: Record<string, string>;
+  /** Map sourceId -> KeyboardEvent.code to toggle source visibility */
+  sourceKeys: Record<string, string>;
+}
 
 export interface AudioFilterSettings {
   /** Input gain boost in dB (-12 to +18) */
@@ -199,6 +298,9 @@ export interface StreamDestination {
   status: 'idle' | 'connecting' | 'live' | 'local' | 'error';
   startedAt?: number;
   lastError?: string;
+  liveFps?: number;
+  liveBitrateKbps?: number;
+  liveFrames?: number;
 }
 
 export interface PerformanceLimits {
@@ -231,9 +333,33 @@ export interface StudioSettings {
   videoBitrateKbps: number;
   audioBitrateKbps: 128 | 192 | 256 | 320;
   outputFormat: OutputFormatId;
+  /** Output panel mode: Simple (easy) vs Avancé (full OBS-style tuning) */
+  outputMode?: OutputMode;
+  /** Live publication container format (defaults to 'flv' recommended for RTMP/RTMPS) */
+  streamFormat?: StreamFormatId;
+  /** FFmpeg / live video encoder */
+  videoEncoder?: VideoEncoderId;
+  /** Audio encoder for live relay */
+  audioEncoder?: AudioEncoderId;
+  audioSampleRate?: 44100 | 48000;
+  rateControl?: RateControlMode;
+  crfValue?: number;
+  x264Preset?: X264PresetId;
+  x264Profile?: X264ProfileId;
+  x264Tune?: X264TuneId;
+  keyframeIntervalSec?: 1 | 2 | 3 | 4;
+  /** Default container for local video recording (defaults to 'mp4') */
+  recordingFormat?: RecordingFormatId;
+  recordingEncoder?: VideoEncoderId;
+  recordingQuality?: RecordingQualityId;
+  recordingBitrateKbps?: number;
+  recordingAudioBitrateKbps?: 128 | 192 | 256 | 320;
   studioMode: boolean;
   transitionType: TransitionType;
   transitionDurationMs: number;
+  transitionEasing?: TransitionEasing;
+  transitionPresets?: TransitionPreset[];
+  shortcuts?: ShortcutBinding;
   showGuides: boolean;
   relayWsUrl: string;
   /** Require explicit confirmation before leaving the active scene */
@@ -257,6 +383,17 @@ export interface RecordingInfo {
   durationSec: number;
   bytesEstimate: number;
   mimeType: string;
+}
+
+export interface StudioRecordingItem {
+  id: string;
+  name: string;
+  blob: Blob;
+  mimeType: string;
+  format: RecordingFormatId;
+  sizeBytes: number;
+  createdAt: number;
+  durationSec: number;
 }
 
 export type TallyState = 'standby' | 'preview' | 'live';
@@ -294,8 +431,23 @@ export interface DuplexGuestInfo {
   connectionState: 'connecting' | 'connected' | 'disconnected';
   stream?: MediaStream;
   zoom?: number;
+  zoomMin?: number;
+  zoomMax?: number;
+  zoomHw?: boolean;
+  batteryLevel?: number | null;
+  batteryCharging?: boolean | null;
   qualityLabel?: string;
   telemetry?: PeerTelemetry;
+}
+
+export interface IntercomMessage {
+  id: string;
+  sender: 'studio' | 'camera';
+  senderId: string;
+  senderName: string;
+  targetId?: string;
+  text: string;
+  at: number;
 }
 
 export interface DuplexCue {
@@ -324,6 +476,8 @@ export interface ScriptureOverlayState {
   fontSize: number; // logical canvas px scale hint
   bgOpacity: number;
   accentColor: string;
+  highlightText?: string;
+  highlightColor?: string;
 }
 
 export type LiveChatPlatform =
@@ -344,5 +498,12 @@ export interface LiveChatMessage {
   timestamp: number;
   read?: boolean;
   pinned?: boolean;
+}
+
+export interface WhatsAppContact {
+  id: string;
+  name: string;
+  phone: string;
+  note?: string;
 }
 

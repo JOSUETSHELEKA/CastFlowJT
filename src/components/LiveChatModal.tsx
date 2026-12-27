@@ -4,22 +4,30 @@ import {
   Check,
   CheckCheck,
   Copy,
+  ExternalLink,
   MessageCircle,
+  Phone,
   Pin,
   Plus,
   Send,
   Trash2,
   Tv,
+  UserPlus,
   Wifi,
   WifiOff,
   X,
 } from 'lucide-react';
-import { LiveChatMessage, LiveChatPlatform } from '../types/studio';
+import {
+  LiveChatMessage,
+  LiveChatPlatform,
+  WhatsAppContact,
+} from '../types/studio';
 
 interface LiveChatModalProps {
   roomId: string;
   connected: boolean;
   messages: LiveChatMessage[];
+  initialTab?: 'live' | 'whatsapp';
   onSendManualMessage: (
     author: string,
     text: string,
@@ -59,6 +67,7 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
   roomId,
   connected,
   messages,
+  initialTab = 'live',
   onSendManualMessage,
   onStageMessageToPreview,
   onToggleRead,
@@ -67,6 +76,7 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
   onMarkAllRead,
   onClose,
 }) => {
+  const [activeTab, setActiveTab] = useState<'live' | 'whatsapp'>(initialTab);
   const [filter, setFilter] = useState<'all' | 'unread' | 'pinned'>('all');
   const [copied, setCopied] = useState(false);
   const [qrUrl, setQrUrl] = useState('');
@@ -74,6 +84,32 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
   const [manualPlatform, setManualPlatform] =
     useState<LiveChatPlatform>('youtube');
   const [manualText, setManualText] = useState('');
+
+  // WhatsApp tab state
+  const [waPhone, setWaPhone] = useState('');
+  const [waName, setWaName] = useState('');
+  const [waMessage, setWaMessage] = useState('');
+  const [waCopied, setWaCopied] = useState(false);
+  const [waIncomingAuthor, setWaIncomingAuthor] = useState('');
+  const [waIncomingText, setWaIncomingText] = useState('');
+  const [waContacts, setWaContacts] = useState<WhatsAppContact[]>(() => {
+    try {
+      const raw = localStorage.getItem('castflow-wa-contacts-v1');
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('castflow-wa-contacts-v1', JSON.stringify(waContacts));
+    } catch {
+      // ignore
+    }
+  }, [waContacts]);
 
   const chatUrl = useMemo(() => {
     const u = new URL(window.location.href);
@@ -122,19 +158,76 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
     setManualText('');
   };
 
+  const cleanWaPhone = waPhone.replace(/[^\d]/g, '');
+  const waDirectUrl = useMemo(() => {
+    const encoded = encodeURIComponent(waMessage.trim());
+    if (cleanWaPhone.length >= 6) {
+      return `https://wa.me/${cleanWaPhone}${encoded ? `?text=${encoded}` : ''}`;
+    }
+    return `https://wa.me/${encoded ? `?text=${encoded}` : ''}`;
+  }, [cleanWaPhone, waMessage]);
+
+  const handleSaveWaContact = () => {
+    if (cleanWaPhone.length < 6) return;
+    const label = waName.trim() || `+${cleanWaPhone}`;
+    setWaContacts((prev) => {
+      if (prev.some((c) => c.phone === cleanWaPhone)) return prev;
+      return [
+        { id: `wa-${Date.now()}`, name: label, phone: cleanWaPhone },
+        ...prev,
+      ];
+    });
+    setWaName('');
+  };
+
+  const handleCopyWaMessage = async () => {
+    try {
+      await navigator.clipboard.writeText(waMessage);
+      setWaCopied(true);
+      window.setTimeout(() => setWaCopied(false), 1600);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleStageWaIncoming = (e: React.FormEvent) => {
+    e.preventDefault();
+    const txt = waIncomingText.trim();
+    if (!txt) return;
+    const author = waIncomingAuthor.trim() || 'WhatsApp';
+    onSendManualMessage(author, txt, 'manual');
+    onStageMessageToPreview({
+      id: `wa-live-${Date.now()}`,
+      author: `${author} · WhatsApp`,
+      text: txt,
+      platform: 'manual',
+      timestamp: Date.now(),
+      read: true,
+    });
+    setWaIncomingText('');
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4">
       <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-t-2xl border border-[#262B34] bg-[#13161B] text-[#F1F5F9] sm:rounded-xl">
         {/* Header */}
         <div className="flex items-center justify-between gap-3 border-b border-[#232830] px-5 py-3.5">
           <div className="flex items-center gap-2.5 min-w-0">
-            <MessageCircle className="h-4 w-4 text-[#60A5FA] shrink-0" />
+            <MessageCircle
+              className={`h-4 w-4 shrink-0 ${
+                activeTab === 'whatsapp' ? 'text-[#25D366]' : 'text-[#60A5FA]'
+              }`}
+            />
             <div className="min-w-0">
               <h2 className="font-[Manrope] text-base font-semibold text-white truncate">
-                Commentaires & chat en direct ({messages.length})
+                {activeTab === 'whatsapp'
+                  ? 'Tchat & messagerie WhatsApp'
+                  : `Commentaires & chat en direct (${messages.length})`}
               </h2>
               <p className="text-[11px] text-[#94A3B8]">
-                Lisez les messages des internautes et envoyez-les en aperçu avant Transition.
+                {activeTab === 'whatsapp'
+                  ? 'Ouvrez WhatsApp Web, envoyez le lien du direct ou affichez un message reçu à l’écran.'
+                  : 'Lisez les messages des internautes et envoyez-les en aperçu avant Transition.'}
               </p>
             </div>
           </div>
@@ -164,6 +257,259 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
           </div>
         </div>
 
+        {/* Tab Bar */}
+        <div className="flex items-center gap-1 border-b border-[#232830] bg-[#101318] px-4 py-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setActiveTab('live')}
+            className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+              activeTab === 'live'
+                ? 'bg-[#3B82F6] text-white'
+                : 'text-[#94A3B8] hover:bg-[#1A1E24] hover:text-white'
+            }`}
+          >
+            <MessageCircle className="h-3.5 w-3.5" />
+            <span>Chat en direct ({messages.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('whatsapp')}
+            className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+              activeTab === 'whatsapp'
+                ? 'bg-[#16A34A] text-white'
+                : 'text-[#94A3B8] hover:bg-[#1A1E24] hover:text-[#4ADE80]'
+            }`}
+          >
+            <Phone className="h-3.5 w-3.5" />
+            <span>WhatsApp</span>
+          </button>
+        </div>
+
+        {activeTab === 'whatsapp' ? (
+          <div className="grid flex-1 min-h-0 grid-cols-1 divide-y divide-[#232830] overflow-y-auto lg:grid-cols-12 lg:divide-x lg:divide-y-0 lg:overflow-hidden">
+            {/* LEFT: WhatsApp Web launcher + Contacts */}
+            <div className="flex flex-col gap-3 bg-[#101318] p-4 lg:col-span-5 lg:overflow-y-auto">
+              <div className="rounded-xl border border-[#25D366]/35 bg-[#0F1F16] p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-white">
+                    Ouvrir WhatsApp Web
+                  </span>
+                  <span className="rounded bg-[#25D366]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#4ADE80]">
+                    Officiel
+                  </span>
+                </div>
+                <p className="text-[11px] leading-relaxed text-[#CBD5E1]">
+                  Par sécurité, WhatsApp interdit son intégration dans une fenêtre intégrée (iframe). Cliquez ci-dessous pour ouvrir votre session WhatsApp Web dans un onglet dédié juste à côté de la régie.
+                </p>
+                <a
+                  href="https://web.whatsapp.com/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex min-h-[38px] w-full items-center justify-center gap-2 rounded-lg bg-[#25D366] px-4 text-xs font-bold text-[#052E16] hover:bg-[#22C55E] transition-colors"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>Ouvrir l’onglet WhatsApp Web</span>
+                </a>
+              </div>
+
+              <div className="rounded-xl border border-[#232830] bg-[#161A20] p-3 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-white">
+                    Contacts & groupes ({waContacts.length})
+                  </span>
+                </div>
+                {waContacts.length === 0 ? (
+                  <p className="text-[11px] text-[#64748B]">
+                    Enregistrez vos numéros (équipe, pasteur, technique, modérateurs) à droite pour envoyer le lien du direct en 1 clic.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5 max-h-56 overflow-y-auto">
+                    {waContacts.map((c) => (
+                      <div
+                        key={c.id}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-[#232830] bg-[#0D0F12] px-2.5 py-2"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setWaPhone(c.phone)}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <div className="truncate text-xs font-medium text-white">
+                            {c.name}
+                          </div>
+                          <div className="font-mono text-[10px] text-[#64748B]">
+                            +{c.phone}
+                          </div>
+                        </button>
+                        <a
+                          href={`https://wa.me/${c.phone}${waMessage.trim() ? `?text=${encodeURIComponent(waMessage.trim())}` : ''}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex h-7 items-center gap-1 rounded bg-[#16A34A]/20 px-2 text-[10px] font-semibold text-[#4ADE80] hover:bg-[#16A34A]/35"
+                          title="Écrire à ce contact sur WhatsApp"
+                        >
+                          <Send className="h-3 w-3" />
+                          <span>Écrire</span>
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setWaContacts((prev) => prev.filter((item) => item.id !== c.id))
+                          }
+                          className="flex h-7 w-7 items-center justify-center rounded text-[#64748B] hover:text-[#F87171]"
+                          title="Supprimer ce contact"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* RIGHT: Compose message + Bring WhatsApp message live */}
+            <div className="flex flex-col gap-3 p-4 lg:col-span-7 lg:overflow-y-auto">
+              <div className="rounded-xl border border-[#232830] bg-[#161A20] p-3.5 space-y-2.5">
+                <div className="text-xs font-semibold text-white">
+                  Envoyer un message rapide ou partager le direct
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <input
+                    type="tel"
+                    value={waPhone}
+                    onChange={(e) => setWaPhone(e.target.value)}
+                    placeholder="Numéro avec indicatif (ex: 243810000000)"
+                    className="rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 py-2 text-xs text-white outline-none focus:border-[#25D366]"
+                  />
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={waName}
+                      onChange={(e) => setWaName(e.target.value)}
+                      placeholder="Nom (pour enregistrer)"
+                      className="min-w-0 flex-1 rounded-lg border border-[#2C333F] bg-[#0D0F12] px-2.5 py-2 text-xs text-white outline-none focus:border-[#25D366]"
+                    />
+                    <button
+                      type="button"
+                      disabled={cleanWaPhone.length < 6}
+                      onClick={handleSaveWaContact}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#2C333F] bg-[#1A1E24] text-[#4ADE80] hover:border-[#25D366] disabled:opacity-40"
+                      title="Enregistrer ce contact"
+                    >
+                      <UserPlus className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setWaMessage(
+                        `Nous sommes EN DIRECT maintenant ! Écrivez-nous vos commentaires et prières ici : ${chatUrl}`
+                      )
+                    }
+                    className="rounded border border-[#2C333F] bg-[#0D0F12] px-2 py-1 text-[10px] text-[#CBD5E1] hover:text-white"
+                  >
+                    Annonce « En direct » + lien
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setWaMessage((prev) =>
+                        prev ? `${prev} ${chatUrl}` : chatUrl
+                      )
+                    }
+                    className="rounded border border-[#2C333F] bg-[#0D0F12] px-2 py-1 text-[10px] text-[#CBD5E1] hover:text-white"
+                  >
+                    Insérer lien du chat
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setWaMessage(
+                        'Bonjour équipe technique, êtes-vous prêts pour la transition ?'
+                      )
+                    }
+                    className="rounded border border-[#2C333F] bg-[#0D0F12] px-2 py-1 text-[10px] text-[#CBD5E1] hover:text-white"
+                  >
+                    Message équipe
+                  </button>
+                </div>
+                <textarea
+                  rows={3}
+                  value={waMessage}
+                  onChange={(e) => setWaMessage(e.target.value)}
+                  placeholder="Écrivez votre message WhatsApp…"
+                  className="w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 py-2 text-xs text-white outline-none focus:border-[#25D366]"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <a
+                    href={waDirectUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex min-h-[36px] flex-1 items-center justify-center gap-2 rounded-lg bg-[#25D366] px-4 text-xs font-bold text-[#052E16] hover:bg-[#22C55E]"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    <span>
+                      {cleanWaPhone.length >= 6
+                        ? `Envoyer à +${cleanWaPhone}`
+                        : 'Ouvrir & choisir un contact/groupe'}
+                    </span>
+                  </a>
+                  <button
+                    type="button"
+                    disabled={!waMessage.trim()}
+                    onClick={() => void handleCopyWaMessage()}
+                    className="flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#2C333F] bg-[#1A1E24] px-3 text-xs text-[#CBD5E1] hover:text-white disabled:opacity-40"
+                  >
+                    {waCopied ? (
+                      <Check className="h-3.5 w-3.5 text-[#4ADE80]" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    <span>{waCopied ? 'Copié' : 'Copier'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <form
+                onSubmit={handleStageWaIncoming}
+                className="rounded-xl border border-[#232830] bg-[#161A20] p-3.5 space-y-2.5"
+              >
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                  <Tv className="h-3.5 w-3.5 text-[#60A5FA]" />
+                  <span>Afficher un message WhatsApp reçu à l’écran</span>
+                </div>
+                <p className="text-[11px] text-[#94A3B8]">
+                  Collez ici un témoignage, une question ou un sujet de prière reçu sur WhatsApp pour le placer en bandeau dans l’Aperçu avant Transition.
+                </p>
+                <input
+                  type="text"
+                  value={waIncomingAuthor}
+                  onChange={(e) => setWaIncomingAuthor(e.target.value)}
+                  placeholder="Nom de l’expéditeur (ex: Marie)"
+                  className="w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 py-1.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+                />
+                <textarea
+                  rows={2}
+                  value={waIncomingText}
+                  onChange={(e) => setWaIncomingText(e.target.value)}
+                  placeholder="Texte du message WhatsApp à projeter…"
+                  className="w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 py-1.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+                />
+                <button
+                  type="submit"
+                  disabled={!waIncomingText.trim()}
+                  className="flex min-h-[36px] w-full items-center justify-center gap-1.5 rounded-lg bg-[#3B82F6] text-xs font-semibold text-white hover:bg-[#2563EB] disabled:opacity-40"
+                >
+                  <Tv className="h-3.5 w-3.5" />
+                  <span>Ajouter & envoyer en Aperçu</span>
+                </button>
+              </form>
+            </div>
+          </div>
+        ) : (
         <div className="grid flex-1 min-h-0 grid-cols-1 divide-y divide-[#232830] overflow-y-auto lg:grid-cols-12 lg:divide-x lg:divide-y-0 lg:overflow-hidden">
           {/* LEFT: Share Link + Manual Comment Input */}
           <div className="flex flex-col gap-3 bg-[#101318] p-4 lg:col-span-4 lg:overflow-y-auto">
@@ -389,6 +735,7 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
             </div>
           </div>
         </div>
+        )}
       </div>
     </div>
   );

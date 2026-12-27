@@ -47,6 +47,9 @@ export const DuplexGuestView: React.FC<DuplexGuestViewProps> = ({
   const localStreamRef = useRef<MediaStream | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const returnStreamRef = useRef<MediaStream | null>(null);
+  const iceRetriedRef = useRef(false);
   const cueTimerRef = useRef<number | null>(null);
   const guestIdRef = useRef<string>(
     `g-${Math.random().toString(36).slice(2, 10)}`
@@ -144,6 +147,10 @@ export const DuplexGuestView: React.FC<DuplexGuestViewProps> = ({
       pcRef.current = null;
     }
 
+    pendingIceRef.current = [];
+    iceRetriedRef.current = false;
+    returnStreamRef.current = new MediaStream();
+
     const pc = new RTCPeerConnection(RTC_CONFIG);
     pcRef.current = pc;
 
@@ -168,10 +175,51 @@ export const DuplexGuestView: React.FC<DuplexGuestViewProps> = ({
 
     pc.ontrack = (ev) => {
       applyLowLatencyReceiver(pc);
-      const remoteStream = ev.streams[0] || new MediaStream([ev.track]);
-      if (returnVideoRef.current) {
-        returnVideoRef.current.srcObject = remoteStream;
-        void returnVideoRef.current.play().catch(() => {});
+      const remoteStream = returnStreamRef.current || new MediaStream();
+      returnStreamRef.current = remoteStream;
+      for (const old of remoteStream.getTracks()) {
+        if (old.kind === ev.track.kind && old.id !== ev.track.id) {
+          remoteStream.removeTrack(old);
+        }
+      }
+      if (!remoteStream.getTracks().some((t) => t.id === ev.track.id)) {
+        remoteStream.addTrack(ev.track);
+      }
+      const playReturn = () => {
+        const el = returnVideoRef.current;
+        if (!el) return;
+        if (el.srcObject !== remoteStream) {
+          el.srcObject = remoteStream;
+        }
+        void el.play().catch(() => {});
+      };
+      ev.track.onunmute = playReturn;
+      playReturn();
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (pcRef.current !== pc) return;
+      if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        iceRetriedRef.current = false;
+        applyLowLatencyReceiver(pc);
+      } else if (pc.iceConnectionState === 'failed' && !iceRetriedRef.current) {
+        iceRetriedRef.current = true;
+        if (ws.readyState === WebSocket.OPEN) {
+          void pc
+            .createOffer({ iceRestart: true })
+            .then(async (retryOffer) => {
+              await pc.setLocalDescription(retryOffer);
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'webrtc:offer',
+                    sdp: pc.localDescription,
+                  })
+                );
+              }
+            })
+            .catch(() => {});
+        }
       }
     };
 
@@ -246,6 +294,15 @@ export const DuplexGuestView: React.FC<DuplexGuestViewProps> = ({
           await pcRef.current.setRemoteDescription(
             new RTCSessionDescription(msg.sdp as RTCSessionDescriptionInit)
           );
+          const queued = pendingIceRef.current;
+          pendingIceRef.current = [];
+          for (const cand of queued) {
+            try {
+              await pcRef.current.addIceCandidate(new RTCIceCandidate(cand));
+            } catch {
+              // ignore stale candidate
+            }
+          }
           applyLowLatencyReceiver(pcRef.current);
           await tuneVideoSenderQuality(
             pcRef.current,
@@ -258,11 +315,16 @@ export const DuplexGuestView: React.FC<DuplexGuestViewProps> = ({
         return;
       }
 
-      if (type === 'webrtc:ice' && msg.candidate && pcRef.current) {
+      if (type === 'webrtc:ice' && msg.candidate) {
+        const candidate = msg.candidate as RTCIceCandidateInit;
+        if (!pcRef.current || !pcRef.current.remoteDescription) {
+          if (pendingIceRef.current.length < 64) {
+            pendingIceRef.current.push(candidate);
+          }
+          return;
+        }
         try {
-          await pcRef.current.addIceCandidate(
-            new RTCIceCandidate(msg.candidate as RTCIceCandidateInit)
-          );
+          await pcRef.current.addIceCandidate(new RTCIceCandidate(candidate));
         } catch {
           // ignore
         }

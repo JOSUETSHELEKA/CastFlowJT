@@ -180,8 +180,14 @@ export async function startMicrophoneStream(
   });
 }
 
+export interface ScreenShareOptions {
+  surface?: 'monitor' | 'window' | 'browser';
+  captureAudio?: boolean;
+}
+
 export async function startScreenShareStream(
-  resolution: '2160p' | '1440p' | '1080p' | '720p' | '480p'
+  resolution: '2160p' | '1440p' | '1080p' | '720p' | '480p',
+  options: ScreenShareOptions = {}
 ): Promise<MediaStream> {
   if (!navigator.mediaDevices?.getDisplayMedia) {
     const caps = detectCapabilities();
@@ -216,16 +222,146 @@ export async function startScreenShareStream(
             ? 720
             : 480;
 
-  const stream = await navigator.mediaDevices.getDisplayMedia({
-    video: {
-      width: { ideal: targetW },
-      height: { ideal: targetH },
-      frameRate: { ideal: 30, max: 60 },
-    },
-    audio: true,
-  });
+  const captureAudio = options.captureAudio !== false;
+  const videoConstraints: MediaTrackConstraints & {
+    displaySurface?: 'monitor' | 'window' | 'browser';
+  } = {
+    width: { ideal: targetW },
+    height: { ideal: targetH },
+    frameRate: { ideal: 30, max: 60 },
+  };
+  if (options.surface) {
+    videoConstraints.displaySurface = options.surface;
+  }
+
+  const displayOptions: DisplayMediaStreamOptions & {
+    systemAudio?: 'include' | 'exclude';
+    surfaceSwitching?: 'include' | 'exclude';
+    selfBrowserSurface?: 'include' | 'exclude';
+    preferCurrentTab?: boolean;
+  } = {
+    video: videoConstraints,
+    audio: captureAudio
+      ? {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        }
+      : false,
+    systemAudio: captureAudio ? 'include' : 'exclude',
+    surfaceSwitching: 'include',
+    selfBrowserSurface: options.surface === 'browser' ? 'include' : 'exclude',
+  };
+
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia(displayOptions);
+  } catch (err) {
+    // Fallback if a browser rejects extended displayMedia hints
+    if (err instanceof TypeError) {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          width: { ideal: targetW },
+          height: { ideal: targetH },
+          frameRate: { ideal: 30, max: 60 },
+        },
+        audio: captureAudio,
+      });
+    } else {
+      throw err;
+    }
+  }
   const vt = stream.getVideoTracks()[0];
   if (vt && 'contentHint' in vt) vt.contentHint = 'detail';
+  return stream;
+}
+
+export async function startGameCaptureStream(
+  resolution: '2160p' | '1440p' | '1080p' | '720p' | '480p',
+  options: ScreenShareOptions = {}
+): Promise<MediaStream> {
+  if (!navigator.mediaDevices?.getDisplayMedia) {
+    const caps = detectCapabilities();
+    if (caps.isIOS) {
+      throw new Error(
+        'La capture de jeu web n’est pas disponible sur iOS Safari. Utilisez un ordinateur ou un flux vidéo.'
+      );
+    }
+    throw new Error(
+      'La capture de jeu n’est pas disponible sur ce navigateur. Utilisez Chrome, Edge ou Brave sur ordinateur.'
+    );
+  }
+
+  const targetW =
+    resolution === '2160p'
+      ? 3840
+      : resolution === '1440p'
+        ? 2560
+        : resolution === '1080p'
+          ? 1920
+          : resolution === '720p'
+            ? 1280
+            : 854;
+  const targetH =
+    resolution === '2160p'
+      ? 2160
+      : resolution === '1440p'
+        ? 1440
+        : resolution === '1080p'
+          ? 1080
+          : resolution === '720p'
+            ? 720
+            : 480;
+
+  const captureAudio = options.captureAudio !== false;
+  const videoConstraints: MediaTrackConstraints & {
+    displaySurface?: 'monitor' | 'window' | 'browser';
+    cursor?: 'always' | 'motion' | 'never';
+  } = {
+    width: { ideal: targetW },
+    height: { ideal: targetH },
+    frameRate: { ideal: 60, max: 60 },
+    displaySurface: options.surface || 'window',
+    cursor: 'always',
+  };
+
+  const displayOptions: DisplayMediaStreamOptions & {
+    systemAudio?: 'include' | 'exclude';
+    surfaceSwitching?: 'include' | 'exclude';
+    selfBrowserSurface?: 'include' | 'exclude';
+  } = {
+    video: videoConstraints,
+    audio: captureAudio
+      ? {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        }
+      : false,
+    systemAudio: captureAudio ? 'include' : 'exclude',
+    surfaceSwitching: 'include',
+    selfBrowserSurface: options.surface === 'browser' ? 'include' : 'exclude',
+  };
+
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia(displayOptions);
+  } catch (err) {
+    if (err instanceof TypeError) {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          width: { ideal: targetW },
+          height: { ideal: targetH },
+          frameRate: { ideal: 60, max: 60 },
+        },
+        audio: captureAudio,
+      });
+    } else {
+      throw err;
+    }
+  }
+  const vt = stream.getVideoTracks()[0];
+  if (vt && 'contentHint' in vt) vt.contentHint = 'motion';
   return stream;
 }
 
@@ -241,18 +377,20 @@ export function stopStream(stream: MediaStream | null): void {
 }
 
 export function selectSupportedRecorderMime(
-  preferred: 'auto' | 'webm-vp9' | 'webm-vp8' | 'mp4-h264' = 'auto'
+  preferred: 'auto' | 'webm-vp9' | 'webm-vp8' | 'mp4-h264' = 'mp4-h264'
 ): string {
   const byPref: Record<typeof preferred, string[]> = {
     auto: [
+      'video/mp4;codecs=avc1,mp4a.40.2',
+      'video/mp4',
+      'video/webm;codecs=h264,opus',
       'video/webm;codecs=vp9,opus',
       'video/webm;codecs=vp8,opus',
       'video/webm',
-      'video/mp4;codecs=avc1,mp4a.40.2',
-      'video/mp4',
     ],
     'mp4-h264': [
       'video/mp4;codecs=avc1,mp4a.40.2',
+      'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
       'video/mp4',
       'video/webm;codecs=h264,opus',
       'video/webm;codecs=vp9,opus',
@@ -272,8 +410,14 @@ export function selectSupportedRecorderMime(
     ],
   };
   if (typeof MediaRecorder === 'undefined') return '';
-  for (const mime of byPref[preferred] || byPref.auto) {
+  for (const mime of byPref[preferred] || byPref['mp4-h264']) {
     if (MediaRecorder.isTypeSupported(mime)) return mime;
   }
   return '';
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} o`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} Ko`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
 }

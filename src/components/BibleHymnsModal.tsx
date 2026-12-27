@@ -7,6 +7,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  Highlighter,
   Loader2,
   Mic,
   MicOff,
@@ -72,6 +73,40 @@ interface BibleHymnsModalProps {
 }
 
 const ACCENT_SWATCHES = ['#22C55E', '#3B82F6', '#F59E0B', '#E11D48', '#E2E8F0'];
+const HIGHLIGHT_SWATCHES = ['#FACC15', '#38BDF8', '#4ADE80', '#FB7185', '#C084FC'];
+
+function renderHighlightedPreview(
+  text: string,
+  highlightText: string,
+  highlightColor: string
+): React.ReactNode {
+  const needle = highlightText.trim().replace(/\s+/g, ' ');
+  if (!needle) return text;
+  const lower = text.toLowerCase();
+  const q = needle.toLowerCase();
+  const parts: React.ReactNode[] = [];
+  let from = 0;
+  let key = 0;
+  while (from < text.length) {
+    const idx = lower.indexOf(q, from);
+    if (idx === -1) {
+      parts.push(text.slice(from));
+      break;
+    }
+    if (idx > from) parts.push(text.slice(from, idx));
+    parts.push(
+      <mark
+        key={key++}
+        className="rounded px-1 py-0.5 text-[#090B0E] font-semibold"
+        style={{ backgroundColor: highlightColor }}
+      >
+        {text.slice(idx, idx + needle.length)}
+      </mark>
+    );
+    from = idx + needle.length;
+  }
+  return parts;
+}
 
 const chapterClientCache = new Map<string, BibleChapterData>();
 
@@ -135,6 +170,13 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
   const [accentColor, setAccentColor] = useState<string>(
     liveScripture?.accentColor || previewScripture?.accentColor || '#22C55E'
   );
+  const [highlightText, setHighlightText] = useState<string>(
+    liveScripture?.highlightText || previewScripture?.highlightText || ''
+  );
+  const [highlightColor, setHighlightColor] = useState<string>(
+    liveScripture?.highlightColor || previewScripture?.highlightColor || '#FACC15'
+  );
+  const previewTextRef = useRef<HTMLParagraphElement | null>(null);
 
   // Bible versions state (8 built-in online versions + user-added API or local JSON versions)
   const [customVersions, setCustomVersions] = useState<BibleVersionDefinition[]>(
@@ -432,6 +474,8 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
       fontSize,
       bgOpacity,
       accentColor,
+      highlightText: highlightText.trim() || undefined,
+      highlightColor,
     };
   }, [
     chapterData,
@@ -445,6 +489,8 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     fontSize,
     bgOpacity,
     accentColor,
+    highlightText,
+    highlightColor,
   ]);
 
   const filteredHymns = useMemo(() => {
@@ -477,8 +523,20 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
       fontSize,
       bgOpacity,
       accentColor,
+      highlightText: highlightText.trim() || undefined,
+      highlightColor,
     };
-  }, [activeHymn, activeSlide, layout, fontFamily, fontSize, bgOpacity, accentColor]);
+  }, [
+    activeHymn,
+    activeSlide,
+    layout,
+    fontFamily,
+    fontSize,
+    bgOpacity,
+    accentColor,
+    highlightText,
+    highlightColor,
+  ]);
 
   const stagedOverlay = tab === 'bible' ? stagedBibleOverlay : stagedHymnOverlay;
 
@@ -497,6 +555,8 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     fontSize,
     bgOpacity,
     accentColor,
+    highlightText,
+    highlightColor,
   ]);
 
   const handleQuickRefSubmit = (e: React.FormEvent) => {
@@ -1398,15 +1458,27 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                         : ''}
                     </div>
                     <p
-                      className="mt-1.5 whitespace-pre-wrap text-sm leading-snug text-white"
+                      ref={previewTextRef}
+                      onMouseUp={() => {
+                        const sel = window.getSelection()?.toString().trim();
+                        if (sel && sel.length >= 2) {
+                          setHighlightText(sel);
+                        }
+                      }}
+                      className="mt-1.5 whitespace-pre-wrap text-sm leading-snug text-white select-text cursor-text"
                       style={{
                         fontFamily:
                           fontFamily === 'Georgia'
                             ? 'Georgia, serif'
                             : `"${fontFamily}", sans-serif`,
                       }}
+                      title="Sélectionnez un mot ou une phrase avec la souris pour le surligner"
                     >
-                      {stagedOverlay.body}
+                      {renderHighlightedPreview(
+                        stagedOverlay.body,
+                        highlightText,
+                        highlightColor
+                      )}
                     </p>
                   </div>
                 ) : (
@@ -1414,6 +1486,71 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                     Sélectionnez un verset ou un couplet à projeter
                   </div>
                 )}
+              </div>
+
+              {/* Verse Highlighting Controls */}
+              <div className="mt-2.5 rounded-lg border border-[#232830] bg-[#161A20] p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-[11px] font-semibold text-[#CBD5E1]">
+                    <Highlighter className="h-3.5 w-3.5 text-[#FACC15]" />
+                    <span>Surbrillance d’une partie du texte</span>
+                  </span>
+                  {highlightText && (
+                    <button
+                      type="button"
+                      onClick={() => setHighlightText('')}
+                      className="text-[10px] font-medium text-[#F87171] hover:underline"
+                    >
+                      Effacer
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={highlightText}
+                    onChange={(e) => setHighlightText(e.target.value)}
+                    placeholder="Sélectionnez dans l’aperçu ou tapez les mots…"
+                    className="min-w-0 flex-1 rounded-md border border-[#2C333F] bg-[#0D0F12] px-2.5 py-1.5 text-[11px] text-white placeholder:text-[#64748B] outline-none focus:border-[#FACC15]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const sel = window.getSelection()?.toString().trim();
+                      if (sel) setHighlightText(sel);
+                    }}
+                    className="shrink-0 rounded-md border border-[#2C333F] bg-[#1A1E24] px-2 py-1.5 text-[10px] font-semibold text-[#FDE047] hover:border-[#FACC15]"
+                    title="Surligner la sélection actuelle"
+                  >
+                    Surligner
+                  </button>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[10px] text-[#94A3B8]">Couleur :</span>
+                  {HIGHLIGHT_SWATCHES.map((sw) => (
+                    <button
+                      key={sw}
+                      type="button"
+                      onClick={() => setHighlightColor(sw)}
+                      className={`h-5 w-5 rounded-full border-2 transition-transform ${
+                        highlightColor === sw
+                          ? 'scale-110 border-white'
+                          : 'border-transparent hover:scale-105'
+                      }`}
+                      style={{ backgroundColor: sw }}
+                      aria-label={`Couleur de surbrillance ${sw}`}
+                    />
+                  ))}
+                  {highlightText && liveScripture && (
+                    <button
+                      type="button"
+                      onClick={() => stagedOverlay && onGoLive(stagedOverlay)}
+                      className="ml-auto rounded bg-[#22C55E]/20 px-2 py-0.5 text-[10px] font-semibold text-[#4ADE80] hover:bg-[#22C55E]/30"
+                    >
+                      Appliquer en direct
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
 

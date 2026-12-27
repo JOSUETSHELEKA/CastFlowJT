@@ -74,17 +74,51 @@ export const DestinationsModal: React.FC<DestinationsModalProps> = ({
 }) => {
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [relayCap, setRelayCap] = useState<{
+    checked: boolean;
+    builtInRelay: boolean;
+    reason: string | null;
+  }>({ checked: false, builtInRelay: true, reason: null });
   const enabledCount = destinations.filter((d) => d.enabled).length;
-  const activeCount = destinations.filter(
-    (d) =>
-      d.status === 'live' || d.status === 'local' || d.status === 'connecting'
-  ).length;
+  const liveCount = destinations.filter((d) => d.status === 'live').length;
+  const connectingCount = destinations.filter((d) => d.status === 'connecting').length;
+  const activeCount = liveCount + connectingCount;
 
   useEffect(() => {
-    if (activeCount === 0) return;
+    let active = true;
+    fetch('/api/rtmp/capabilities')
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (
+          data: { builtInRelay?: boolean; reason?: string | null } | null
+        ) => {
+          if (!active || !data) return;
+          setRelayCap({
+            checked: true,
+            builtInRelay: Boolean(data.builtInRelay),
+            reason: data.reason || null,
+          });
+        }
+      )
+      .catch(() => {
+        if (active) {
+          setRelayCap({
+            checked: true,
+            builtInRelay: false,
+            reason: 'Impossible de vérifier le relais FFmpeg sur ce serveur.',
+          });
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (liveCount === 0) return;
     const t = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(t);
-  }, [activeCount]);
+  }, [liveCount]);
 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4">
@@ -120,10 +154,16 @@ export const DestinationsModal: React.FC<DestinationsModalProps> = ({
         {/* Global launch / stop controls */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#232830] bg-[#101318] px-5 py-3">
           <div className="text-xs text-[#CBD5E1]">
-            {activeCount > 0 ? (
+            {liveCount > 0 ? (
               <span className="flex items-center gap-1.5 text-[#4ADE80] font-semibold">
                 <span className="h-2 w-2 rounded-full bg-[#22C55E] animate-pulse" />
-                En direct sur {activeCount} plateforme{activeCount > 1 ? 's' : ''}
+                En direct confirmé sur {liveCount} plateforme{liveCount > 1 ? 's' : ''}
+                {connectingCount > 0 ? ` · ${connectingCount} en connexion` : ''}
+              </span>
+            ) : connectingCount > 0 ? (
+              <span className="flex items-center gap-1.5 text-amber-300 font-semibold">
+                <span className="h-2 w-2 rounded-full bg-amber-400 animate-pulse" />
+                Connexion à {connectingCount} plateforme{connectingCount > 1 ? 's' : ''}… (le chrono démarre à la réception du flux)
               </span>
             ) : (
               <span>Aucune plateforme en direct actuellement</span>
@@ -153,26 +193,73 @@ export const DestinationsModal: React.FC<DestinationsModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
-          {/* WebSocket-to-RTMP Relay note (transparent architecture) */}
-          <div className="rounded-lg border border-[#2C333F] bg-[#181C22] p-4">
-            <label className="mb-1 block text-xs font-semibold text-white">
-              Passerelle relais WebSocket → RTMP (Optionnel)
-            </label>
-            <p className="mb-2.5 text-xs leading-relaxed text-[#94A3B8]">
-              Les navigateurs ne pouvant pas ouvrir de connexion RTMP brute
-              directement, renseignez l’URL{' '}
-              <code className="font-mono text-[#CBD5E1]">wss://</code> de votre
-              relais FFmpeg pour pousser vers YouTube, Facebook, TikTok, etc.
-              Sans relais, le lancement passe en mode{' '}
-              <strong className="text-[#93C5FD]">Direct local (test)</strong>.
+          {/* Built-in RTMP/RTMPS relay status + optional custom external override */}
+          <div
+            className={`rounded-lg border p-4 space-y-2.5 ${
+              !relayCap.checked || relayCap.builtInRelay
+                ? 'border-[#22C55E]/30 bg-[#0D1A12]/70'
+                : 'border-amber-500/40 bg-[#1F170B]/80'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div
+                className={`flex items-center gap-2 text-xs font-semibold ${
+                  !relayCap.checked || relayCap.builtInRelay
+                    ? 'text-[#86EFAC]'
+                    : 'text-amber-300'
+                }`}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    !relayCap.checked || relayCap.builtInRelay
+                      ? 'bg-[#22C55E]'
+                      : 'bg-amber-400'
+                  }`}
+                />
+                <span>
+                  {!relayCap.checked
+                    ? 'Vérification du relais RTMP / RTMPS…'
+                    : relayCap.builtInRelay
+                      ? 'Relais RTMP / RTMPS intégré prêt'
+                      : 'Relais FFmpeg intégré indisponible sur ce serveur'}
+                </span>
+              </div>
+              <span
+                className={`font-mono text-[10px] ${
+                  !relayCap.checked || relayCap.builtInRelay
+                    ? 'text-[#4ADE80]'
+                    : 'text-amber-300'
+                }`}
+              >
+                {relayCap.builtInRelay ? 'Connexion directe' : 'Relais externe requis'}
+              </span>
+            </div>
+            <p className="text-xs leading-relaxed text-[#CBD5E1]">
+              {!relayCap.checked || relayCap.builtInRelay ? (
+                <>
+                  Collez votre clé de stream Facebook, YouTube, Twitch, Kick, TikTok ou RTMP personnalisé et cliquez sur <strong>Lancer</strong>. Le serveur se connecte directement à la plateforme et le <strong>chrono ne démarre que lorsque le flux est réellement reçu</strong>.
+                </>
+              ) : (
+                <>
+                  {relayCap.reason || 'FFmpeg n’est pas disponible sur cet hébergement.'}{' '}
+                  Renseignez ci-dessous l’adresse <strong>wss://</strong> de votre relais RTMP externe (ou exécutez CastFlowJT sur un poste local / serveur avec FFmpeg).
+                </>
+              )}
             </p>
-            <input
-              type="url"
-              value={relayWsUrl}
-              onChange={(e) => onChangeRelayUrl(e.target.value)}
-              placeholder="wss://votre-relais-rtmp.exemple.com/live"
-              className="w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 py-2 font-mono text-xs text-white placeholder:text-[#475569] outline-none focus:border-[#3B82F6]"
-            />
+            <details className="pt-1" open={relayCap.checked && !relayCap.builtInRelay}>
+              <summary className="cursor-pointer text-[11px] font-medium text-[#94A3B8] hover:text-white">
+                Utiliser un relais WebSocket externe personnalisé (optionnel)
+              </summary>
+              <div className="mt-2 space-y-1.5">
+                <input
+                  type="url"
+                  value={relayWsUrl}
+                  onChange={(e) => onChangeRelayUrl(e.target.value)}
+                  placeholder="wss://votre-relais-rtmp.exemple/ws/rtmp"
+                  className="w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 py-2 font-mono text-xs text-white placeholder:text-[#475569] outline-none focus:border-[#3B82F6]"
+                />
+              </div>
+            </details>
           </div>
 
           {/* Destinations list */}
@@ -180,9 +267,7 @@ export const DestinationsModal: React.FC<DestinationsModalProps> = ({
             {destinations.map((dest) => {
               const showKey = !!revealed[dest.id];
               const isDestActive =
-                dest.status === 'live' ||
-                dest.status === 'local' ||
-                dest.status === 'connecting';
+                dest.status === 'live' || dest.status === 'connecting';
               return (
                 <div key={dest.id} className="py-4 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-3">
@@ -194,8 +279,11 @@ export const DestinationsModal: React.FC<DestinationsModalProps> = ({
                         }}
                       >
                         {PLATFORM_LABELS[dest.platform]}
-                        {(dest.status === 'live' || dest.status === 'local') && (
+                        {dest.status === 'live' && (
                           <span className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-[#22C55E] ring-2 ring-[#13161B] animate-pulse" />
+                        )}
+                        {dest.status === 'connecting' && (
+                          <span className="absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full bg-amber-400 ring-2 ring-[#13161B] animate-pulse" />
                         )}
                       </span>
                       <div className="min-w-0">
@@ -220,20 +308,16 @@ export const DestinationsModal: React.FC<DestinationsModalProps> = ({
                                 className={
                                   dest.status === 'live'
                                     ? 'text-[#4ADE80] font-semibold'
-                                    : dest.status === 'local'
-                                      ? 'text-[#60A5FA] font-semibold'
-                                      : dest.status === 'error'
-                                        ? 'text-[#F87171]'
-                                        : 'text-amber-400'
+                                    : dest.status === 'error'
+                                      ? 'text-[#F87171]'
+                                      : 'text-amber-400'
                                 }
                               >
                                 {dest.status === 'live'
-                                  ? `EN DIRECT · ${formatElapsed(dest.startedAt, nowMs)}`
-                                  : dest.status === 'local'
-                                    ? `LOCAL · ${formatElapsed(dest.startedAt, nowMs)}`
-                                    : dest.status === 'error'
-                                      ? 'Erreur'
-                                      : 'Connexion…'}
+                                  ? `EN DIRECT · ${formatElapsed(dest.startedAt, nowMs)}${dest.liveBitrateKbps ? ` · ${dest.liveBitrateKbps} kbps` : ''}${dest.liveFps ? ` · ${dest.liveFps} ips` : ''}`
+                                  : dest.status === 'error'
+                                    ? dest.lastError || 'Erreur de connexion'
+                                    : 'Connexion… (en attente de réception)'}
                               </span>
                             </>
                           )}

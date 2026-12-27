@@ -99,7 +99,9 @@ export const ProjectorModal: React.FC<ProjectorModalProps> = ({
       ? 'Programme (Direct)'
       : config.target === 'preview'
         ? 'Aperçu'
-        : scenes.find((s) => s.id === config.target)?.name || 'Scène';
+        : config.target === 'cameras'
+          ? 'Retour Caméras'
+          : scenes.find((s) => s.id === config.target)?.name || 'Scène';
 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4">
@@ -112,7 +114,7 @@ export const ProjectorModal: React.FC<ProjectorModalProps> = ({
                 Projecteur d’écran, scène & téléphone
               </h2>
               <p className="text-xs text-[#94A3B8]">
-                Projetez le Direct, l’Aperçu ou une scène vers un autre écran ou sur un téléphone
+                Projetez le Direct, l’Aperçu, le retour caméras ou une scène vers un autre écran ou mobile
               </p>
             </div>
           </div>
@@ -154,6 +156,17 @@ export const ProjectorModal: React.FC<ProjectorModalProps> = ({
                 }`}
               >
                 Aperçu en cours
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeConfig({ target: 'cameras' })}
+                className={`min-h-[40px] rounded-lg border px-3 text-left text-xs font-medium transition-colors ${
+                  config.target === 'cameras'
+                    ? 'border-[#8B5CF6] bg-[#8B5CF6]/20 text-white'
+                    : 'border-[#262B34] bg-[#181C22] text-[#CBD5E1] hover:border-[#3A4352]'
+                }`}
+              >
+                Retour Caméras
               </button>
               {scenes.map((sc) => (
                 <button

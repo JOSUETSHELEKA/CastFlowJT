@@ -531,34 +531,227 @@ export const OUTPUT_FORMAT_OPTIONS: Array<{
   label: string;
   desc: string;
 }> = [
-  { id: 'auto', label: 'Automatique (recommandé)', desc: 'Meilleur codec supporté' },
-  { id: 'mp4-h264', label: 'MP4 · H.264 / AAC', desc: 'Compatible iOS / TV / Montage' },
+  { id: 'mp4-h264', label: 'MP4 · H.264 / AAC (défaut)', desc: 'Compatible Windows / iOS / TV / Montage' },
+  { id: 'auto', label: 'Automatique', desc: 'Meilleur codec supporté' },
   { id: 'webm-vp9', label: 'WebM · VP9 / Opus', desc: 'Qualité max · Fichier léger' },
   { id: 'webm-vp8', label: 'WebM · VP8 / Opus', desc: 'Faible latence universelle' },
 ];
 
+export const RECORDING_FORMAT_OPTIONS: Array<{
+  id: NonNullable<StudioSettings['recordingFormat']>;
+  label: string;
+  desc: string;
+}> = [
+  { id: 'mp4', label: 'MP4 (H.264 / AAC) · Recommandé', desc: 'Lecture universelle · Windows / iOS / TV' },
+  { id: 'mkv', label: 'MKV (Matroska)', desc: 'Idéal contre les coupures' },
+  { id: 'mov', label: 'MOV (QuickTime)', desc: 'Compatible macOS / Montage' },
+  { id: 'webm', label: 'WebM (VP9 / Opus)', desc: 'Web natif · Fichier léger' },
+];
+
+export const STREAM_FORMAT_OPTIONS: Array<{
+  id: NonNullable<StudioSettings['streamFormat']>;
+  label: string;
+  desc: string;
+  recommended?: boolean;
+}> = [
+  {
+    id: 'flv',
+    label: 'FLV · H.264 / AAC (Recommandé)',
+    desc: 'Standard officiel Facebook, YouTube, Twitch, Kick, TikTok',
+    recommended: true,
+  },
+  {
+    id: 'mpegts',
+    label: 'MPEG-TS · H.264 / AAC',
+    desc: 'Relais IP / DVB / serveurs personnalisés',
+  },
+  {
+    id: 'mkv',
+    label: 'MKV · Matroska',
+    desc: 'Flux tolérant multi-codecs (serveurs compatibles)',
+  },
+  {
+    id: 'mp4',
+    label: 'MP4 fragmenté (fMP4)',
+    desc: 'Diffusion HTTP / relais compatibles fMP4',
+  },
+];
+
+export const VIDEO_ENCODER_OPTIONS: Array<{
+  id: NonNullable<StudioSettings['videoEncoder']>;
+  label: string;
+  desc: string;
+  hw?: boolean;
+}> = [
+  {
+    id: 'libx264',
+    label: 'x264 (H.264 logiciel · Recommandé)',
+    desc: 'Compatible avec toutes les plateformes & serveurs',
+  },
+  {
+    id: 'h264_nvenc',
+    label: 'NVIDIA NVENC (H.264 matériel)',
+    desc: 'GPU NVIDIA requis · charge CPU minimale',
+    hw: true,
+  },
+  {
+    id: 'h264_qsv',
+    label: 'Intel QuickSync (QSV H.264)',
+    desc: 'GPU intégré Intel requis',
+    hw: true,
+  },
+  {
+    id: 'h264_vaapi',
+    label: 'VA-API (Linux GPU H.264)',
+    desc: 'Pilote matériel Linux /dev/dri',
+    hw: true,
+  },
+  {
+    id: 'libvpx',
+    label: 'VP8 (libvpx)',
+    desc: 'Flux WebM/MKV alternatif (non RTMP standard)',
+  },
+  {
+    id: 'copy',
+    label: 'Copie directe (Pass-through)',
+    desc: 'Sans ré-encodage si le flux entrant est déjà H.264',
+  },
+];
+
+export const AUDIO_ENCODER_OPTIONS: Array<{
+  id: NonNullable<StudioSettings['audioEncoder']>;
+  label: string;
+  desc: string;
+}> = [
+  { id: 'aac', label: 'AAC-LC (Recommandé)', desc: 'Standard RTMP / Facebook / YouTube' },
+  { id: 'libmp3lame', label: 'MP3 (LAME)', desc: 'Compatibilité audio classique' },
+  { id: 'opus', label: 'Opus', desc: 'Haute qualité faible débit (MKV / Web)' },
+];
+
+export const X264_PRESET_OPTIONS: Array<{
+  id: NonNullable<StudioSettings['x264Preset']>;
+  label: string;
+}> = [
+  { id: 'ultrafast', label: 'ultrafast (CPU minimal · Recommandé)' },
+  { id: 'superfast', label: 'superfast (Très léger)' },
+  { id: 'veryfast', label: 'veryfast (Équilibré)' },
+  { id: 'faster', label: 'faster (Qualité +)' },
+  { id: 'fast', label: 'fast (Haute qualité)' },
+  { id: 'medium', label: 'medium (Qualité max · CPU élevé)' },
+];
+
+export const RECORDING_QUALITY_OPTIONS: Array<{
+  id: NonNullable<StudioSettings['recordingQuality']>;
+  label: string;
+  bitrateKbps: number;
+  desc: string;
+}> = [
+  { id: 'same', label: 'Identique au direct', bitrateKbps: 0, desc: 'Suit le débit du streaming' },
+  { id: 'high', label: 'Haute qualité (Recommandé)', bitrateKbps: 8000, desc: '8 Mb/s · Net pour le montage' },
+  { id: 'medium', label: 'Équilibrée', bitrateKbps: 4500, desc: '4.5 Mb/s · Bon compromis taille/qualité' },
+  { id: 'low', label: 'Légère (économie disque)', bitrateKbps: 2500, desc: '2.5 Mb/s · Fichiers compacts' },
+  { id: 'lossless', label: 'Master Pro', bitrateKbps: 14000, desc: '14 Mb/s · Archive haute fidélité' },
+];
+
 export const DEFAULT_PERFORMANCE_LIMITS: NonNullable<StudioSettings['performanceLimits']> = {
   ecoMode: false,
-  maxPreviewFps: 30,
+  maxPreviewFps: 15,
   maxProgramFps: 30,
   disableChromaKey: false,
   pausePreviewRender: false,
   chromaScale: 0.75,
 };
 
+export const DEFAULT_SHORTCUTS: NonNullable<StudioSettings['shortcuts']> = {
+  transitionKey: 'Space',
+  cutKey: 'KeyC',
+  recordKey: 'KeyR',
+  micKey: 'KeyM',
+  camKey: 'KeyV',
+  fitKey: 'KeyF',
+  sceneKeys: {},
+  sourceKeys: {},
+};
+
+export const DEFAULT_TRANSITION_PRESETS: NonNullable<
+  StudioSettings['transitionPresets']
+> = [
+  {
+    id: 'preset-fade',
+    name: 'Fondu doux',
+    type: 'fade',
+    durationMs: 400,
+    easing: 'easeOut',
+  },
+  {
+    id: 'preset-black',
+    name: 'Fondu au noir',
+    type: 'fadeBlack',
+    durationMs: 700,
+    easing: 'easeInOut',
+  },
+  {
+    id: 'preset-slide',
+    name: 'Glissement gauche',
+    type: 'slide',
+    durationMs: 450,
+    easing: 'easeOut',
+  },
+  {
+    id: 'preset-zoom',
+    name: 'Zoom dynamique',
+    type: 'zoom',
+    durationMs: 550,
+    easing: 'easeInOut',
+  },
+  {
+    id: 'preset-circle',
+    name: 'Iris circulaire',
+    type: 'circleWipe',
+    durationMs: 650,
+    easing: 'easeInOut',
+  },
+  {
+    id: 'preset-barn',
+    name: 'Portes de scène',
+    type: 'barnDoor',
+    durationMs: 600,
+    easing: 'easeOut',
+  },
+];
+
 export const DEFAULT_SETTINGS: StudioSettings = {
   aspectRatio: '16:9',
   resolution: '1080p',
   fps: 30,
-  videoBitrateKbps: 6000,
-  audioBitrateKbps: 192,
-  outputFormat: 'auto',
+  videoBitrateKbps: 4500,
+  audioBitrateKbps: 128,
+  outputFormat: 'mp4-h264',
+  outputMode: 'simple',
+  streamFormat: 'flv',
+  videoEncoder: 'libx264',
+  audioEncoder: 'aac',
+  audioSampleRate: 44100,
+  rateControl: 'CBR',
+  crfValue: 23,
+  x264Preset: 'ultrafast',
+  x264Profile: 'main',
+  x264Tune: 'zerolatency',
+  keyframeIntervalSec: 2,
+  recordingFormat: 'mp4',
+  recordingEncoder: 'libx264',
+  recordingQuality: 'high',
+  recordingBitrateKbps: 8000,
+  recordingAudioBitrateKbps: 192,
   studioMode: true,
   transitionType: 'fade',
   transitionDurationMs: 350,
+  transitionEasing: 'easeOut',
+  transitionPresets: DEFAULT_TRANSITION_PRESETS,
+  shortcuts: DEFAULT_SHORTCUTS,
   showGuides: false,
   relayWsUrl: '',
-  lockSceneSwitch: true,
+  lockSceneSwitch: false,
   performanceLimits: DEFAULT_PERFORMANCE_LIMITS,
 };
 

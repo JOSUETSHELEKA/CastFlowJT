@@ -24,7 +24,9 @@ export const ProjectorView: React.FC<ProjectorViewProps> = ({
         ? 'Programme (Direct)'
         : viewTarget === 'preview'
           ? 'Aperçu'
-          : 'Scène projetée',
+          : viewTarget === 'cameras'
+            ? 'Retour Caméras'
+            : 'Scène projetée',
   });
   const [status, setStatus] = useState<'connecting' | 'waiting' | 'live' | 'stopped'>(
     'connecting'

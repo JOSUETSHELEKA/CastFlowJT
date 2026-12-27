@@ -1,8 +1,11 @@
+import { getLocalMedia } from '../utils/mediaStore';
 import {
   ChromaKeySettings,
   Scene,
   SceneSource,
   ScriptureOverlayState,
+  SourceCrop,
+  TransitionEasing,
   TransitionType,
 } from '../types/studio';
 
@@ -12,6 +15,8 @@ export interface RenderMediaSources {
   cameraVideos?: Map<string, HTMLVideoElement>;
   screenVideo: HTMLVideoElement | null;
   screenActive: boolean;
+  gameVideo?: HTMLVideoElement | null;
+  gameActive?: boolean;
   guestVideos: Map<string, HTMLVideoElement>;
   guestZooms?: Map<string, number>;
   streamVideos: Map<string, HTMLVideoElement>;
@@ -160,6 +165,7 @@ export interface TransitionState {
   fromScene: Scene;
   toScene: Scene;
   type: TransitionType;
+  easing?: TransitionEasing;
   startTimeMs: number;
   durationMs: number;
   /** Optional manual T-Bar progress (0..1) overrides time-based animation */
@@ -196,20 +202,31 @@ function drawMediaCover(
   dw: number,
   dh: number,
   fitMode: 'cover' | 'contain' | 'stretch' = 'cover',
-  zoom = 1
+  zoom = 1,
+  crop?: SourceCrop
 ) {
   const sw = el instanceof HTMLVideoElement ? el.videoWidth : el.naturalWidth;
   const sh = el instanceof HTMLVideoElement ? el.videoHeight : el.naturalHeight;
   if (!sw || !sh) return;
 
   ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
+  ctx.imageSmoothingQuality = 'medium';
+
+  const cTop = Math.max(0, Math.min(0.48, crop?.top ?? 0));
+  const cRight = Math.max(0, Math.min(0.48, crop?.right ?? 0));
+  const cBottom = Math.max(0, Math.min(0.48, crop?.bottom ?? 0));
+  const cLeft = Math.max(0, Math.min(0.48, crop?.left ?? 0));
+
+  const baseX = sw * cLeft;
+  const baseY = sh * cTop;
+  const baseW = Math.max(1, sw * (1 - cLeft - cRight));
+  const baseH = Math.max(1, sh * (1 - cTop - cBottom));
 
   const z = Math.max(1, Math.min(8, zoom));
-  const zW = sw / z;
-  const zH = sh / z;
-  const zX = (sw - zW) / 2;
-  const zY = (sh - zH) / 2;
+  const zW = baseW / z;
+  const zH = baseH / z;
+  const zX = baseX + (baseW - zW) / 2;
+  const zY = baseY + (baseH - zH) / 2;
 
   if (fitMode === 'stretch') {
     ctx.drawImage(el, zX, zY, zW, zH, dx, dy, dw, dh);
@@ -261,10 +278,22 @@ function easeOutCubic(t: number): number {
   return 1 - Math.pow(1 - t, 3);
 }
 
+function easeInOutCubic(t: number): number {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
 function easeOutBack(t: number): number {
   const c1 = 1.70158;
   const c3 = c1 + 1;
   return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+}
+
+function applyTransitionEasing(rawT: number, easing?: TransitionEasing): number {
+  const t = Math.max(0, Math.min(1, rawT));
+  if (easing === 'linear') return t;
+  if (easing === 'easeInOut') return easeInOutCubic(t);
+  if (easing === 'bounce') return Math.max(0, Math.min(1.06, easeOutBack(t)));
+  return easeOutCubic(t);
 }
 
 function fontStackFor(family?: string): string {
@@ -563,6 +592,7 @@ function drawSource(
       src.type === 'guest' ||
       src.type === 'video' ||
       src.type === 'screen' ||
+      src.type === 'gameCapture' ||
       src.type === 'streamLink' ||
       src.type === 'image' ||
       src.type === 'scene');
@@ -628,22 +658,42 @@ function drawSource(
           nextVisited,
           depth + 1
         );
-        drawCtx.drawImage(nestedBuf.canvas, drawX, drawY, drawW, drawH);
+        const nw = nestedBuf.canvas.width;
+        const nh = nestedBuf.canvas.height;
+        const cTop = Math.max(0, Math.min(0.48, src.crop?.top ?? 0));
+        const cRight = Math.max(0, Math.min(0.48, src.crop?.right ?? 0));
+        const cBottom = Math.max(0, Math.min(0.48, src.crop?.bottom ?? 0));
+        const cLeft = Math.max(0, Math.min(0.48, src.crop?.left ?? 0));
+        drawCtx.drawImage(
+          nestedBuf.canvas,
+          nw * cLeft,
+          nh * cTop,
+          Math.max(1, nw * (1 - cLeft - cRight)),
+          Math.max(1, nh * (1 - cTop - cBottom)),
+          drawX,
+          drawY,
+          drawW,
+          drawH
+        );
       }
       break;
     }
 
     case 'image': {
-      if (src.imageUrl) {
-        let img = media.imageCache.get(src.imageUrl);
+      const resolvedUrl =
+        (src.mediaId ? getLocalMedia(src.mediaId)?.url : undefined) ||
+        (src.imageUrl && !src.imageUrl.startsWith('blob:') ? src.imageUrl : undefined) ||
+        src.imageUrl;
+      if (resolvedUrl) {
+        let img = media.imageCache.get(resolvedUrl);
         if (!img) {
           img = new Image();
           img.crossOrigin = 'anonymous';
-          img.src = src.imageUrl;
-          media.imageCache.set(src.imageUrl, img);
+          img.src = resolvedUrl;
+          media.imageCache.set(resolvedUrl, img);
         }
         if (img.complete && img.naturalWidth > 0) {
-          drawMediaCover(drawCtx, img, drawX, drawY, drawW, drawH, src.fitMode || 'cover');
+          drawMediaCover(drawCtx, img, drawX, drawY, drawW, drawH, src.fitMode || 'cover', 1, src.crop);
         } else if (!keyTarget) {
           ctx.fillStyle = '#13161B';
           ctx.fillRect(x, y, w, h);
@@ -670,7 +720,9 @@ function drawSource(
           drawY,
           drawW,
           drawH,
-          src.fitMode || 'contain'
+          src.fitMode || 'contain',
+          1,
+          src.crop
         );
       } else {
         drawPlaceholder(
@@ -724,7 +776,7 @@ function drawSource(
         ctx.fillStyle = slide.bgColor || '#0B0F17';
         ctx.fillRect(x, y, w, h);
         if (img.complete && img.naturalWidth > 0) {
-          drawMediaCover(ctx, img, x, y, w, h, src.fitMode || 'contain');
+          drawMediaCover(ctx, img, x, y, w, h, src.fitMode || 'contain', 1, src.crop);
         }
         // Subtle overlay caption if slide also has meaningful extracted text
         const hasTextOverlay =
@@ -852,7 +904,8 @@ function drawSource(
             rotW,
             rotH,
             src.fitMode || 'cover',
-            zoom
+            zoom,
+            src.crop
           );
         } else {
           drawMediaCover(
@@ -863,7 +916,8 @@ function drawSource(
             drawW,
             drawH,
             src.fitMode || 'cover',
-            zoom
+            zoom,
+            src.crop
           );
         }
         drawCtx.restore();
@@ -893,7 +947,7 @@ function drawSource(
           ctx.fillStyle = '#090B0E';
           ctx.fillRect(x, y, w, h);
         }
-        drawMediaCover(drawCtx, media.screenVideo, drawX, drawY, drawW, drawH, src.fitMode || 'contain');
+        drawMediaCover(drawCtx, media.screenVideo, drawX, drawY, drawW, drawH, src.fitMode || 'contain', 1, src.crop);
       } else {
         drawPlaceholder(
           drawCtx,
@@ -903,6 +957,31 @@ function drawSource(
           drawH,
           'Capture d’écran',
           'Cliquez sur Écran dans les contrôles'
+        );
+      }
+      break;
+    }
+
+    case 'gameCapture': {
+      if (
+        media.gameActive &&
+        media.gameVideo &&
+        media.gameVideo.readyState >= 2
+      ) {
+        if (!keyTarget) {
+          ctx.fillStyle = '#090B0E';
+          ctx.fillRect(x, y, w, h);
+        }
+        drawMediaCover(drawCtx, media.gameVideo, drawX, drawY, drawW, drawH, src.fitMode || 'contain', 1, src.crop);
+      } else {
+        drawPlaceholder(
+          drawCtx,
+          drawX,
+          drawY,
+          drawW,
+          drawH,
+          src.name || 'Capture de jeu',
+          'Cliquez droit → Paramètres ou lancez la capture'
         );
       }
       break;
@@ -925,7 +1004,8 @@ function drawSource(
           drawW,
           drawH,
           src.fitMode || 'cover',
-          digitalZoom
+          digitalZoom,
+          src.crop
         );
       } else {
         drawPlaceholder(
@@ -952,7 +1032,7 @@ function drawSource(
           ctx.fillStyle = '#090B0E';
           ctx.fillRect(x, y, w, h);
         }
-        drawMediaCover(drawCtx, streamVid, drawX, drawY, drawW, drawH, src.fitMode || 'contain');
+        drawMediaCover(drawCtx, streamVid, drawX, drawY, drawW, drawH, src.fitMode || 'contain', 1, src.crop);
       } else {
         drawPlaceholder(
           drawCtx,
@@ -1173,12 +1253,36 @@ export function renderSceneToCanvas(
   depth = 0
 ) {
   ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
+  ctx.imageSmoothingQuality = 'medium';
   ctx.fillStyle = '#090B0E';
   ctx.fillRect(0, 0, cw, ch);
 
   const visited = visitedScenes || new Set<string>([scene.id]);
+  const groupMap = new Map(
+    (scene.groups || []).map((g) => [g.id, g])
+  );
   for (const src of scene.sources) {
+    if (src.groupId) {
+      const grp = groupMap.get(src.groupId);
+      if (grp) {
+        if (!grp.visible) continue;
+        if (grp.opacity !== undefined && grp.opacity < 0.999) {
+          drawSource(
+            ctx,
+            { ...src, opacity: Math.max(0, Math.min(1, src.opacity * grp.opacity)) },
+            cw,
+            ch,
+            media,
+            nowMs,
+            sceneActivatedAt,
+            options,
+            visited,
+            depth
+          );
+          continue;
+        }
+      }
+    }
     drawSource(ctx, src, cw, ch, media, nowMs, sceneActivatedAt, options, visited, depth);
   }
 }
@@ -1208,7 +1312,7 @@ export function renderWithTransition(
         1,
         (nowMs - transition.startTimeMs) / Math.max(1, transition.durationMs)
       );
-  const t = isManual ? rawT : easeOutCubic(rawT);
+  const t = isManual ? rawT : applyTransitionEasing(rawT, transition.easing);
 
   if (transition.type === 'cut' || (!isManual && rawT >= 1)) {
     renderSceneToCanvas(
@@ -1287,12 +1391,29 @@ export function renderWithTransition(
       ctx.fillRect(0, 0, cw, ch);
       if (t < 0.5) {
         ctx.save();
-        ctx.globalAlpha = 1 - t * 2;
+        ctx.globalAlpha = Math.max(0, 1 - t * 2);
         ctx.drawImage(offscreenA, 0, 0);
         ctx.restore();
       } else {
         ctx.save();
-        ctx.globalAlpha = (t - 0.5) * 2;
+        ctx.globalAlpha = Math.max(0, Math.min(1, (t - 0.5) * 2));
+        ctx.drawImage(offscreenB, 0, 0);
+        ctx.restore();
+      }
+      break;
+    }
+
+    case 'fadeWhite': {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, cw, ch);
+      if (t < 0.5) {
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, 1 - t * 2);
+        ctx.drawImage(offscreenA, 0, 0);
+        ctx.restore();
+      } else {
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, Math.min(1, (t - 0.5) * 2));
         ctx.drawImage(offscreenB, 0, 0);
         ctx.restore();
       }
@@ -1320,47 +1441,154 @@ export function renderWithTransition(
       break;
     }
 
+    case 'slideDown': {
+      const offset = ch * t;
+      ctx.drawImage(offscreenA, 0, offset);
+      ctx.drawImage(offscreenB, 0, -ch + offset);
+      break;
+    }
+
     case 'wipe': {
+      const p = Math.max(0, Math.min(1, t));
       ctx.drawImage(offscreenA, 0, 0);
       ctx.save();
       ctx.beginPath();
-      ctx.rect(0, 0, cw * t, ch);
+      ctx.rect(0, 0, cw * p, ch);
       ctx.clip();
       ctx.drawImage(offscreenB, 0, 0);
       ctx.restore();
-      // Subtle crisp wipe edge bar
       ctx.fillStyle = 'rgba(255,255,255,0.45)';
-      ctx.fillRect(cw * t - 2, 0, 4, ch);
+      ctx.fillRect(cw * p - 2, 0, 4, ch);
+      break;
+    }
+
+    case 'wipeRight': {
+      const p = Math.max(0, Math.min(1, t));
+      ctx.drawImage(offscreenA, 0, 0);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(cw * (1 - p), 0, cw * p, ch);
+      ctx.clip();
+      ctx.drawImage(offscreenB, 0, 0);
+      ctx.restore();
+      ctx.fillStyle = 'rgba(255,255,255,0.45)';
+      ctx.fillRect(cw * (1 - p) - 2, 0, 4, ch);
+      break;
+    }
+
+    case 'wipeUp': {
+      const p = Math.max(0, Math.min(1, t));
+      ctx.drawImage(offscreenA, 0, 0);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, ch * (1 - p), cw, ch * p);
+      ctx.clip();
+      ctx.drawImage(offscreenB, 0, 0);
+      ctx.restore();
+      ctx.fillStyle = 'rgba(255,255,255,0.45)';
+      ctx.fillRect(0, ch * (1 - p) - 2, cw, 4);
       break;
     }
 
     case 'circleWipe': {
+      const p = Math.max(0, Math.min(1, t));
       ctx.drawImage(offscreenA, 0, 0);
       const maxR = Math.hypot(cw, ch) * 0.55;
       ctx.save();
       ctx.beginPath();
-      ctx.arc(cw / 2, ch / 2, maxR * t, 0, Math.PI * 2);
+      ctx.arc(cw / 2, ch / 2, maxR * p, 0, Math.PI * 2);
       ctx.clip();
       ctx.drawImage(offscreenB, 0, 0);
       ctx.restore();
+      break;
+    }
+
+    case 'diamondWipe': {
+      const p = Math.max(0, Math.min(1, t));
+      ctx.drawImage(offscreenA, 0, 0);
+      const rx = cw * p;
+      const ry = ch * p;
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(cw / 2, ch / 2 - ry);
+      ctx.lineTo(cw / 2 + rx, ch / 2);
+      ctx.lineTo(cw / 2, ch / 2 + ry);
+      ctx.lineTo(cw / 2 - rx, ch / 2);
+      ctx.closePath();
+      ctx.clip();
+      ctx.drawImage(offscreenB, 0, 0);
+      ctx.restore();
+      break;
+    }
+
+    case 'barnDoor': {
+      const p = Math.max(0, Math.min(1, t));
+      ctx.drawImage(offscreenA, 0, 0);
+      const halfW = (cw / 2) * p;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(cw / 2 - halfW, 0, halfW * 2, ch);
+      ctx.clip();
+      ctx.drawImage(offscreenB, 0, 0);
+      ctx.restore();
+      ctx.fillStyle = 'rgba(255,255,255,0.4)';
+      ctx.fillRect(cw / 2 - halfW - 1, 0, 2, ch);
+      ctx.fillRect(cw / 2 + halfW - 1, 0, 2, ch);
       break;
     }
 
     case 'zoom': {
       ctx.save();
-      const sA = 1 + 0.1 * t;
-      ctx.globalAlpha = 1 - t;
+      const sA = 1 + 0.14 * t;
+      ctx.globalAlpha = Math.max(0, 1 - t);
       ctx.translate(cw / 2, ch / 2);
       ctx.scale(sA, sA);
       ctx.drawImage(offscreenA, -cw / 2, -ch / 2);
       ctx.restore();
 
       ctx.save();
-      const sB = 0.88 + 0.12 * t;
-      ctx.globalAlpha = t;
+      const sB = Math.max(0.1, 0.84 + 0.16 * t);
+      ctx.globalAlpha = Math.max(0, Math.min(1, t));
       ctx.translate(cw / 2, ch / 2);
       ctx.scale(sB, sB);
       ctx.drawImage(offscreenB, -cw / 2, -ch / 2);
+      ctx.restore();
+      break;
+    }
+
+    case 'zoomOut': {
+      ctx.save();
+      const sA = Math.max(0.1, 1 - 0.16 * t);
+      ctx.globalAlpha = Math.max(0, 1 - t);
+      ctx.translate(cw / 2, ch / 2);
+      ctx.scale(sA, sA);
+      ctx.drawImage(offscreenA, -cw / 2, -ch / 2);
+      ctx.restore();
+
+      ctx.save();
+      const sB = 1.18 - 0.18 * t;
+      ctx.globalAlpha = Math.max(0, Math.min(1, t));
+      ctx.translate(cw / 2, ch / 2);
+      ctx.scale(sB, sB);
+      ctx.drawImage(offscreenB, -cw / 2, -ch / 2);
+      ctx.restore();
+      break;
+    }
+
+    case 'blurFade': {
+      const p = Math.max(0, Math.min(1, t));
+      const blurA = Math.round(p * 14);
+      const blurB = Math.round((1 - p) * 14);
+      ctx.save();
+      if (blurA > 0 && 'filter' in ctx) ctx.filter = `blur(${blurA}px)`;
+      ctx.globalAlpha = 1 - p;
+      ctx.drawImage(offscreenA, 0, 0);
+      ctx.restore();
+
+      ctx.save();
+      if (blurB > 0 && 'filter' in ctx) ctx.filter = `blur(${blurB}px)`;
+      ctx.globalAlpha = p;
+      ctx.drawImage(offscreenB, 0, 0);
       ctx.restore();
       break;
     }
@@ -1388,7 +1616,8 @@ export function drawEditorOverlays(
   selectedSourceId: string | null,
   showGuides: boolean,
   cw: number,
-  ch: number
+  ch: number,
+  cropMode = false
 ) {
   if (showGuides) {
     ctx.save();
@@ -1417,32 +1646,78 @@ export function drawEditorOverlays(
   const handleSize = Math.max(14, Math.min(cw, ch) * 0.02);
 
   ctx.save();
-  ctx.strokeStyle = src.locked ? '#F59E0B' : '#3B82F6';
+  ctx.strokeStyle = src.locked ? '#F59E0B' : cropMode ? '#10B981' : '#3B82F6';
   ctx.lineWidth = Math.max(2.5, Math.min(cw, ch) * 0.003);
+  if (src.locked || cropMode) {
+    ctx.setLineDash(cropMode ? [8, 5] : [10, 6]);
+  }
   ctx.strokeRect(x, y, w, h);
+  ctx.setLineDash([]);
 
   if (!src.locked) {
-    const corners = [
-      [x, y],
-      [x + w, y],
-      [x, y + h],
-      [x + w, y + h],
-    ];
-    for (const [hx, hy] of corners) {
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(
-        hx - handleSize / 2,
-        hy - handleSize / 2,
-        handleSize,
-        handleSize
-      );
-      ctx.strokeRect(
-        hx - handleSize / 2,
-        hy - handleSize / 2,
-        handleSize,
-        handleSize
-      );
+    if (cropMode) {
+      const barThick = Math.max(6, Math.min(cw, ch) * 0.008);
+      const barLenH = Math.max(28, Math.min(w * 0.35, 90));
+      const barLenV = Math.max(28, Math.min(h * 0.35, 90));
+      ctx.fillStyle = '#10B981';
+      // Top, Bottom, Left, Right crop edge bars
+      ctx.fillRect(x + (w - barLenH) / 2, y - barThick / 2, barLenH, barThick);
+      ctx.fillRect(x + (w - barLenH) / 2, y + h - barThick / 2, barLenH, barThick);
+      ctx.fillRect(x - barThick / 2, y + (h - barLenV) / 2, barThick, barLenV);
+      ctx.fillRect(x + w - barThick / 2, y + (h - barLenV) / 2, barThick, barLenV);
+
+      const label = 'Mode rognage — Glissez un bord pour rogner';
+      const fontSize = Math.max(13, Math.min(cw, ch) * 0.02);
+      ctx.font = `600 ${fontSize}px Manrope, sans-serif`;
+      const tw = ctx.measureText(label).width;
+      const bx = Math.max(8, Math.min(cw - tw - 24, x + 8));
+      const by = Math.max(8, y - fontSize - 22 > 6 ? y - fontSize - 22 : y + 8);
+      ctx.fillStyle = 'rgba(6, 78, 59, 0.9)';
+      ctx.fillRect(bx, by, tw + 16, fontSize + 10);
+      ctx.strokeStyle = '#34D399';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(bx, by, tw + 16, fontSize + 10);
+      ctx.fillStyle = '#ECFDF5';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      ctx.fillText(label, bx + 8, by + (fontSize + 10) / 2);
+    } else {
+      const handles = [
+        // 4 corners
+        { hx: x, hy: y, edge: false },
+        { hx: x + w, hy: y, edge: false },
+        { hx: x, hy: y + h, edge: false },
+        { hx: x + w, hy: y + h, edge: false },
+        // 4 side midpoints (free width/height stretch)
+        { hx: x + w / 2, hy: y, edge: true },
+        { hx: x + w, hy: y + h / 2, edge: true },
+        { hx: x + w / 2, hy: y + h, edge: true },
+        { hx: x, hy: y + h / 2, edge: true },
+      ];
+      for (const pt of handles) {
+        const sz = pt.edge ? handleSize * 0.92 : handleSize * 1.1;
+        ctx.fillStyle = pt.edge ? '#E0F2FE' : '#FFFFFF';
+        ctx.fillRect(pt.hx - sz / 2, pt.hy - sz / 2, sz, sz);
+        ctx.strokeStyle = '#2563EB';
+        ctx.lineWidth = Math.max(2, Math.min(cw, ch) * 0.0025);
+        ctx.strokeRect(pt.hx - sz / 2, pt.hy - sz / 2, sz, sz);
+      }
     }
+  } else {
+    const label = 'Verrouillé — Déverrouillez pour redimensionner';
+    const fontSize = Math.max(14, Math.min(cw, ch) * 0.022);
+    ctx.font = `600 ${fontSize}px Manrope, sans-serif`;
+    const tw = ctx.measureText(label).width;
+    const bx = Math.max(8, Math.min(cw - tw - 24, x + 8));
+    const by = Math.max(8, y + 8);
+    ctx.fillStyle = 'rgba(15, 18, 24, 0.88)';
+    ctx.fillRect(bx, by, tw + 16, fontSize + 12);
+    ctx.strokeStyle = '#F59E0B';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(bx, by, tw + 16, fontSize + 12);
+    ctx.fillStyle = '#FDE68A';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, bx + 8, by + (fontSize + 12) / 2);
   }
   ctx.restore();
 }
@@ -1471,6 +1746,157 @@ function wrapParagraphLines(
   return lines;
 }
 
+function wrapParagraphLinesWithRanges(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): Array<{ text: string; start: number; end: number }> {
+  const result: Array<{ text: string; start: number; end: number }> = [];
+  let cursor = 0;
+  const paragraphs = text.split(/(\n+)/);
+  for (const part of paragraphs) {
+    if (part.includes('\n')) {
+      cursor += part.length;
+      continue;
+    }
+    const wordRegex = /\S+/g;
+    let match: RegExpExecArray | null;
+    let current = '';
+    let currentStart = -1;
+    let currentEnd = -1;
+
+    while ((match = wordRegex.exec(part)) !== null) {
+      const wStart = cursor + match.index;
+      const wEnd = wStart + match[0].length;
+      const word = match[0];
+      const test = current ? `${current} ${word}` : word;
+      if (ctx.measureText(test).width > maxWidth && current) {
+        result.push({ text: current, start: currentStart, end: currentEnd });
+        current = word;
+        currentStart = wStart;
+        currentEnd = wEnd;
+      } else {
+        if (!current) currentStart = wStart;
+        current = test;
+        currentEnd = wEnd;
+      }
+    }
+    if (current) {
+      result.push({ text: current, start: currentStart, end: currentEnd });
+    }
+    cursor += part.length;
+  }
+  return result;
+}
+
+function getHighlightIntervals(
+  fullText: string,
+  query?: string
+): Array<[number, number]> {
+  const needle = (query || '').trim().replace(/\s+/g, ' ');
+  if (!needle) return [];
+  const lowerFull = fullText.toLowerCase();
+  const lowerNeedle = needle.toLowerCase();
+  const intervals: Array<[number, number]> = [];
+  let from = 0;
+  while (from <= lowerFull.length - lowerNeedle.length) {
+    const idx = lowerFull.indexOf(lowerNeedle, from);
+    if (idx === -1) break;
+    intervals.push([idx, idx + lowerNeedle.length]);
+    from = idx + lowerNeedle.length;
+  }
+  return intervals;
+}
+
+function isBrightHex(hex: string): boolean {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return true;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return (r * 299 + g * 587 + b * 114) / 1000 > 140;
+}
+
+function drawScriptureLineWithHighlight(
+  ctx: CanvasRenderingContext2D,
+  line: { text: string; start: number; end: number },
+  anchorX: number,
+  y: number,
+  align: 'left' | 'center',
+  fontSize: number,
+  intervals: Array<[number, number]>,
+  highlightColor: string
+) {
+  if (intervals.length === 0) {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.textAlign = align;
+    ctx.fillText(line.text, anchorX, y);
+    return;
+  }
+
+  const lineW = ctx.measureText(line.text).width;
+  const startX = align === 'center' ? anchorX - lineW / 2 : anchorX;
+
+  // Clip intervals to this line
+  const segs: Array<{ a: number; b: number; hl: boolean }> = [];
+  let pos = 0;
+  for (const [is, ie] of intervals) {
+    const s = Math.max(0, is - line.start);
+    const e = Math.min(line.text.length, ie - line.start);
+    if (e <= s) continue;
+    if (s > pos) segs.push({ a: pos, b: s, hl: false });
+    segs.push({ a: s, b: e, hl: true });
+    pos = e;
+  }
+  if (segs.length === 0) {
+    ctx.fillStyle = '#FFFFFF';
+    ctx.textAlign = align;
+    ctx.fillText(line.text, anchorX, y);
+    return;
+  }
+  if (pos < line.text.length) segs.push({ a: pos, b: line.text.length, hl: false });
+
+  const prevAlign = ctx.textAlign;
+  ctx.textAlign = 'left';
+  let curX = startX;
+  const hlTextColor = isBrightHex(highlightColor) ? '#090B0E' : '#FFFFFF';
+  const padX = Math.max(4, fontSize * 0.14);
+  const padY = Math.max(2, fontSize * 0.08);
+
+  // First pass: highlight pill rectangles
+  const metrics = segs.map((seg) => {
+    const chunk = line.text.slice(seg.a, seg.b);
+    const w = ctx.measureText(chunk).width;
+    const x = curX;
+    curX += w;
+    return { ...seg, chunk, x, w };
+  });
+
+  ctx.save();
+  ctx.shadowBlur = 0;
+  for (const m of metrics) {
+    if (!m.hl) continue;
+    ctx.fillStyle = highlightColor;
+    drawRoundedRectPath(
+      ctx,
+      m.x - padX * 0.6,
+      y - padY,
+      m.w + padX * 1.2,
+      fontSize * 1.18 + padY * 2,
+      Math.max(4, fontSize * 0.16)
+    );
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Second pass: text runs
+  for (const m of metrics) {
+    ctx.fillStyle = m.hl ? hlTextColor : '#FFFFFF';
+    ctx.fillText(m.chunk, m.x, y);
+  }
+  ctx.textAlign = prevAlign;
+}
+
 export function drawScriptureOverlay(
   ctx: CanvasRenderingContext2D,
   overlay: ScriptureOverlayState,
@@ -1485,18 +1911,18 @@ export function drawScriptureOverlay(
   const accent = overlay.accentColor || '#22C55E';
   const alpha = Math.max(0.25, Math.min(1, overlay.bgOpacity ?? 0.88));
   const baseScale = (overlay.fontSize || 42) / 42;
+  const hlColor = overlay.highlightColor || '#FACC15';
+  const hlIntervals = getHighlightIntervals(body, overlay.highlightText);
 
   ctx.save();
 
   if (overlay.layout === 'fullscreen') {
-    // Rich dark broadcast gradient backdrop
     const grad = ctx.createLinearGradient(0, 0, cw, ch);
     grad.addColorStop(0, hexToRgba('#090D16', alpha));
     grad.addColorStop(1, hexToRgba('#111827', Math.min(1, alpha + 0.06)));
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, cw, ch);
 
-    // Subtle top & bottom framing hairlines
     ctx.fillStyle = accent;
     ctx.fillRect(cw * 0.08, ch * 0.14, Math.min(96, cw * 0.12), Math.max(4, ch * 0.006));
 
@@ -1519,27 +1945,33 @@ export function drawScriptureOverlay(
       ctx.fillText(overlay.subtitle, padX, ch * 0.17 + titleSize * 1.25, maxW);
     }
 
-    // Main verse / lyrics text centered vertically
     ctx.font = `600 ${bodySize}px ${family}`;
-    let lines = wrapParagraphLines(ctx, body, maxW);
+    let lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
     let actualBodySize = bodySize;
     const maxBodyH = ch * 0.58;
     while (lines.length * actualBodySize * 1.38 > maxBodyH && actualBodySize > 18) {
       actualBodySize -= 2;
       ctx.font = `600 ${actualBodySize}px ${family}`;
-      lines = wrapParagraphLines(ctx, body, maxW);
+      lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
     }
 
     const lineH = actualBodySize * 1.38;
     const totalH = lines.length * lineH;
     let y = ch * 0.56 - totalH / 2;
-    ctx.fillStyle = '#FFFFFF';
-    ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     ctx.shadowColor = 'rgba(0,0,0,0.45)';
     ctx.shadowBlur = 12;
     for (const line of lines) {
-      ctx.fillText(line, cw / 2, y, maxW);
+      drawScriptureLineWithHighlight(
+        ctx,
+        line,
+        cw / 2,
+        y,
+        'center',
+        actualBodySize,
+        hlIntervals,
+        hlColor
+      );
       y += lineH;
     }
     ctx.restore();
@@ -1556,13 +1988,13 @@ export function drawScriptureOverlay(
     const titleSize = Math.round(Math.max(16, bodySize * 0.62));
 
     ctx.font = `600 ${bodySize}px ${family}`;
-    let lines = wrapParagraphLines(ctx, body, maxW);
+    let lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
     let actualBodySize = bodySize;
     const maxCardH = ch * 0.72;
     while (lines.length * actualBodySize * 1.35 + titleSize * 3.2 > maxCardH && actualBodySize > 16) {
       actualBodySize -= 2;
       ctx.font = `600 ${actualBodySize}px ${family}`;
-      lines = wrapParagraphLines(ctx, body, maxW);
+      lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
     }
     const lineH = actualBodySize * 1.35;
     const cardH = Math.min(maxCardH, lines.length * lineH + titleSize * 3.2 + 28);
@@ -1576,7 +2008,6 @@ export function drawScriptureOverlay(
     ctx.strokeStyle = 'rgba(255,255,255,0.16)';
     ctx.stroke();
 
-    // Accent pill bar top center
     ctx.fillStyle = accent;
     drawRoundedRectPath(ctx, cw / 2 - 42, cardY + 14, 84, 5, 3);
     ctx.fill();
@@ -1593,10 +2024,18 @@ export function drawScriptureOverlay(
     );
 
     ctx.font = `600 ${actualBodySize}px ${family}`;
-    ctx.fillStyle = '#FFFFFF';
     let y = cardY + 28 + titleSize * 1.65;
     for (const line of lines) {
-      ctx.fillText(line, cw / 2, y, maxW);
+      drawScriptureLineWithHighlight(
+        ctx,
+        line,
+        cw / 2,
+        y,
+        'center',
+        actualBodySize,
+        hlIntervals,
+        hlColor
+      );
       y += lineH;
     }
     ctx.restore();
@@ -1614,13 +2053,13 @@ export function drawScriptureOverlay(
   const titleSize = Math.round(Math.max(15, bodySize * 0.66));
 
   ctx.font = `600 ${bodySize}px ${family}`;
-  let lines = wrapParagraphLines(ctx, body, maxW);
+  let lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
   let actualBodySize = bodySize;
   const maxBandH = ch * 0.42;
   while (lines.length * actualBodySize * 1.32 + titleSize * 2.2 > maxBandH && actualBodySize > 15) {
     actualBodySize -= 2;
     ctx.font = `600 ${actualBodySize}px ${family}`;
-    lines = wrapParagraphLines(ctx, body, maxW);
+    lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
   }
   const lineH = actualBodySize * 1.32;
   const bandH = Math.min(maxBandH, lines.length * lineH + titleSize * 2.1 + 26);
@@ -1633,7 +2072,6 @@ export function drawScriptureOverlay(
   ctx.strokeStyle = 'rgba(255,255,255,0.14)';
   ctx.stroke();
 
-  // Accent left vertical bar inside lower-third
   ctx.fillStyle = accent;
   drawRoundedRectPath(
     ctx,
@@ -1658,10 +2096,18 @@ export function drawScriptureOverlay(
   );
 
   ctx.font = `600 ${actualBodySize}px ${family}`;
-  ctx.fillStyle = '#FFFFFF';
   let y = bandY + 18 + titleSize * 1.35;
   for (const line of lines) {
-    ctx.fillText(line, textStartX, y, bandW - padX - 24);
+    drawScriptureLineWithHighlight(
+      ctx,
+      line,
+      textStartX,
+      y,
+      'left',
+      actualBodySize,
+      hlIntervals,
+      hlColor
+    );
     y += lineH;
   }
 

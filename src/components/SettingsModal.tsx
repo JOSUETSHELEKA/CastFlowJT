@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
+  DownloadCloud,
   FileText,
   FolderOpen,
   History,
@@ -13,11 +14,18 @@ import {
   Smartphone,
   X,
 } from 'lucide-react';
+import { precacheAppForOffline } from './OfflineIndicator';
 import { CONTACT_EMAIL } from '../data/licenseText';
 import {
   ASPECT_RATIO_OPTIONS,
+  AUDIO_ENCODER_OPTIONS,
   OUTPUT_FORMAT_OPTIONS,
+  RECORDING_FORMAT_OPTIONS,
+  RECORDING_QUALITY_OPTIONS,
   RESOLUTION_OPTIONS,
+  STREAM_FORMAT_OPTIONS,
+  VIDEO_ENCODER_OPTIONS,
+  X264_PRESET_OPTIONS,
   getCanvasDimensions,
 } from '../data/presets';
 import { TRANSITION_OPTIONS } from '../data/textTemplates';
@@ -38,6 +46,15 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
+interface RelayCapInfo {
+  checked: boolean;
+  builtInRelay: boolean;
+  version: string | null;
+  source: string | null;
+  encoders: string[];
+  reason: string | null;
+}
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   onUpdate,
@@ -53,19 +70,89 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const caps = detectCapabilities();
   const dims = getCanvasDimensions(settings.aspectRatio, settings.resolution);
+  const [offlineMsg, setOfflineMsg] = useState<string | null>(null);
+  const [cachingOffline, setCachingOffline] = useState(false);
+  const [advTab, setAdvTab] = useState<'streaming' | 'recording' | 'audio' | 'network'>('streaming');
+  const [relayInfo, setRelayInfo] = useState<RelayCapInfo>({
+    checked: false,
+    builtInRelay: true,
+    version: null,
+    source: null,
+    encoders: [],
+    reason: null,
+  });
+
+  const outputMode = settings.outputMode || 'simple';
+  const streamFormat = settings.streamFormat || 'flv';
+  const videoEncoder = settings.videoEncoder || 'libx264';
+  const recordingEncoder = settings.recordingEncoder || 'libx264';
+  const audioEncoder = settings.audioEncoder || 'aac';
+  const recordingQuality = settings.recordingQuality || 'high';
+  const rateControl = settings.rateControl || 'CBR';
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/rtmp/capabilities')
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (
+          data: {
+            builtInRelay?: boolean;
+            version?: string | null;
+            source?: string | null;
+            encoders?: string[];
+            reason?: string | null;
+          } | null
+        ) => {
+          if (!active || !data) return;
+          setRelayInfo({
+            checked: true,
+            builtInRelay: Boolean(data.builtInRelay),
+            version: data.version || null,
+            source: data.source || null,
+            encoders: Array.isArray(data.encoders) ? data.encoders : [],
+            reason: data.reason || null,
+          });
+        }
+      )
+      .catch(() => {
+        if (active) {
+          setRelayInfo({
+            checked: true,
+            builtInRelay: false,
+            version: null,
+            source: null,
+            encoders: [],
+            reason: 'Impossible de contacter le serveur de relais.',
+          });
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handlePrepareOffline = async () => {
+    setCachingOffline(true);
+    const res = await precacheAppForOffline();
+    setOfflineMsg(res.message);
+    setCachingOffline(false);
+  };
+
+  const estimatedMbPerMin = (kbps: number) => ((kbps * 60) / 8 / 1024).toFixed(1);
 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4">
-      <div className="flex max-h-[92vh] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border border-[#262B34] bg-[#13161B] text-[#F1F5F9] sm:rounded-xl">
+      <div className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl border border-[#262B34] bg-[#13161B] text-[#F1F5F9] sm:rounded-xl">
         <div className="flex items-center justify-between gap-4 border-b border-[#232830] px-5 py-4">
           <div className="flex items-center gap-2">
             <Settings className="h-4 w-4 text-[#60A5FA]" />
             <div>
               <h2 className="font-[Manrope] text-base font-semibold text-white">
-                Format de sortie & flux
+                Sortie, encodage &amp; flux
               </h2>
               <p className="font-mono text-[11px] text-[#94A3B8]">
-                {dims.width}×{dims.height} · {settings.fps} IPS · {settings.videoBitrateKbps} kbps
+                {dims.width}×{dims.height} · {settings.fps} IPS · {streamFormat.toUpperCase()} / {videoEncoder} · {settings.videoBitrateKbps} kbps
               </p>
             </div>
           </div>
@@ -160,91 +247,640 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          {/* Stream Output Codec & Audio Bitrate */}
-          <div className="grid grid-cols-1 gap-4 border-t border-[#232830] pt-4 sm:grid-cols-2">
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-[#CBD5E1]">
-                Format / Codec du flux
-              </label>
-              <select
-                value={settings.outputFormat}
-                onChange={(e) =>
-                  onUpdate({
-                    outputFormat: e.target.value as StudioSettings['outputFormat'],
-                  })
-                }
-                className="w-full min-h-[40px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
-              >
-                {OUTPUT_FORMAT_OPTIONS.map((f) => (
-                  <option key={f.id} value={f.id}>
-                    {f.label}
-                  </option>
-                ))}
-              </select>
+          {/* OBS-style Output Mode Switcher */}
+          <div className="space-y-4 rounded-xl border border-[#262B34] bg-[#0F1217] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold text-white">
+                  Mode de sortie
+                </div>
+                <div className="text-[10px] text-[#94A3B8]">
+                  Choisissez les réglages essentiels ou le contrôle complet (streaming, enregistrement, audio, réseau)
+                </div>
+              </div>
+              <div className="flex rounded-lg border border-[#2C333F] bg-[#090B0E] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => onUpdate({ outputMode: 'simple' })}
+                  className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    outputMode === 'simple'
+                      ? 'bg-[#3B82F6] text-white'
+                      : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Simple
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onUpdate({ outputMode: 'advanced' })}
+                  className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    outputMode === 'advanced'
+                      ? 'bg-[#3B82F6] text-white'
+                      : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Avancé
+                </button>
+              </div>
             </div>
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-[#CBD5E1]">
-                Débit audio du flux
-              </label>
-              <select
-                value={settings.audioBitrateKbps}
-                onChange={(e) =>
-                  onUpdate({
-                    audioBitrateKbps: Number(
-                      e.target.value
-                    ) as StudioSettings['audioBitrateKbps'],
-                  })
-                }
-                className="w-full min-h-[40px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
-              >
-                <option value={128}>128 kbps (Standard)</option>
-                <option value={192}>192 kbps (Studio · Recommandé)</option>
-                <option value={256}>256 kbps (Haute fidélité)</option>
-                <option value={320}>320 kbps (Musique / Culte Pro)</option>
-              </select>
-            </div>
-          </div>
 
-          {/* Video Bitrate */}
-          <div>
-            <div className="mb-1.5 flex items-center justify-between text-xs">
-              <span className="font-medium text-[#CBD5E1]">
-                Débit vidéo du flux
-              </span>
-              <span className="font-mono tabular-nums text-[#E2E8F0]">
-                {settings.videoBitrateKbps} kbps ({(settings.videoBitrateKbps / 1000).toFixed(1)} Mb/s)
-              </span>
-            </div>
-            <input
-              type="range"
-              min={1500}
-              max={16000}
-              step={250}
-              value={settings.videoBitrateKbps}
-              onChange={(e) =>
-                onUpdate({ videoBitrateKbps: Number(e.target.value) })
-              }
-              className="studio-slider studio-slider-accent w-full"
-            />
-            <div className="mt-1 flex justify-between font-mono text-[10px] text-[#64748B]">
-              <span>1.5 Mb/s</span>
-              <span>6 Mb/s (FHD)</span>
-              <span>16 Mb/s (4K)</span>
-            </div>
-          </div>
+            {outputMode === 'simple' ? (
+              <div className="space-y-4 border-t border-[#232830] pt-4">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#CBD5E1]">
+                      Format de publication en direct
+                    </label>
+                    <select
+                      value={streamFormat}
+                      onChange={(e) =>
+                        onUpdate({
+                          streamFormat: e.target.value as StudioSettings['streamFormat'],
+                        })
+                      }
+                      className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                    >
+                      {STREAM_FORMAT_OPTIONS.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.label}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="mt-1 text-[10px] text-[#94A3B8]">
+                      FLV (H.264 / AAC) recommandé pour Facebook, YouTube, Twitch, Kick et TikTok.
+                    </p>
+                  </div>
 
-          {/* Relay Server URL shortcut */}
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-[#CBD5E1]">
-              URL du flux relais RTMP / WebSocket (optionnel)
-            </label>
-            <input
-              type="url"
-              value={settings.relayWsUrl}
-              onChange={(e) => onUpdate({ relayWsUrl: e.target.value })}
-              placeholder="wss://votre-relais-rtmp.exemple.com/live"
-              className="min-h-[40px] w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 font-mono text-xs text-white placeholder:text-[#64748B] outline-none focus:border-[#3B82F6]"
-            />
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#CBD5E1]">
+                      Encodeur vidéo
+                    </label>
+                    <select
+                      value={videoEncoder}
+                      onChange={(e) =>
+                        onUpdate({
+                          videoEncoder: e.target.value as StudioSettings['videoEncoder'],
+                        })
+                      }
+                      className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                    >
+                      {VIDEO_ENCODER_OPTIONS.map((enc) => {
+                        const available =
+                          enc.id === 'copy' ||
+                          !relayInfo.checked ||
+                          relayInfo.encoders.length === 0 ||
+                          relayInfo.encoders.includes(enc.id);
+                        return (
+                          <option key={enc.id} value={enc.id}>
+                            {enc.label}
+                            {!available ? ' (fallback x264)' : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between text-xs">
+                    <span className="font-medium text-[#CBD5E1]">
+                      Débit vidéo du direct
+                    </span>
+                    <span className="font-mono tabular-nums text-[#E2E8F0]">
+                      {settings.videoBitrateKbps} kbps ({(settings.videoBitrateKbps / 1000).toFixed(1)} Mb/s)
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1500}
+                    max={16000}
+                    step={250}
+                    value={settings.videoBitrateKbps}
+                    onChange={(e) =>
+                      onUpdate({ videoBitrateKbps: Number(e.target.value) })
+                    }
+                    className="studio-slider studio-slider-accent w-full"
+                  />
+                  <div className="mt-1 flex justify-between font-mono text-[10px] text-[#64748B]">
+                    <span>1.5 Mb/s (Mobile)</span>
+                    <span>4.5 Mb/s (Facebook/FHD)</span>
+                    <span>16 Mb/s (4K)</span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 border-t border-[#232830] pt-3 sm:grid-cols-3">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#CBD5E1]">
+                      Format d’enregistrement
+                    </label>
+                    <select
+                      value={settings.recordingFormat || 'mp4'}
+                      onChange={(e) =>
+                        onUpdate({
+                          recordingFormat: e.target.value as StudioSettings['recordingFormat'],
+                        })
+                      }
+                      className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                    >
+                      {RECORDING_FORMAT_OPTIONS.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#CBD5E1]">
+                      Qualité d’enregistrement
+                    </label>
+                    <select
+                      value={recordingQuality}
+                      onChange={(e) => {
+                        const qId = e.target.value as NonNullable<
+                          StudioSettings['recordingQuality']
+                        >;
+                        const opt = RECORDING_QUALITY_OPTIONS.find((x) => x.id === qId);
+                        onUpdate({
+                          recordingQuality: qId,
+                          ...(opt && opt.bitrateKbps > 0
+                            ? { recordingBitrateKbps: opt.bitrateKbps }
+                            : {}),
+                        });
+                      }}
+                      className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                    >
+                      {RECORDING_QUALITY_OPTIONS.map((q) => (
+                        <option key={q.id} value={q.id}>
+                          {q.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium text-[#CBD5E1]">
+                      Débit audio
+                    </label>
+                    <select
+                      value={settings.audioBitrateKbps}
+                      onChange={(e) =>
+                        onUpdate({
+                          audioBitrateKbps: Number(
+                            e.target.value
+                          ) as StudioSettings['audioBitrateKbps'],
+                        })
+                      }
+                      className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                    >
+                      <option value={128}>128 kbps (Standard)</option>
+                      <option value={192}>192 kbps (Studio · Recommandé)</option>
+                      <option value={256}>256 kbps (Haute fidélité)</option>
+                      <option value={320}>320 kbps (Musique / Culte Pro)</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-4 border-t border-[#232830] pt-3">
+                {/* Advanced Sub-tabs */}
+                <div className="flex flex-wrap gap-1.5 border-b border-[#232830] pb-2">
+                  {(
+                    [
+                      ['streaming', 'Streaming'],
+                      ['recording', 'Enregistrement'],
+                      ['audio', 'Audio'],
+                      ['network', 'Réseau & Relais'],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setAdvTab(id)}
+                      className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                        advTab === id
+                          ? 'bg-[#232A36] text-white border border-[#3B82F6]/60'
+                          : 'border border-transparent text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {advTab === 'streaming' && (
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-xs text-[#CBD5E1]">
+                          Format de publication en direct
+                        </label>
+                        <select
+                          value={streamFormat}
+                          onChange={(e) =>
+                            onUpdate({
+                              streamFormat: e.target.value as StudioSettings['streamFormat'],
+                            })
+                          }
+                          className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                        >
+                          {STREAM_FORMAT_OPTIONS.map((f) => (
+                            <option key={f.id} value={f.id}>
+                              {f.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs text-[#CBD5E1]">
+                          Encodeur vidéo (streaming)
+                        </label>
+                        <select
+                          value={videoEncoder}
+                          onChange={(e) =>
+                            onUpdate({
+                              videoEncoder: e.target.value as StudioSettings['videoEncoder'],
+                            })
+                          }
+                          className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                        >
+                          {VIDEO_ENCODER_OPTIONS.map((enc) => {
+                            const available =
+                              enc.id === 'copy' ||
+                              !relayInfo.checked ||
+                              relayInfo.encoders.length === 0 ||
+                              relayInfo.encoders.includes(enc.id);
+                            return (
+                              <option key={enc.id} value={enc.id}>
+                                {enc.label}
+                                {!available ? ' (non dispo · fallback x264)' : ''}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                      <div>
+                        <label className="mb-1 block text-xs text-[#CBD5E1]">
+                          Contrôle de débit
+                        </label>
+                        <select
+                          value={rateControl}
+                          onChange={(e) =>
+                            onUpdate({
+                              rateControl: e.target.value as StudioSettings['rateControl'],
+                            })
+                          }
+                          className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-2.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+                        >
+                          <option value="CBR">CBR (Recommandé)</option>
+                          <option value="VBR">VBR (Variable)</option>
+                          <option value="CRF">CRF (Qualité fixe)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs text-[#CBD5E1]">
+                          Images clés (s)
+                        </label>
+                        <select
+                          value={settings.keyframeIntervalSec || 2}
+                          onChange={(e) =>
+                            onUpdate({
+                              keyframeIntervalSec: Number(
+                                e.target.value
+                              ) as StudioSettings['keyframeIntervalSec'],
+                            })
+                          }
+                          className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-2.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+                        >
+                          <option value={1}>1 s (Latence ultra-basse)</option>
+                          <option value={2}>2 s (Recommandé FB/YT)</option>
+                          <option value={3}>3 s</option>
+                          <option value={4}>4 s</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs text-[#CBD5E1]">
+                          Flux source navigateur
+                        </label>
+                        <select
+                          value={settings.outputFormat}
+                          onChange={(e) =>
+                            onUpdate({
+                              outputFormat: e.target.value as StudioSettings['outputFormat'],
+                            })
+                          }
+                          className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-2.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+                        >
+                          {OUTPUT_FORMAT_OPTIONS.map((f) => (
+                            <option key={f.id} value={f.id}>
+                              {f.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    {rateControl === 'CRF' ? (
+                      <div>
+                        <div className="mb-1 flex justify-between text-xs">
+                          <span className="text-[#CBD5E1]">Facteur CRF (plus bas = plus net)</span>
+                          <span className="font-mono text-white">CRF {settings.crfValue ?? 23}</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={16}
+                          max={32}
+                          step={1}
+                          value={settings.crfValue ?? 23}
+                          onChange={(e) => onUpdate({ crfValue: Number(e.target.value) })}
+                          className="studio-slider w-full"
+                        />
+                      </div>
+                    ) : (
+                      <div>
+                        <div className="mb-1 flex justify-between text-xs">
+                          <span className="text-[#CBD5E1]">Débit vidéo cible</span>
+                          <span className="font-mono text-white">
+                            {settings.videoBitrateKbps} kbps (~{estimatedMbPerMin(settings.videoBitrateKbps)} Mo/min)
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={1000}
+                          max={16000}
+                          step={250}
+                          value={settings.videoBitrateKbps}
+                          onChange={(e) =>
+                            onUpdate({ videoBitrateKbps: Number(e.target.value) })
+                          }
+                          className="studio-slider studio-slider-accent w-full"
+                        />
+                      </div>
+                    )}
+
+                    {videoEncoder === 'libx264' && (
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                        <div>
+                          <label className="mb-1 block text-xs text-[#CBD5E1]">
+                            Préréglage CPU (x264)
+                          </label>
+                          <select
+                            value={settings.x264Preset || 'ultrafast'}
+                            onChange={(e) =>
+                              onUpdate({
+                                x264Preset: e.target.value as StudioSettings['x264Preset'],
+                              })
+                            }
+                            className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-2.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+                          >
+                            {X264_PRESET_OPTIONS.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-xs text-[#CBD5E1]">
+                            Profil H.264
+                          </label>
+                          <select
+                            value={settings.x264Profile || 'main'}
+                            onChange={(e) =>
+                              onUpdate({
+                                x264Profile: e.target.value as StudioSettings['x264Profile'],
+                              })
+                            }
+                            className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-2.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+                          >
+                            <option value="baseline">baseline (Compatibilité max)</option>
+                            <option value="main">main (Recommandé)</option>
+                            <option value="high">high (Détail élevé)</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-xs text-[#CBD5E1]">
+                            Réglage (Tune)
+                          </label>
+                          <select
+                            value={settings.x264Tune || 'zerolatency'}
+                            onChange={(e) =>
+                              onUpdate({
+                                x264Tune: e.target.value as StudioSettings['x264Tune'],
+                              })
+                            }
+                            className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-2.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+                          >
+                            <option value="zerolatency">zerolatency (Direct)</option>
+                            <option value="film">film (Image cinéma)</option>
+                            <option value="animation">animation (Graphismes)</option>
+                            <option value="none">Aucun</option>
+                          </select>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {advTab === 'recording' && (
+                  <div className="space-y-3">
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-xs text-[#CBD5E1]">
+                          Format de fichier enregistré
+                        </label>
+                        <select
+                          value={settings.recordingFormat || 'mp4'}
+                          onChange={(e) =>
+                            onUpdate({
+                              recordingFormat: e.target.value as StudioSettings['recordingFormat'],
+                            })
+                          }
+                          className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                        >
+                          {RECORDING_FORMAT_OPTIONS.map((f) => (
+                            <option key={f.id} value={f.id}>
+                              {f.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-xs text-[#CBD5E1]">
+                          Encodeur d’enregistrement
+                        </label>
+                        <select
+                          value={recordingEncoder}
+                          onChange={(e) =>
+                            onUpdate({
+                              recordingEncoder: e.target.value as StudioSettings['recordingEncoder'],
+                            })
+                          }
+                          className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                        >
+                          {VIDEO_ENCODER_OPTIONS.map((enc) => (
+                            <option key={enc.id} value={enc.id}>
+                              {enc.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="mb-1 flex justify-between text-xs">
+                        <span className="text-[#CBD5E1]">Débit vidéo d’enregistrement</span>
+                        <span className="font-mono text-white">
+                          {settings.recordingBitrateKbps || 8000} kbps (~{estimatedMbPerMin(settings.recordingBitrateKbps || 8000)} Mo/min)
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={1500}
+                        max={20000}
+                        step={500}
+                        value={settings.recordingBitrateKbps || 8000}
+                        onChange={(e) =>
+                          onUpdate({
+                            recordingQuality: 'high',
+                            recordingBitrateKbps: Number(e.target.value),
+                          })
+                        }
+                        className="studio-slider studio-slider-accent w-full"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {advTab === 'audio' && (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block text-xs text-[#CBD5E1]">
+                        Encodeur audio (direct)
+                      </label>
+                      <select
+                        value={audioEncoder}
+                        onChange={(e) =>
+                          onUpdate({
+                            audioEncoder: e.target.value as StudioSettings['audioEncoder'],
+                          })
+                        }
+                        className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                      >
+                        {AUDIO_ENCODER_OPTIONS.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-[#CBD5E1]">
+                        Fréquence d’échantillonnage
+                      </label>
+                      <select
+                        value={settings.audioSampleRate || 44100}
+                        onChange={(e) =>
+                          onUpdate({
+                            audioSampleRate: Number(
+                              e.target.value
+                            ) as StudioSettings['audioSampleRate'],
+                          })
+                        }
+                        className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                      >
+                        <option value={44100}>44,1 kHz (Recommandé RTMP)</option>
+                        <option value={48000}>48 kHz (Broadcast / TV)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-[#CBD5E1]">
+                        Débit audio streaming
+                      </label>
+                      <select
+                        value={settings.audioBitrateKbps}
+                        onChange={(e) =>
+                          onUpdate({
+                            audioBitrateKbps: Number(
+                              e.target.value
+                            ) as StudioSettings['audioBitrateKbps'],
+                          })
+                        }
+                        className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                      >
+                        <option value={128}>128 kbps</option>
+                        <option value={192}>192 kbps (Recommandé)</option>
+                        <option value={256}>256 kbps</option>
+                        <option value={320}>320 kbps</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs text-[#CBD5E1]">
+                        Débit audio enregistrement
+                      </label>
+                      <select
+                        value={settings.recordingAudioBitrateKbps || 192}
+                        onChange={(e) =>
+                          onUpdate({
+                            recordingAudioBitrateKbps: Number(
+                              e.target.value
+                            ) as StudioSettings['recordingAudioBitrateKbps'],
+                          })
+                        }
+                        className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 text-xs text-white outline-none focus:border-[#3B82F6]"
+                      >
+                        <option value={128}>128 kbps</option>
+                        <option value={192}>192 kbps (Recommandé)</option>
+                        <option value={256}>256 kbps</option>
+                        <option value={320}>320 kbps</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                {advTab === 'network' && (
+                  <div className="space-y-3">
+                    <div
+                      className={`rounded-lg border p-3 text-xs ${
+                        relayInfo.builtInRelay
+                          ? 'border-[#22C55E]/30 bg-[#0D1A12]/70 text-[#86EFAC]'
+                          : 'border-amber-500/40 bg-[#1F170B]/80 text-amber-300'
+                      }`}
+                    >
+                      <div className="font-semibold">
+                        {!relayInfo.checked
+                          ? 'Vérification du moteur FFmpeg intégré…'
+                          : relayInfo.builtInRelay
+                            ? `Relais FFmpeg intégré prêt${relayInfo.version ? ` (v${relayInfo.version})` : ''}${relayInfo.source === 'bundled' ? ' · autonome' : ''}`
+                            : 'Relais FFmpeg intégré indisponible'}
+                      </div>
+                      {relayInfo.encoders.length > 0 && (
+                        <div className="mt-1 font-mono text-[10px] text-[#CBD5E1]">
+                          Encodeurs détectés : {relayInfo.encoders.join(', ')}
+                        </div>
+                      )}
+                      {relayInfo.reason && (
+                        <div className="mt-1 text-[11px]">{relayInfo.reason}</div>
+                      )}
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[#CBD5E1]">
+                        Relais WebSocket externe personnalisé (optionnel)
+                      </label>
+                      <input
+                        type="url"
+                        value={settings.relayWsUrl}
+                        onChange={(e) => onUpdate({ relayWsUrl: e.target.value })}
+                        placeholder="Laisser vide pour utiliser le relais intégré"
+                        className="min-h-[40px] w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 font-mono text-xs text-white placeholder:text-[#64748B] outline-none focus:border-[#3B82F6]"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Transitions */}
@@ -276,7 +912,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <input
                 type="range"
                 min={100}
-                max={1200}
+                max={3000}
                 step={50}
                 value={settings.transitionDurationMs}
                 onChange={(e) =>
@@ -307,17 +943,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className="h-4 w-4 accent-[#3B82F6]"
               />
             </label>
-            <label className="flex items-center justify-between gap-3 cursor-pointer">
-              <span>Exiger ma confirmation pour quitter une scène active</span>
-              <input
-                type="checkbox"
-                checked={settings.lockSceneSwitch ?? true}
-                onChange={(e) =>
-                  onUpdate({ lockSceneSwitch: e.target.checked })
-                }
-                className="h-4 w-4 accent-[#3B82F6]"
-              />
-            </label>
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-[#232830] bg-[#181C22] px-3 py-2 text-xs">
+              <span className="text-[#CBD5E1]">
+                Changement de scène instantané (sans confirmation)
+              </span>
+              <span className="shrink-0 font-mono text-[10px] font-semibold text-[#4ADE80]">
+                Actif
+              </span>
+            </div>
           </div>
 
           {/* Device capabilities summary */}
@@ -389,6 +1022,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <History className="h-3.5 w-3.5 text-[#60A5FA]" />
                 Sauvegarde automatique &amp; historique (Retour)
               </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void handlePrepareOffline()}
+              disabled={cachingOffline}
+              className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg border border-[#16A34A]/40 bg-[#0F1E15] py-2 text-xs font-medium text-[#86EFAC] hover:border-[#22C55E] hover:text-white disabled:opacity-60"
+            >
+              <DownloadCloud className="h-3.5 w-3.5" />
+              {cachingOffline
+                ? 'Préparation du mode hors ligne…'
+                : 'Préparer le logiciel pour une utilisation hors ligne'}
+            </button>
+            {offlineMsg && (
+              <p className="rounded-md border border-[#16A34A]/30 bg-[#0F1E15]/80 px-3 py-2 text-[11px] text-[#86EFAC]">
+                {offlineMsg}
+              </p>
             )}
 
             {onOpenProject && (

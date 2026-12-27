@@ -1,5 +1,6 @@
 import {
   DuplexGuestInfo,
+  IntercomMessage,
   PeerConnectionMode,
   PeerTelemetry,
   TallyState,
@@ -95,8 +96,30 @@ export const RTC_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:global.stun.twilio.com:3478' },
+    {
+      urls: 'turn:openrelay.metered.ca:80',
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
+    {
+      urls: 'turn:openrelay.metered.ca:443',
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
+    {
+      urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
+    {
+      urls: 'turns:openrelay.metered.ca:443?transport=tcp',
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
   ],
-  iceCandidatePoolSize: 4,
+  iceCandidatePoolSize: 6,
   bundlePolicy: 'max-bundle',
   rtcpMuxPolicy: 'require',
   iceTransportPolicy: 'all',
@@ -433,6 +456,8 @@ interface HostCallbacks {
   onGuestsChange: (guests: DuplexGuestInfo[]) => void;
   onGuestStream: (guestId: string, stream: MediaStream) => void;
   onGuestStreamRemoved: (guestId: string) => void;
+  onIntercomMessage?: (msg: IntercomMessage) => void;
+  onIntercomHistory?: (msgs: IntercomMessage[]) => void;
   onError: (msg: string) => void;
 }
 
@@ -444,6 +469,8 @@ export class DuplexHostController {
   private statsTimer: number | null = null;
   private pingTimer: number | null = null;
   private peers = new Map<string, RTCPeerConnection>();
+  private pendingIce = new Map<string, RTCIceCandidateInit[]>();
+  private guestStreams = new Map<string, MediaStream>();
   private prevStats = new Map<string, StatsPrevSample>();
   private guests = new Map<string, DuplexGuestInfo>();
   private returnStream: MediaStream | null = null;
@@ -574,6 +601,9 @@ export class DuplexHostController {
       this.peers.delete(guestId);
       this.prevStats.delete(guestId);
     }
+    this.pendingIce.delete(guestId);
+    const mergedStream = new MediaStream();
+    this.guestStreams.set(guestId, mergedStream);
 
     const pc = new RTCPeerConnection(RTC_CONFIG);
 
@@ -597,7 +627,24 @@ export class DuplexHostController {
 
     pc.ontrack = (ev) => {
       applyLowLatencyReceiver(pc);
-      const stream = ev.streams[0] || new MediaStream([ev.track]);
+      const stream = this.guestStreams.get(guestId) || new MediaStream();
+      this.guestStreams.set(guestId, stream);
+
+      // Merge incoming track without overwriting existing video/audio tracks
+      for (const old of stream.getTracks()) {
+        if (old.kind === ev.track.kind && old.id !== ev.track.id) {
+          stream.removeTrack(old);
+        }
+      }
+      if (!stream.getTracks().some((t) => t.id === ev.track.id)) {
+        stream.addTrack(ev.track);
+      }
+
+      ev.track.onunmute = () => {
+        applyLowLatencyReceiver(pc);
+        this.cb.onGuestStream(guestId, stream);
+      };
+
       const g = this.guests.get(guestId);
       if (g) {
         g.stream = stream;
@@ -607,22 +654,31 @@ export class DuplexHostController {
       this.cb.onGuestStream(guestId, stream);
     };
 
-    pc.onconnectionstatechange = () => {
+    const syncConnectionState = () => {
       const g = this.guests.get(guestId);
       if (!g) return;
-      if (pc.connectionState === 'connected') {
+      const connected =
+        pc.connectionState === 'connected' ||
+        pc.iceConnectionState === 'connected' ||
+        pc.iceConnectionState === 'completed';
+      if (connected) {
         g.connectionState = 'connected';
         applyLowLatencyReceiver(pc);
         void this.pollAllStats();
       } else if (
         pc.connectionState === 'failed' ||
         pc.connectionState === 'closed' ||
-        pc.connectionState === 'disconnected'
+        pc.connectionState === 'disconnected' ||
+        pc.iceConnectionState === 'failed' ||
+        pc.iceConnectionState === 'closed'
       ) {
         g.connectionState = 'disconnected';
       }
       this.emitGuests();
     };
+
+    pc.onconnectionstatechange = syncConnectionState;
+    pc.oniceconnectionstatechange = syncConnectionState;
 
     this.peers.set(guestId, pc);
     return pc;
@@ -668,6 +724,27 @@ export class DuplexHostController {
             typeof raw.zoom === 'number' && Number.isFinite(raw.zoom)
               ? Math.max(1, Math.min(8, raw.zoom))
               : prev?.zoom ?? 1,
+          zoomMin:
+            typeof raw.zoomMin === 'number' && Number.isFinite(raw.zoomMin)
+              ? raw.zoomMin
+              : prev?.zoomMin ?? 1,
+          zoomMax:
+            typeof raw.zoomMax === 'number' && Number.isFinite(raw.zoomMax)
+              ? raw.zoomMax
+              : prev?.zoomMax ?? 4,
+          zoomHw: typeof raw.zoomHw === 'boolean' ? raw.zoomHw : prev?.zoomHw,
+          batteryLevel:
+            typeof raw.batteryLevel === 'number' && Number.isFinite(raw.batteryLevel)
+              ? raw.batteryLevel
+              : raw.batteryLevel === null
+                ? null
+                : prev?.batteryLevel ?? null,
+          batteryCharging:
+            typeof raw.batteryCharging === 'boolean'
+              ? raw.batteryCharging
+              : raw.batteryCharging === null
+                ? null
+                : prev?.batteryCharging ?? null,
           qualityLabel:
             typeof raw.qualityLabel === 'string' && raw.qualityLabel
               ? raw.qualityLabel
@@ -696,6 +773,16 @@ export class DuplexHostController {
       return;
     }
 
+    if (type === 'intercom:message' && msg.message && typeof msg.message === 'object') {
+      this.cb.onIntercomMessage?.(msg.message as IntercomMessage);
+      return;
+    }
+
+    if (type === 'intercom:history' && Array.isArray(msg.messages)) {
+      this.cb.onIntercomHistory?.(msg.messages as IntercomMessage[]);
+      return;
+    }
+
     if (type === 'webrtc:offer') {
       const fromId = String(msg.fromId || '');
       if (!fromId || !msg.sdp) return;
@@ -708,6 +795,18 @@ export class DuplexHostController {
         await pc.setRemoteDescription(
           new RTCSessionDescription(msg.sdp as RTCSessionDescriptionInit)
         );
+        // Flush any ICE candidates that arrived before remoteDescription was ready
+        const queued = this.pendingIce.get(fromId);
+        if (queued && queued.length > 0) {
+          this.pendingIce.delete(fromId);
+          for (const cand of queued) {
+            try {
+              await pc.addIceCandidate(new RTCIceCandidate(cand));
+            } catch {
+              // ignore stale candidate
+            }
+          }
+        }
         const answer = await pc.createAnswer();
         const tunedSdp = preferHighQualitySdp(answer.sdp, 16000, 128);
         await pc.setLocalDescription({ type: answer.type, sdp: tunedSdp });
@@ -732,15 +831,21 @@ export class DuplexHostController {
 
     if (type === 'webrtc:ice') {
       const fromId = String(msg.fromId || '');
+      if (!fromId || !msg.candidate) return;
+      const candidate = msg.candidate as RTCIceCandidateInit;
       const pc = this.peers.get(fromId);
-      if (pc && msg.candidate) {
-        try {
-          await pc.addIceCandidate(
-            new RTCIceCandidate(msg.candidate as RTCIceCandidateInit)
-          );
-        } catch {
-          // ignore stale candidate
+      if (!pc || !pc.remoteDescription) {
+        const list = this.pendingIce.get(fromId) || [];
+        if (list.length < 64) {
+          list.push(candidate);
+          this.pendingIce.set(fromId, list);
         }
+        return;
+      }
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch {
+        // ignore stale candidate
       }
     }
   }
@@ -751,6 +856,8 @@ export class DuplexHostController {
       pc.close();
       this.peers.delete(guestId);
     }
+    this.pendingIce.delete(guestId);
+    this.guestStreams.delete(guestId);
     this.prevStats.delete(guestId);
     if (this.guests.has(guestId)) {
       this.guests.delete(guestId);
@@ -780,6 +887,14 @@ export class DuplexHostController {
     this.send({ type: 'host:cue', text, targetId });
   }
 
+  public sendIntercomMessage(text: string, targetId: string | 'all' = 'all'): void {
+    this.send({ type: 'host:message', text, targetId });
+  }
+
+  public setCameraZoom(guestId: string, zoom: number): void {
+    this.send({ type: 'host:set-zoom', guestId, zoom });
+  }
+
   public stop(): void {
     this.closed = true;
     if (this.reconnectTimer) {
@@ -796,6 +911,8 @@ export class DuplexHostController {
     }
     this.peers.forEach((pc) => pc.close());
     this.peers.clear();
+    this.pendingIce.clear();
+    this.guestStreams.clear();
     this.prevStats.clear();
     this.guests.forEach((_, id) => this.cb.onGuestStreamRemoved(id));
     this.guests.clear();
