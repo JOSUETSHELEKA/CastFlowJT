@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowRight,
+  BookOpen,
   ChevronLeft,
   ChevronRight,
   Columns2,
   Crop,
   Lock,
+  Music,
   Pause,
   Play,
   Presentation,
@@ -13,6 +15,7 @@ import {
   Scissors,
   SlidersHorizontal,
   Unlock,
+  X,
 } from 'lucide-react';
 import {
   DEFAULT_PERFORMANCE_LIMITS,
@@ -28,6 +31,7 @@ import {
   renderSceneToCanvas,
   renderWithTransition,
 } from '../engine/compositor';
+import { Hymn } from '../data/hymns';
 import {
   PerformanceStats,
   Scene,
@@ -60,6 +64,14 @@ interface CanvasViewportProps {
   previewActivatedAtRef: React.MutableRefObject<number>;
   liveScripture?: ScriptureOverlayState | null;
   previewScripture?: ScriptureOverlayState | null;
+  hymns?: Hymn[];
+  onSelectScriptureIndex?: (nextIndex: number) => void;
+  onChangeScriptureChapter?: (delta: number) => void;
+  onSelectHymnById?: (hymnId: string) => void;
+  onPushScriptureLive?: () => void;
+  onClearPreviewScripture?: () => void;
+  onClearLiveScripture?: () => void;
+  onOpenBibleModal?: () => void;
   hasPendingPreview?: boolean;
   monitorLayoutMode?: 'auto' | 'side' | 'stacked';
   onChangeMonitorLayoutMode?: (mode: 'auto' | 'side' | 'stacked') => void;
@@ -119,6 +131,14 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   previewActivatedAtRef,
   liveScripture,
   previewScripture,
+  hymns,
+  onSelectScriptureIndex,
+  onChangeScriptureChapter,
+  onSelectHymnById,
+  onPushScriptureLive,
+  onClearPreviewScripture,
+  onClearLiveScripture,
+  onOpenBibleModal,
   hasPendingPreview = false,
   monitorLayoutMode,
   onChangeMonitorLayoutMode,
@@ -147,6 +167,11 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const [pptIntervalSec, setPptIntervalSec] = useState(5);
   const [pptLoop, setPptLoop] = useState(true);
   const [pptShowStrip, setPptShowStrip] = useState(false);
+  const [scrPlaying, setScrPlaying] = useState(false);
+  const [scrIntervalSec, setScrIntervalSec] = useState(6);
+  const [scrShowStrip, setScrShowStrip] = useState(false);
+  const scrListRef = useRef<HTMLDivElement | null>(null);
+  const lastScrWheelAtRef = useRef<number>(0);
   const effectiveLayoutPref = monitorLayoutMode ?? localLayout;
   const handleSetLayoutPref = (next: 'auto' | 'side' | 'stacked') => {
     setLocalLayout(next);
@@ -508,6 +533,332 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     return () => window.clearInterval(timer);
   }, [pptPlaying, pptIntervalSec, previewPptSource?.id, previewPptSource?.slides?.length, onUpdateSource]);
 
+  const isPreviewScrActive = Boolean(previewScripture);
+  const activeScrNav =
+    previewScripture &&
+    (previewScripture.items?.length || previewScripture.body)
+      ? previewScripture
+      : liveScripture && (liveScripture.items?.length || liveScripture.body)
+        ? liveScripture
+        : null;
+  const activeScrItems = activeScrNav?.items ?? [];
+  const activeScrTotal = activeScrItems.length;
+  const activeScrIndex = Math.max(
+    0,
+    Math.min(
+      Math.max(0, activeScrTotal - 1),
+      activeScrNav?.activeIndex ?? 0
+    )
+  );
+
+  const stepScripture = useCallback(
+    (delta: number) => {
+      if (!onSelectScriptureIndex || activeScrTotal <= 1) return;
+      const next = Math.max(
+        0,
+        Math.min(activeScrTotal - 1, activeScrIndex + delta)
+      );
+      if (next !== activeScrIndex) {
+        onSelectScriptureIndex(next);
+      }
+    },
+    [onSelectScriptureIndex, activeScrTotal, activeScrIndex]
+  );
+
+  const handlePreviewWheel = useCallback(
+    (e: React.WheelEvent<HTMLDivElement>) => {
+      if (!activeScrNav || activeScrTotal <= 1 || !onSelectScriptureIndex) {
+        return;
+      }
+      if (Math.abs(e.deltaY) < 8) return;
+      const now = Date.now();
+      if (now - lastScrWheelAtRef.current < 160) return;
+      lastScrWheelAtRef.current = now;
+      e.preventDefault();
+      e.stopPropagation();
+      stepScripture(e.deltaY > 0 ? 1 : -1);
+    },
+    [activeScrNav, activeScrTotal, onSelectScriptureIndex, stepScripture]
+  );
+
+  const handlePreviewKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (!activeScrNav || activeScrTotal <= 1 || !onSelectScriptureIndex) {
+        return;
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown' || e.key === 'PageDown') {
+        e.preventDefault();
+        stepScripture(1);
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp' || e.key === 'PageUp') {
+        e.preventDefault();
+        stepScripture(-1);
+      }
+    },
+    [activeScrNav, activeScrTotal, onSelectScriptureIndex, stepScripture]
+  );
+
+  useEffect(() => {
+    if (!scrShowStrip || !scrListRef.current) return;
+    const el = scrListRef.current.querySelector(
+      `[data-scr-idx="${activeScrIndex}"]`
+    );
+    if (el instanceof HTMLElement) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [scrShowStrip, activeScrIndex]);
+
+  useEffect(() => {
+    if (!scrPlaying || !activeScrNav || activeScrTotal <= 1 || !onSelectScriptureIndex) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      const next = (activeScrIndex + 1) % activeScrTotal;
+      onSelectScriptureIndex(next);
+    }, Math.max(2000, scrIntervalSec * 1000));
+    return () => window.clearInterval(timer);
+  }, [scrPlaying, scrIntervalSec, activeScrIndex, activeScrTotal, activeScrNav, onSelectScriptureIndex]);
+
+  const renderScriptureScroller = () => {
+    if (!activeScrNav) return null;
+    const isBible = activeScrNav.mode === 'bible';
+    const meta = activeScrNav.bibleMeta;
+    const canClear = isPreviewScrActive
+      ? Boolean(onClearPreviewScripture)
+      : Boolean(onClearLiveScripture);
+    const hasPendingPush = Boolean(previewScripture && onPushScriptureLive);
+
+    return (
+      <div className="relative mt-1.5 w-full shrink-0 rounded-lg border border-[#2C333F] bg-[#13161B]/95 px-2 py-1.5 shadow-lg">
+        {scrShowStrip && activeScrTotal > 0 && (
+          <div
+            ref={scrListRef}
+            className="absolute bottom-full left-0 right-0 z-30 mb-1.5 max-h-[240px] overflow-y-auto rounded-lg border border-[#3B82F6]/40 bg-[#0D1015]/98 p-1.5 shadow-2xl backdrop-blur-md"
+          >
+            <div className="mb-1 flex items-center justify-between px-1.5 text-[10px] text-[#94A3B8]">
+              <span className="font-semibold text-[#E2E8F0]">
+                {isBible ? 'Versets du chapitre' : 'Strophes du cantique'} ({activeScrTotal})
+              </span>
+              <button
+                type="button"
+                onClick={() => setScrShowStrip(false)}
+                className="rounded p-0.5 text-[#94A3B8] hover:bg-white/10 hover:text-white"
+                aria-label="Fermer la liste"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="flex flex-col gap-1">
+              {activeScrItems.map((item, idx) => {
+                const active = idx === activeScrIndex;
+                return (
+                  <button
+                    key={`${item.label}-${idx}`}
+                    data-scr-idx={idx}
+                    type="button"
+                    onClick={() => onSelectScriptureIndex?.(idx)}
+                    className={`w-full rounded-md border px-2 py-1.5 text-left text-[11px] transition-colors ${
+                      active
+                        ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                        : 'border-transparent bg-[#151921] text-[#CBD5E1] hover:border-[#2C333F] hover:bg-[#1B2029]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[10px]">
+                      <span
+                        className={`font-semibold truncate ${
+                          active ? 'text-[#93C5FD]' : 'text-[#60A5FA]'
+                        }`}
+                      >
+                        {isBible ? item.label : item.subtitle || `#${idx + 1}`}
+                      </span>
+                      <span className="font-mono text-[9px] text-[#64748B] shrink-0">
+                        {idx + 1}/{activeScrTotal}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-[#E2E8F0]/90">
+                      {item.body}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-[#CBD5E1]">
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                isPreviewScrActive ? 'bg-amber-400' : 'bg-[#22C55E]'
+              }`}
+              title={isPreviewScrActive ? 'Aperçu' : 'En direct'}
+            />
+            {isBible ? (
+              <BookOpen className="h-3.5 w-3.5 shrink-0 text-[#60A5FA]" />
+            ) : (
+              <Music className="h-3.5 w-3.5 shrink-0 text-[#C084FC]" />
+            )}
+            <button
+              type="button"
+              onClick={() => onOpenBibleModal?.()}
+              className="truncate font-semibold text-white hover:text-[#93C5FD]"
+              title="Ouvrir la Bible / les Cantiques"
+            >
+              {activeScrNav.title}
+            </button>
+            {activeScrTotal > 0 && (
+              <span className="shrink-0 rounded bg-[#0D0F12] px-1.5 py-0.5 font-mono text-[10px] text-[#94A3B8]">
+                {activeScrIndex + 1}/{activeScrTotal}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1 shrink-0">
+            {isBible && meta && onChangeScriptureChapter && (
+              <>
+                <button
+                  type="button"
+                  disabled={meta.chapter <= 1}
+                  onClick={() => onChangeScriptureChapter(-1)}
+                  className="h-7 rounded border border-[#2C333F] bg-[#0D0F12] px-1.5 text-[10px] text-[#CBD5E1] hover:bg-[#1E242E] disabled:opacity-35"
+                  title="Chapitre précédent"
+                >
+                  « Ch.
+                </button>
+                <button
+                  type="button"
+                  disabled={meta.chapter >= meta.totalChapters}
+                  onClick={() => onChangeScriptureChapter(1)}
+                  className="h-7 rounded border border-[#2C333F] bg-[#0D0F12] px-1.5 text-[10px] text-[#CBD5E1] hover:bg-[#1E242E] disabled:opacity-35"
+                  title="Chapitre suivant"
+                >
+                  Ch. »
+                </button>
+              </>
+            )}
+
+            {!isBible && hymns && hymns.length > 1 && onSelectHymnById && (
+              <select
+                value={activeScrNav.hymnId || ''}
+                onChange={(e) => {
+                  if (e.target.value) onSelectHymnById(e.target.value);
+                }}
+                className="h-7 max-w-[140px] rounded border border-[#2C333F] bg-[#0D0F12] px-1 text-[10px] text-[#CBD5E1] outline-none"
+                title="Changer de cantique directement"
+                aria-label="Choisir un cantique"
+              >
+                {hymns.map((h) => (
+                  <option key={h.id} value={h.id}>
+                    #{h.number} {h.title}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {activeScrTotal > 1 && onSelectScriptureIndex && (
+              <>
+                <button
+                  type="button"
+                  disabled={activeScrIndex <= 0}
+                  onClick={() => stepScripture(-1)}
+                  className="flex h-7 w-7 items-center justify-center rounded border border-[#2C333F] bg-[#1A1E24] text-[#E2E8F0] hover:bg-[#232830] disabled:opacity-35"
+                  title={isBible ? 'Verset précédent (←)' : 'Strophe précédente (←)'}
+                  aria-label="Précédent"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScrPlaying((p) => !p)}
+                  className={`flex h-7 items-center gap-1 rounded border px-2 text-[10px] font-semibold ${
+                    scrPlaying
+                      ? 'border-[#22C55E] bg-[#22C55E]/20 text-[#86EFAC]'
+                      : 'border-[#2C333F] bg-[#1A1E24] text-[#E2E8F0] hover:bg-[#232830]'
+                  }`}
+                  title="Faire défiler automatiquement depuis l’aperçu"
+                >
+                  {scrPlaying ? (
+                    <Pause className="h-3 w-3" />
+                  ) : (
+                    <Play className="h-3 w-3" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {scrPlaying ? 'Pause' : 'Défiler'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={activeScrIndex >= activeScrTotal - 1}
+                  onClick={() => stepScripture(1)}
+                  className="flex h-7 w-7 items-center justify-center rounded border border-[#2C333F] bg-[#1A1E24] text-[#E2E8F0] hover:bg-[#232830] disabled:opacity-35"
+                  title={isBible ? 'Verset suivant (→)' : 'Strophe suivante (→)'}
+                  aria-label="Suivant"
+                >
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+                <select
+                  value={scrIntervalSec}
+                  onChange={(e) => setScrIntervalSec(Number(e.target.value))}
+                  className="hidden sm:block h-7 rounded border border-[#2C333F] bg-[#0D0F12] px-1 text-[10px] text-[#CBD5E1] outline-none"
+                  title="Intervalle de défilement automatique"
+                  aria-label="Intervalle de défilement"
+                >
+                  <option value={4}>4 s</option>
+                  <option value={6}>6 s</option>
+                  <option value={10}>10 s</option>
+                  <option value={15}>15 s</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setScrShowStrip((v) => !v)}
+                  className={`h-7 rounded border px-2 text-[10px] font-medium ${
+                    scrShowStrip
+                      ? 'border-[#3B82F6] bg-[#3B82F6]/25 text-white'
+                      : 'border-[#2C333F] bg-[#1A1E24] text-[#CBD5E1] hover:text-white'
+                  }`}
+                >
+                  {isBible ? 'Versets' : 'Strophes'}
+                </button>
+              </>
+            )}
+
+            {hasPendingPush && (
+              <button
+                type="button"
+                onClick={onPushScriptureLive}
+                className="h-7 rounded border border-[#22C55E]/60 bg-[#16A34A]/25 px-2 text-[10px] font-semibold text-[#86EFAC] hover:bg-[#16A34A]/40"
+                title="Envoyer directement ce texte à l’antenne"
+              >
+                Direct
+              </button>
+            )}
+
+            {canClear && (
+              <button
+                type="button"
+                onClick={() => {
+                  setScrPlaying(false);
+                  setScrShowStrip(false);
+                  if (isPreviewScrActive) {
+                    onClearPreviewScripture?.();
+                  } else {
+                    onClearLiveScripture?.();
+                  }
+                }}
+                className="flex h-7 w-7 items-center justify-center rounded border border-[#2C333F] bg-[#1A1E24] text-[#94A3B8] hover:border-[#E53935]/50 hover:text-[#FCA5A5]"
+                title={isPreviewScrActive ? 'Retirer de l’aperçu' : 'Retirer du direct'}
+                aria-label="Retirer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   const hitTestHandle = (
     sel: SceneSource,
     pt: { x: number; y: number },
@@ -794,7 +1145,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           >
             {/* PREVIEW (APERÇU) — Interactive editor */}
             <div
-              className={`relative flex min-h-0 min-w-0 flex-col items-center justify-center ${
+              tabIndex={0}
+              onKeyDown={handlePreviewKeyDown}
+              onWheel={handlePreviewWheel}
+              className={`relative flex min-h-0 min-w-0 flex-col items-center justify-center outline-none ${
                 studioLayout === 'stacked'
                   ? 'w-full flex-1'
                   : isPortrait
@@ -804,7 +1158,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                       : 'h-full flex-1 max-w-[1120px]'
               }`}
             >
-              <div className="mb-1 flex w-full items-center justify-between gap-2 px-0.5 text-[10px] sm:text-[11px]">
+              <div className="mb-1 flex w-full shrink-0 items-center justify-between gap-2 px-0.5 text-[10px] sm:text-[11px]">
                 <span className="flex items-center gap-1 truncate font-medium text-[#4ADE80]">
                   {previewScene.locked && (
                     <Lock className="h-3 w-3 shrink-0 text-amber-400" />
@@ -832,52 +1186,80 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   </span>
                 </div>
               </div>
-              <div
-                className={`relative overflow-hidden rounded-md border-2 bg-black shadow-xl ${
-                  cropMode ? 'border-[#10B981]' : 'border-[#16A34A]/70'
-                } ${aspectClass} ${
-                  studioLayout === 'stacked'
-                    ? 'h-[calc(100%-20px)] max-w-full'
-                    : 'max-h-[calc(100%-20px)] max-w-full'
-                }`}
-              >
-                <canvas
-                  ref={previewCanvasRef}
-                  onPointerDown={(e) => handlePointerDown(e, previewScene)}
-                  onPointerMove={handlePointerMove}
-                  onPointerUp={handlePointerUp}
-                  onPointerCancel={handlePointerUp}
-                  onContextMenu={(e) => handleCanvasContextMenu(e, previewScene)}
-                  onDoubleClick={() => {
-                    if (selectedSourceObj?.locked) {
-                      onUpdateSource(selectedSourceObj.id, { locked: false });
-                    }
-                  }}
-                  style={{ cursor: hoverCursor }}
-                  className="h-full w-full touch-none object-contain"
-                />
-                {dragSizeInfo && (
-                  <div className="pointer-events-none absolute left-1/2 top-2 -translate-x-1/2 rounded bg-black/80 px-2 py-0.5 font-mono text-[10px] tabular-nums text-white shadow border border-white/15">
-                    {dragSizeInfo.wPx}×{dragSizeInfo.hPx} px ({dragSizeInfo.wPct}% × {dragSizeInfo.hPct}%)
-                  </div>
-                )}
-                {selectedSourceObj?.locked && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onUpdateSource(selectedSourceObj.id, { locked: false })
-                    }
-                    className="absolute bottom-2 right-2 flex items-center gap-1 rounded-md border border-amber-400/60 bg-black/80 px-2.5 py-1 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/20"
-                  >
-                    <Unlock className="h-3 w-3" />
-                    <span>Déverrouiller</span>
-                  </button>
-                )}
-                {settings.performanceLimits?.pausePreviewRender && (
-                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/65 text-xs font-medium text-[#CBD5E1]">
-                    Rendu aperçu en pause (Mode Éco)
-                  </div>
-                )}
+              <div className="flex min-h-0 w-full flex-1 items-center justify-center">
+                <div
+                  className={`relative overflow-hidden rounded-md border-2 bg-black shadow-xl ${
+                    cropMode ? 'border-[#10B981]' : 'border-[#16A34A]/70'
+                  } ${aspectClass} max-h-full max-w-full`}
+                >
+                  <canvas
+                    ref={previewCanvasRef}
+                    onPointerDown={(e) => handlePointerDown(e, previewScene)}
+                    onPointerMove={handlePointerMove}
+                    onPointerUp={handlePointerUp}
+                    onPointerCancel={handlePointerUp}
+                    onContextMenu={(e) => handleCanvasContextMenu(e, previewScene)}
+                    onDoubleClick={() => {
+                      if (selectedSourceObj?.locked) {
+                        onUpdateSource(selectedSourceObj.id, { locked: false });
+                      }
+                    }}
+                    style={{ cursor: hoverCursor }}
+                    className="h-full w-full touch-none object-contain"
+                  />
+                  {activeScrNav && activeScrTotal > 1 && onSelectScriptureIndex && (
+                    <div
+                      onPointerDown={(e) => e.stopPropagation()}
+                      className="absolute bottom-2 left-1/2 z-10 flex -translate-x-1/2 items-center gap-1 rounded-full border border-white/20 bg-black/75 px-1.5 py-0.5 text-[10px] text-white shadow-lg backdrop-blur-sm"
+                    >
+                      <button
+                        type="button"
+                        disabled={activeScrIndex <= 0}
+                        onClick={() => stepScripture(-1)}
+                        className="flex h-6 w-6 items-center justify-center rounded-full hover:bg-white/15 disabled:opacity-35"
+                        aria-label="Verset ou strophe précédent"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                      </button>
+                      <span className="max-w-[140px] truncate px-1 font-mono text-[10px] text-[#E2E8F0]">
+                        {activeScrNav.mode === 'bible'
+                          ? activeScrItems[activeScrIndex]?.label || activeScrNav.title
+                          : activeScrItems[activeScrIndex]?.subtitle || `${activeScrIndex + 1}/${activeScrTotal}`}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={activeScrIndex >= activeScrTotal - 1}
+                        onClick={() => stepScripture(1)}
+                        className="flex h-6 w-6 items-center justify-center rounded-full hover:bg-white/15 disabled:opacity-35"
+                        aria-label="Verset ou strophe suivant"
+                      >
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+                  {dragSizeInfo && (
+                    <div className="pointer-events-none absolute left-1/2 top-2 -translate-x-1/2 rounded bg-black/80 px-2 py-0.5 font-mono text-[10px] tabular-nums text-white shadow border border-white/15">
+                      {dragSizeInfo.wPx}×{dragSizeInfo.hPx} px ({dragSizeInfo.wPct}% × {dragSizeInfo.hPct}%)
+                    </div>
+                  )}
+                  {selectedSourceObj?.locked && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateSource(selectedSourceObj.id, { locked: false })
+                      }
+                      className="absolute bottom-2 right-2 flex items-center gap-1 rounded-md border border-amber-400/60 bg-black/80 px-2.5 py-1 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/20"
+                    >
+                      <Unlock className="h-3 w-3" />
+                      <span>Déverrouiller</span>
+                    </button>
+                  )}
+                  {settings.performanceLimits?.pausePreviewRender && (
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/65 text-xs font-medium text-[#CBD5E1]">
+                      Rendu aperçu en pause (Mode Éco)
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* PowerPoint / Slides direct presenter controls under Aperçu */}
@@ -1020,6 +1402,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   )}
                 </div>
               )}
+
+              {/* Direct Bible Verse / Hymn Strophe Scroller right beneath Preview */}
+              {renderScriptureScroller()}
             </div>
 
             {/* Central Switcher Column (Desktop side-by-side only) */}
@@ -1329,11 +1714,14 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       ) : (
         /* Single Monitor Standard Mode */
         <div
-          className={`relative flex h-full w-full flex-col items-center justify-center ${
+          tabIndex={0}
+          onKeyDown={handlePreviewKeyDown}
+          onWheel={handlePreviewWheel}
+          className={`relative flex h-full w-full flex-col items-center justify-center outline-none ${
             isPortrait ? 'max-w-[540px]' : 'max-w-[1680px]'
           }`}
         >
-          <div className="mb-1.5 flex w-full items-center justify-between px-0.5 text-[11px]">
+          <div className="mb-1.5 flex w-full shrink-0 items-center justify-between px-0.5 text-[11px]">
             <span
               className={`font-medium ${isLive ? 'text-[#F87171]' : 'text-[#CBD5E1]'}`}
             >
@@ -1343,22 +1731,21 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               {dims.width}×{dims.height} · {settings.fps} IPS
             </span>
           </div>
-          <div
-            className={`relative overflow-hidden rounded-md border-2 bg-black shadow-2xl ${aspectClass} ${
-              isLive ? 'border-[#E53935]' : 'border-[#2E3643]'
-            }`}
-            style={{
-              maxHeight: 'calc(100% - 24px)',
-              maxWidth: '100%',
-            }}
-          >
-            <canvas
-              ref={programCanvasRef}
-              className="h-full w-full object-contain"
-            />
+          <div className="flex min-h-0 w-full flex-1 items-center justify-center">
+            <div
+              className={`relative overflow-hidden rounded-md border-2 bg-black shadow-2xl ${aspectClass} max-h-full max-w-full ${
+                isLive ? 'border-[#E53935]' : 'border-[#2E3643]'
+              }`}
+            >
+              <canvas
+                ref={programCanvasRef}
+                className="h-full w-full object-contain"
+              />
+            </div>
           </div>
-          {hasPendingPreview && (
-            <div className="mt-1.5 text-[11px] font-medium text-amber-300">
+          {renderScriptureScroller()}
+          {hasPendingPreview && !activeScrNav && (
+            <div className="mt-1.5 shrink-0 text-[11px] font-medium text-amber-300">
               Aperçu modifié en attente · Appuyez sur Transition pour valider vers Programme
             </div>
           )}

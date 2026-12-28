@@ -341,6 +341,21 @@ export class StudioAudioEngine {
     return this.masterDest ? this.masterDest.stream : null;
   }
 
+  public async setOutputDevice(deviceId: string): Promise<boolean> {
+    const ctx = this.ensureContext() as AudioContext & {
+      setSinkId?: (id: string) => Promise<void>;
+    };
+    if (typeof ctx.setSinkId !== 'function') {
+      return false;
+    }
+    try {
+      await ctx.setSinkId(deviceId || '');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   public sampleMeter(id: AudioChannelId): AudioMeterSnapshot {
     const nodes = this.channels.get(id);
     const config = this.channelConfigs.get(id);

@@ -256,6 +256,37 @@ async function startServer() {
     }
   >();
 
+  app.get('/api/bible/full/:translation', async (req, res) => {
+    const rawTranslation = String(req.params.translation || 'ls1910')
+      .trim()
+      .toLowerCase();
+    const translation = /^[a-z0-9_-]{2,24}$/.test(rawTranslation)
+      ? rawTranslation
+      : 'ls1910';
+    try {
+      const upstreamUrl = `https://api.getbible.net/v2/${encodeURIComponent(translation)}.json`;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 30000);
+      const upstream = await fetch(upstreamUrl, {
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+      clearTimeout(timeout);
+      if (!upstream.ok) {
+        res.status(404).json({ error: 'Version biblique complète introuvable.' });
+        return;
+      }
+      const text = await upstream.text();
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.send(text);
+    } catch {
+      res.status(502).json({
+        error: 'Impossible de télécharger cette version biblique (vérifiez votre connexion).',
+      });
+    }
+  });
+
   app.get('/api/bible/:book/:chapter', async (req, res) => {
     const book = Number.parseInt(String(req.params.book || ''), 10);
     const chapter = Number.parseInt(String(req.params.chapter || ''), 10);
@@ -2162,6 +2193,15 @@ async function startServer() {
         );
         if (relevantHistory.length > 0) {
           sendJson(ws, { type: 'intercom:history', messages: relevantHistory });
+        }
+        const inviteToken = sanitizeText(msg.inviteToken, 32);
+        if (peerRole === 'camera' && inviteToken) {
+          sendJson(room.hostWs, {
+            type: 'camera:slot-used',
+            inviteToken,
+            guestId: guest.id,
+            name: guest.name,
+          });
         }
         sendJson(room.hostWs, {
           type: 'guest:joined',

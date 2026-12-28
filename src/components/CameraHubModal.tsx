@@ -27,10 +27,13 @@ import { DuplexGuestInfo, IntercomMessage } from '../types/studio';
 
 interface CameraHubModalProps {
   roomId: string;
+  inviteToken?: string;
+  slotRotatedAt?: number;
   status: 'connecting' | 'connected' | 'offline';
   cameras: DuplexGuestInfo[];
   intercomMessages: IntercomMessage[];
   onRegenerateRoom: () => void;
+  onRotateInviteToken?: () => void;
   onSetCameraLive: (cam: DuplexGuestInfo) => void;
   onAddCameraToScene: (cam: DuplexGuestInfo) => void;
   onMuteCamera: (camId: string, muted: boolean) => void;
@@ -137,10 +140,13 @@ const QUICK_CUES = [
 
 export const CameraHubModal: React.FC<CameraHubModalProps> = ({
   roomId,
+  inviteToken,
+  slotRotatedAt,
   status,
   cameras,
   intercomMessages,
   onRegenerateRoom,
+  onRotateInviteToken,
   onSetCameraLive,
   onAddCameraToScene,
   onMuteCamera,
@@ -152,7 +158,9 @@ export const CameraHubModal: React.FC<CameraHubModalProps> = ({
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [lanUrls, setLanUrls] = useState<string[]>([]);
-  const [useLanUrl, setUseLanUrl] = useState(false);
+  const [useLanUrl, setUseLanUrl] = useState(
+    () => typeof navigator !== 'undefined' && navigator.onLine === false
+  );
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [chatTargetId, setChatTargetId] = useState<string>('all');
   const [chatDraft, setChatDraft] = useState('');
@@ -188,6 +196,15 @@ export const CameraHubModal: React.FC<CameraHubModalProps> = ({
         const port = data.port || 3000;
         const urls = data.lanIps.map((ip) => `http://${ip}:${port}`);
         setLanUrls(urls);
+        // Automatically prefer local LAN URL when offline or running locally
+        if (
+          (typeof navigator !== 'undefined' && !navigator.onLine) ||
+          /^(localhost|127\.0\.0\.1|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(
+            window.location.hostname
+          )
+        ) {
+          setUseLanUrl(true);
+        }
       })
       .catch(() => {});
     return () => {
@@ -196,7 +213,7 @@ export const CameraHubModal: React.FC<CameraHubModalProps> = ({
   }, []);
 
   const selectedOrigin = useLanUrl && lanUrls[0] ? lanUrls[0] : undefined;
-  const camUrl = buildPhoneCamUrl(roomId, selectedOrigin);
+  const camUrl = buildPhoneCamUrl(roomId, selectedOrigin, inviteToken);
 
   useEffect(() => {
     let active = true;
@@ -320,8 +337,16 @@ export const CameraHubModal: React.FC<CameraHubModalProps> = ({
                 </span>
               </div>
               <p className="text-xs leading-relaxed text-[#94A3B8]">
-                Scannez le QR code avec le téléphone. Sur le même Wi-Fi / LAN, la vidéo passe directement sans latence.
+                Fonctionne <strong>même sans Internet</strong> sur le même Wi-Fi / point d’accès local. Dès qu’un téléphone utilise ce lien, un <strong>nouveau lien unique</strong> est généré automatiquement pour la caméra suivante (sans déconnecter les précédentes).
               </p>
+              {slotRotatedAt && nowMs - slotRotatedAt < 12000 && (
+                <div className="inline-flex items-center gap-1.5 rounded-md border border-[#22C55E]/40 bg-[#0F2417] px-2.5 py-1 text-[11px] font-medium text-[#86EFAC]">
+                  <Check className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    Lien précédent utilisé — nouveau QR prêt pour un autre téléphone !
+                  </span>
+                </div>
+              )}
 
               {lanUrls.length > 0 && (
                 <div className="flex items-center gap-1.5">
@@ -373,9 +398,9 @@ export const CameraHubModal: React.FC<CameraHubModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={onRegenerateRoom}
+                    onClick={onRotateInviteToken || onRegenerateRoom}
                     className="flex h-[36px] w-[36px] items-center justify-center rounded-lg border border-[#2C333F] bg-[#13161B] text-[#94A3B8] hover:text-white"
-                    title="Générer un nouveau lien"
+                    title="Générer un nouveau lien pour un autre téléphone"
                     aria-label="Générer un nouveau lien"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />

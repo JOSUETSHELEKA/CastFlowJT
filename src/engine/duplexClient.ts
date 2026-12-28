@@ -126,6 +126,24 @@ export const RTC_CONFIG: RTCConfiguration = {
 };
 
 /**
+ * Returns an offline-friendly WebRTC configuration (host LAN candidates only,
+ * zero wait on unreachable STUN/TURN servers) when no internet connection is active.
+ */
+export function getRtcConfig(): RTCConfiguration {
+  const isOffline =
+    typeof navigator !== 'undefined' && navigator.onLine === false;
+  if (isOffline) {
+    return {
+      iceServers: [],
+      iceCandidatePoolSize: 2,
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+    };
+  }
+  return RTC_CONFIG;
+}
+
+/**
  * Minimizes receive jitter buffer delay so remote camera video stays synchronized
  * with minimal lag on both LAN and WAN connections.
  */
@@ -436,13 +454,26 @@ export function buildDuplexInviteUrl(roomId: string): string {
   return url.toString();
 }
 
-export function buildPhoneCamUrl(roomId: string, baseOrigin?: string): string {
+export function buildPhoneCamUrl(
+  roomId: string,
+  baseOrigin?: string,
+  inviteToken?: string
+): string {
   const url = new URL(baseOrigin || window.location.origin);
   url.pathname = '/';
   url.search = '';
   url.hash = '';
   url.searchParams.set('cam', roomId);
+  if (inviteToken) {
+    url.searchParams.set('slot', inviteToken);
+  }
   return url.toString();
+}
+
+export function generateInviteToken(): string {
+  const bytes = new Uint8Array(4);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 export function generateClientRoomId(): string {
@@ -458,6 +489,7 @@ interface HostCallbacks {
   onGuestStreamRemoved: (guestId: string) => void;
   onIntercomMessage?: (msg: IntercomMessage) => void;
   onIntercomHistory?: (msgs: IntercomMessage[]) => void;
+  onCameraSlotUsed?: (inviteToken: string, guestId: string, name: string) => void;
   onError: (msg: string) => void;
 }
 
@@ -605,7 +637,7 @@ export class DuplexHostController {
     const mergedStream = new MediaStream();
     this.guestStreams.set(guestId, mergedStream);
 
-    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const pc = new RTCPeerConnection(getRtcConfig());
 
     // Send studio return feed (video + audio) only to duplex guests, not upstream-only phone cameras
     if (role !== 'camera' && this.returnStream) {
@@ -780,6 +812,14 @@ export class DuplexHostController {
 
     if (type === 'intercom:history' && Array.isArray(msg.messages)) {
       this.cb.onIntercomHistory?.(msg.messages as IntercomMessage[]);
+      return;
+    }
+
+    if (type === 'camera:slot-used') {
+      const slot = String(msg.inviteToken || '');
+      const guestId = String(msg.guestId || '');
+      const name = String(msg.name || 'Caméra mobile');
+      this.cb.onCameraSlotUsed?.(slot, guestId, name);
       return;
     }
 

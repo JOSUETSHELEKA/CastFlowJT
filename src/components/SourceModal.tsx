@@ -33,8 +33,11 @@ import {
   registerPresentationMedia,
 } from '../utils/mediaStore';
 import {
+  getVideoDeviceCategoryLabel,
   listMediaDevices,
   MediaDeviceOption,
+  startCameraStream,
+  stopStream,
 } from '../engine/mediaManager';
 import { parseStreamLink } from '../utils/streamLinks';
 import {
@@ -210,6 +213,22 @@ export const SourceModal: React.FC<SourceModalProps> = ({
     initialSource?.cameraRotation ?? 0
   );
   const [refreshingCams, setRefreshingCams] = useState(false);
+  const [captureDeviceAudio, setCaptureDeviceAudio] = useState(
+    Boolean(initialSource?.captureDeviceAudio)
+  );
+  const [camPreviewErr, setCamPreviewErr] = useState<string | null>(null);
+  const [camPreviewActive, setCamPreviewActive] = useState(false);
+  const camPreviewVideoRef = React.useRef<HTMLVideoElement | null>(null);
+  const camPreviewStreamRef = React.useRef<MediaStream | null>(null);
+
+  const stopCamPreview = React.useCallback(() => {
+    stopStream(camPreviewStreamRef.current);
+    camPreviewStreamRef.current = null;
+    if (camPreviewVideoRef.current) {
+      camPreviewVideoRef.current.srcObject = null;
+    }
+    setCamPreviewActive(false);
+  }, []);
 
   const loadCameraDevices = React.useCallback(async () => {
     setRefreshingCams(true);
@@ -222,10 +241,46 @@ export const SourceModal: React.FC<SourceModalProps> = ({
   }, []);
 
   React.useEffect(() => {
-    if (type === 'camera') {
-      void loadCameraDevices();
+    if (type !== 'camera') {
+      stopCamPreview();
+      return;
     }
-  }, [type, loadCameraDevices]);
+    void loadCameraDevices();
+    const md = navigator.mediaDevices;
+    if (!md?.addEventListener) return;
+    const onChange = () => void loadCameraDevices();
+    md.addEventListener('devicechange', onChange);
+    return () => {
+      md.removeEventListener('devicechange', onChange);
+    };
+  }, [type, loadCameraDevices, stopCamPreview]);
+
+  React.useEffect(() => () => stopCamPreview(), [stopCamPreview]);
+
+  const handleTestCameraPreview = async () => {
+    setCamPreviewErr(null);
+    stopCamPreview();
+    try {
+      const s = await startCameraStream(
+        facingMode,
+        cameraResolution || '720p',
+        deviceId || undefined,
+        { captureAudio: false }
+      );
+      camPreviewStreamRef.current = s;
+      if (camPreviewVideoRef.current) {
+        camPreviewVideoRef.current.srcObject = s;
+        await camPreviewVideoRef.current.play().catch(() => {});
+      }
+      setCamPreviewActive(true);
+    } catch (err) {
+      setCamPreviewErr(
+        err instanceof Error
+          ? err.message
+          : 'Impossible d’ouvrir ce périphérique. Vérifiez qu’il est libre et actif.'
+      );
+    }
+  };
   const [text, setText] = useState(
     initialSource?.text || 'Session en direct'
   );
@@ -510,6 +565,7 @@ export const SourceModal: React.FC<SourceModalProps> = ({
       borderColor,
       facingMode,
       deviceId: type === 'camera' && deviceId ? deviceId : undefined,
+      captureDeviceAudio: type === 'camera' ? captureDeviceAudio : undefined,
       cameraResolution:
         type === 'camera' && cameraResolution ? cameraResolution : undefined,
       cameraBrightness: type === 'camera' ? cameraBrightness : undefined,
@@ -748,16 +804,66 @@ export const SourceModal: React.FC<SourceModalProps> = ({
                 </div>
                 <select
                   value={deviceId}
-                  onChange={(e) => setDeviceId(e.target.value)}
+                  onChange={(e) => {
+                    setDeviceId(e.target.value);
+                    stopCamPreview();
+                    setCamPreviewErr(null);
+                  }}
                   className="w-full min-h-[38px] rounded-lg border border-[#2C333F] bg-[#0D0F12] px-2.5 text-xs text-white outline-none focus:border-[#3B82F6]"
                 >
                   <option value="">Caméra principale (automatique)</option>
                   {cameraDevices.map((cam, idx) => (
                     <option key={cam.deviceId || idx} value={cam.deviceId}>
+                      {cam.category && cam.category !== 'camera'
+                        ? `[${getVideoDeviceCategoryLabel(cam.category)}] `
+                        : ''}
                       {cam.label}
                     </option>
                   ))}
                 </select>
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[#CBD5E1]">
+                    <input
+                      type="checkbox"
+                      checked={captureDeviceAudio}
+                      onChange={(e) => setCaptureDeviceAudio(e.target.checked)}
+                      className="accent-[#3B82F6]"
+                    />
+                    <span>Capturer aussi l’audio (carte HDMI / USB)</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      camPreviewActive
+                        ? stopCamPreview()
+                        : void handleTestCameraPreview()
+                    }
+                    className="rounded-md border border-[#3B82F6]/50 bg-[#3B82F6]/15 px-2.5 py-1 text-[11px] font-medium text-[#93C5FD] hover:bg-[#3B82F6]/25"
+                  >
+                    {camPreviewActive ? 'Arrêter le test' : 'Tester l’aperçu'}
+                  </button>
+                </div>
+                {camPreviewActive && (
+                  <div className="mt-2 overflow-hidden rounded-lg border border-[#22C55E]/40 bg-black aspect-video max-h-40 w-full">
+                    <video
+                      ref={camPreviewVideoRef}
+                      muted
+                      playsInline
+                      autoPlay
+                      className="h-full w-full object-contain"
+                    />
+                  </div>
+                )}
+                {camPreviewErr && (
+                  <p className="mt-1.5 text-[11px] text-[#FCA5A5]">
+                    {camPreviewErr}
+                  </p>
+                )}
+                <p className="mt-1.5 text-[10px] leading-relaxed text-[#64748B]">
+                  Pour <strong>Iriun Webcam</strong>, <strong>DroidCam</strong> ou{' '}
+                  <strong>OBS Virtual Camera</strong> : ouvrez d’abord le logiciel, puis cliquez sur{' '}
+                  <strong>Rafraîchir</strong>.
+                </p>
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

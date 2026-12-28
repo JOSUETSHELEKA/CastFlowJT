@@ -29,10 +29,38 @@ export function detectCapabilities(): CaptureCapabilities {
   };
 }
 
+export type VideoDeviceCategory = 'virtual' | 'captureCard' | 'camera';
+
+export function classifyVideoDevice(label: string): VideoDeviceCategory {
+  const low = (label || '').toLowerCase();
+  if (
+    /iriun|droidcam|obs virtual|virtual cam|manycam|snap camera|camo|ndi virtual|xsplit|vcam|epoccam|ivcam|mmhmm|splitcam/.test(
+      low
+    )
+  ) {
+    return 'virtual';
+  }
+  if (
+    /capture|elgato|cam link|camlink|avermedia|magewell|blackmagic|decklink|hdmi|usb video|usb3\.0|usb 3|game capture|uvc|video grabber|ezcap|mirabox/.test(
+      low
+    )
+  ) {
+    return 'captureCard';
+  }
+  return 'camera';
+}
+
+export function getVideoDeviceCategoryLabel(cat: VideoDeviceCategory): string {
+  if (cat === 'virtual') return 'Webcam virtuelle';
+  if (cat === 'captureCard') return 'Carte de capture';
+  return 'Caméra';
+}
+
 export interface MediaDeviceOption {
   deviceId: string;
   label: string;
   kind: 'videoinput' | 'audioinput' | 'audiooutput';
+  category?: VideoDeviceCategory;
 }
 
 export interface EnumeratedMediaDevices {
@@ -58,10 +86,12 @@ export async function listMediaDevices(): Promise<EnumeratedMediaDevices> {
   devices.forEach((d) => {
     if (d.label) hasLabels = true;
     if (d.kind === 'videoinput') {
+      const label = d.label || `Caméra / Capture ${cameras.length + 1}`;
       cameras.push({
         deviceId: d.deviceId,
-        label: d.label || `Caméra / Capture ${cameras.length + 1}`,
+        label,
         kind: 'videoinput',
+        category: classifyVideoDevice(label),
       });
     } else if (d.kind === 'audioinput') {
       microphones.push({
@@ -108,7 +138,8 @@ export async function requestMediaPermissions(): Promise<void> {
 export async function startCameraStream(
   facingMode: 'user' | 'environment',
   resolution: '2160p' | '1440p' | '1080p' | '720p' | '480p',
-  deviceId?: string
+  deviceId?: string,
+  options: { captureAudio?: boolean } = {}
 ): Promise<MediaStream> {
   if (!navigator.mediaDevices?.getUserMedia) {
     throw new Error(
@@ -137,24 +168,88 @@ export async function startCameraStream(
             ? 720
             : 480;
 
-  const videoConstraints: MediaTrackConstraints = {
-    width: { ideal: targetW },
-    height: { ideal: targetH },
-    frameRate: { ideal: 30, max: 60 },
-  };
-  if (deviceId) {
-    videoConstraints.deviceId = { ideal: deviceId };
-  } else {
-    videoConstraints.facingMode = { ideal: facingMode };
+  const wantAudio = Boolean(options.captureAudio);
+
+  // Progressive attempts so virtual cameras (Iriun, DroidCam, OBS Virtual Cam)
+  // and HDMI/USB capture cards never fail due to strict resolution/fps constraints
+  const attempts: MediaStreamConstraints[] = deviceId
+    ? [
+        {
+          video: {
+            deviceId: { exact: deviceId },
+            width: { ideal: targetW },
+            height: { ideal: targetH },
+            frameRate: { ideal: 30 },
+          },
+          audio: wantAudio,
+        },
+        {
+          video: {
+            deviceId: { exact: deviceId },
+            width: { ideal: targetW },
+            height: { ideal: targetH },
+          },
+          audio: false,
+        },
+        {
+          // Crucial for Iriun Webcam, DroidCam, OBS Virtual Camera, capture cards
+          video: {
+            deviceId: { exact: deviceId },
+          },
+          audio: false,
+        },
+        {
+          video: {
+            deviceId: { ideal: deviceId },
+          },
+          audio: false,
+        },
+      ]
+    : [
+        {
+          video: {
+            facingMode: { ideal: facingMode },
+            width: { ideal: targetW },
+            height: { ideal: targetH },
+            frameRate: { ideal: 30 },
+          },
+          audio: wantAudio,
+        },
+        {
+          video: {
+            facingMode: { ideal: facingMode },
+          },
+          audio: false,
+        },
+        {
+          video: true,
+          audio: false,
+        },
+      ];
+
+  let lastErr: unknown = null;
+  for (const constraints of attempts) {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      const vt = stream.getVideoTracks()[0];
+      if (vt && 'contentHint' in vt) vt.contentHint = 'motion';
+      return stream;
+    } catch (err) {
+      lastErr = err;
+      const name = err instanceof DOMException ? err.name : '';
+      // If user explicitly refused permission, don't loop further
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        throw err;
+      }
+      // Otherwise (OverconstrainedError, NotReadableError, TypeError, etc.) try next fallback
+    }
   }
 
-  const stream = await navigator.mediaDevices.getUserMedia({
-    video: videoConstraints,
-    audio: false,
-  });
-  const vt = stream.getVideoTracks()[0];
-  if (vt && 'contentHint' in vt) vt.contentHint = 'motion';
-  return stream;
+  throw (
+    lastErr instanceof Error
+      ? lastErr
+      : new Error('Impossible d’ouvrir ce périphérique vidéo. Vérifiez qu’Iriun / la carte n’est pas utilisé par une autre application.')
+  );
 }
 
 export async function startMicrophoneStream(
@@ -164,20 +259,100 @@ export async function startMicrophoneStream(
     throw new Error('Votre navigateur ne prend pas en charge le microphone.');
   }
 
-  const audioConstraints: MediaTrackConstraints = {
-    echoCancellation: true,
-    noiseSuppression: false, // Handled by our real-time DSP filter chain!
-    autoGainControl: false,
-    sampleRate: 48000,
-  };
-  if (deviceId) {
-    audioConstraints.deviceId = { ideal: deviceId };
+  const attempts: MediaStreamConstraints[] = deviceId
+    ? [
+        {
+          audio: {
+            deviceId: { exact: deviceId },
+            echoCancellation: true,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+          video: false,
+        },
+        {
+          audio: {
+            deviceId: { exact: deviceId },
+          },
+          video: false,
+        },
+        {
+          audio: {
+            deviceId: { ideal: deviceId },
+          },
+          video: false,
+        },
+      ]
+    : [
+        {
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+          video: false,
+        },
+        {
+          audio: true,
+          video: false,
+        },
+      ];
+
+  let lastErr: unknown = null;
+  for (const constraints of attempts) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (err) {
+      lastErr = err;
+      const name = err instanceof DOMException ? err.name : '';
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        throw err;
+      }
+    }
   }
 
-  return navigator.mediaDevices.getUserMedia({
-    audio: audioConstraints,
-    video: false,
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error('Impossible d’ouvrir ce périphérique audio.');
+}
+
+/**
+ * Captures system / audio output (loopback) via DisplayMedia API.
+ * Immediately stops the temporary video track if only audio is required.
+ */
+export async function startAudioOutputCaptureStream(): Promise<MediaStream> {
+  if (!navigator.mediaDevices?.getDisplayMedia) {
+    throw new Error(
+      'La capture de la sortie audio (son système) n’est pas prise en charge par ce navigateur. Utilisez Chrome ou Edge sur ordinateur.'
+    );
+  }
+  const stream = await navigator.mediaDevices.getDisplayMedia({
+    video: true,
+    audio: {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+    },
+    systemAudio: 'include',
+  } as DisplayMediaStreamOptions);
+
+  const audioTracks = stream.getAudioTracks();
+  if (audioTracks.length === 0) {
+    stopStream(stream);
+    throw new Error(
+      'Aucun flux audio de sortie détecté. Cochez « Partager l’audio du système » ou « Partager l’audio de l’onglet » dans la fenêtre de sélection.'
+    );
+  }
+  // Keep only audio tracks so CPU/GPU isn't wasted decoding video
+  stream.getVideoTracks().forEach((vt) => {
+    try {
+      vt.stop();
+      stream.removeTrack(vt);
+    } catch {
+      // ignore
+    }
   });
+  return new MediaStream(audioTracks);
 }
 
 export interface ScreenShareOptions {

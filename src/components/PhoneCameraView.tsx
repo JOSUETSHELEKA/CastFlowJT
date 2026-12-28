@@ -24,11 +24,11 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
-  RTC_CONFIG,
   StatsPrevSample,
   VIDEO_QUALITY_PRESETS,
   applyLowLatencyReceiver,
   getDuplexWsUrl,
+  getRtcConfig,
   getVideoQualityPreset,
   preferHighQualitySdp,
   preferLowLatencyCodec,
@@ -548,7 +548,7 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
       }
 
       pendingIceRef.current = [];
-      const pc = new RTCPeerConnection(RTC_CONFIG);
+      const pc = new RTCPeerConnection(getRtcConfig());
       pcRef.current = pc;
 
       stream.getTracks().forEach((track) => pc.addTrack(track, stream));
@@ -670,11 +670,16 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
           return;
         }
         reconnectAttemptsRef.current = 0;
+        const slotParam =
+          typeof window !== 'undefined'
+            ? new URLSearchParams(window.location.search).get('slot') || ''
+            : '';
         ws.send(
           JSON.stringify({
             type: 'guest:join',
             roomId,
             guestId: camIdRef.current,
+            inviteToken: slotParam || undefined,
             role: 'camera',
             name: label,
             audioMuted,

@@ -118,6 +118,11 @@ import {
   resolveUiScale,
   saveLayoutConfig,
 } from './data/layoutConfig';
+import {
+  OfflineBibleChapter,
+  getOfflineChapter,
+  saveOfflineChapter,
+} from './data/bibleOfflineStore';
 import { Hymn, loadHymns, saveHymns } from './data/hymns';
 import {
   ASPECT_RATIO_OPTIONS,
@@ -146,12 +151,14 @@ import {
 import {
   DuplexHostController,
   generateClientRoomId,
+  generateInviteToken,
 } from './engine/duplexClient';
 import {
   EnumeratedMediaDevices,
   listMediaDevices,
   MediaDeviceOption,
   selectSupportedRecorderMime,
+  startAudioOutputCaptureStream,
   startCameraStream,
   startGameCaptureStream,
   startMicrophoneStream,
@@ -582,6 +589,12 @@ export default function App() {
   const [duplexStatus, setDuplexStatus] = useState<
     'connecting' | 'connected' | 'offline'
   >('connecting');
+  const [cameraInviteToken, setCameraInviteToken] = useState<string>(() =>
+    generateInviteToken()
+  );
+  const [cameraSlotRotatedAt, setCameraSlotRotatedAt] = useState<
+    number | undefined
+  >(undefined);
   const [duplexGuests, setDuplexGuests] = useState<DuplexGuestInfo[]>([]);
   const [sourceModalState, setSourceModalState] = useState<{
     mode: 'create' | 'edit';
@@ -602,9 +615,12 @@ export default function App() {
   const extraCameraStreamsRef = useRef<Map<string, MediaStream>>(new Map());
   const screenStreamRef = useRef<MediaStream | null>(null);
   const gameStreamRef = useRef<MediaStream | null>(null);
+  const audioOutputStreamRef = useRef<MediaStream | null>(null);
   const recordingStartAtRef = useRef<number>(0);
   const micStreamRef = useRef<MediaStream | null>(null);
   const duplexHostRef = useRef<DuplexHostController | null>(null);
+  const cameraInviteTokenRef = useRef<string>(cameraInviteToken);
+  cameraInviteTokenRef.current = cameraInviteToken;
   const streamHlsRef = useRef<Map<string, Hls>>(new Map());
   const lastCameraTallyRef = useRef<Map<string, TallyState>>(new Map());
 
@@ -1462,6 +1478,8 @@ export default function App() {
     const localVideos = mediaRef.current.localVideos;
     return () => {
       stopStream(cameraStreamRef.current);
+      stopStream(audioOutputStreamRef.current);
+      audioOutputStreamRef.current = null;
       for (const s of extraCamStreams.values()) {
         stopStream(s);
       }
@@ -1605,6 +1623,18 @@ export default function App() {
         mediaRef.current.guestZooms?.delete(guestId);
         audioEngineRef.current?.detachGuestStream(guestId);
       },
+      onCameraSlotUsed: (usedToken, _guestId, camName) => {
+        if (!usedToken || usedToken === cameraInviteTokenRef.current) {
+          const fresh = generateInviteToken();
+          cameraInviteTokenRef.current = fresh;
+          setCameraInviteToken(fresh);
+          setCameraSlotRotatedAt(Date.now());
+          showToast(
+            `${camName} connecté ! Nouveau lien généré pour un autre téléphone.`,
+            'success'
+          );
+        }
+      },
       onError: (msg) => showToast(msg, 'error'),
     });
     duplexHostRef.current = ctrl;
@@ -1620,6 +1650,159 @@ export default function App() {
     duplexHostRef.current?.setReturnStream(getDuplexReturnStream());
   }, [cameraActive, micActive, getDuplexReturnStream]);
 
+  // Apply persisted monitoring audio output device if supported by the browser
+  useEffect(() => {
+    if (settings.monitoringOutputDeviceId) {
+      void audioEngineRef.current?.setOutputDevice(
+        settings.monitoringOutputDeviceId
+      );
+    }
+  }, [settings.monitoringOutputDeviceId]);
+
+  const handleRotateCameraInviteToken = useCallback(() => {
+    const fresh = generateInviteToken();
+    cameraInviteTokenRef.current = fresh;
+    setCameraInviteToken(fresh);
+    setCameraSlotRotatedAt(Date.now());
+    showToast('Nouveau lien caméra prêt pour un autre téléphone', 'info');
+  }, [showToast]);
+
+  const handleSelectScriptureIndex = useCallback(
+    (nextIndex: number) => {
+      const applyAt = (
+        prev: ScriptureOverlayState | null
+      ): ScriptureOverlayState | null => {
+        if (!prev?.items || prev.items.length === 0) return prev;
+        const clamped = Math.max(0, Math.min(prev.items.length - 1, nextIndex));
+        const item = prev.items[clamped];
+        if (!item) return prev;
+        return {
+          ...prev,
+          title: item.label,
+          subtitle: item.subtitle ?? prev.subtitle,
+          body: item.body,
+          activeIndex: clamped,
+        };
+      };
+
+      if (previewScripture?.items && previewScripture.items.length > 0) {
+        setPreviewScripture((prev) => applyAt(prev));
+      } else if (liveScripture?.items && liveScripture.items.length > 0) {
+        setLiveScripture((prev) => applyAt(prev));
+      }
+    },
+    [previewScripture, liveScripture]
+  );
+
+  const handlePushScriptureLive = useCallback(() => {
+    if (!previewScripture) return;
+    setLiveScripture({ ...previewScripture });
+    showToast(`En direct : ${previewScripture.title}`, 'success');
+  }, [previewScripture, showToast]);
+
+  const handleChangeScriptureChapter = useCallback(
+    async (delta: number) => {
+      const target = previewScripture?.bibleMeta
+        ? previewScripture
+        : liveScripture?.bibleMeta
+          ? liveScripture
+          : null;
+      const meta = target?.bibleMeta;
+      if (!target || !meta) return;
+      const nextChapter = Math.max(
+        1,
+        Math.min(meta.totalChapters, meta.chapter + delta)
+      );
+      if (nextChapter === meta.chapter) return;
+
+      let loaded: OfflineBibleChapter | null = await getOfflineChapter(
+        meta.translationSlug,
+        meta.bookNr,
+        nextChapter
+      );
+
+      if (!loaded) {
+        try {
+          const res = await fetch(
+            `/api/bible/${meta.bookNr}/${nextChapter}?translation=${encodeURIComponent(
+              meta.translationSlug
+            )}`
+          );
+          if (res.ok) {
+            const json = (await res.json()) as OfflineBibleChapter;
+            if (json?.verses?.length) {
+              loaded = json;
+              void saveOfflineChapter(meta.translationSlug, json);
+            }
+          }
+        } catch {
+          // ignore network errors offline
+        }
+      }
+
+      if (!loaded || !loaded.verses.length) {
+        showToast(
+          `Chapitre ${meta.bookName} ${nextChapter} indisponible hors ligne.`,
+          'error'
+        );
+        return;
+      }
+
+      const items = loaded.verses.map((v) => ({
+        label: `${meta.bookName} ${nextChapter}:${v.verse}`,
+        subtitle: meta.translationName,
+        body: v.text,
+      }));
+      const first = items[0];
+      const nextOverlay: ScriptureOverlayState = {
+        ...target,
+        mode: 'bible',
+        title: first.label,
+        subtitle: meta.translationName,
+        body: first.body,
+        items,
+        activeIndex: 0,
+        bibleMeta: {
+          ...meta,
+          chapter: nextChapter,
+        },
+      };
+      setPreviewScripture(nextOverlay);
+      showToast(`Aperçu : ${meta.bookName} ${nextChapter}`, 'info');
+    },
+    [previewScripture, liveScripture, showToast]
+  );
+
+  const handleSelectHymnById = useCallback(
+    (hymnId: string) => {
+      const hymn = hymns.find((h) => h.id === hymnId);
+      if (!hymn || !hymn.slides.length) return;
+      const base = previewScripture || liveScripture;
+      const items = hymn.slides.map((s) => ({
+        label: `Cantique #${hymn.number} — ${hymn.title}`,
+        subtitle: s.label,
+        body: s.lines,
+      }));
+      const first = items[0];
+      setPreviewScripture({
+        mode: 'hymn',
+        title: first.label,
+        subtitle: first.subtitle || 'Strophe 1',
+        body: first.body,
+        layout: base?.layout || 'lowerThird',
+        fontFamily: base?.fontFamily || 'Manrope',
+        fontSize: base?.fontSize || 42,
+        bgOpacity: base?.bgOpacity ?? 0.85,
+        accentColor: base?.accentColor || '#3B82F6',
+        items,
+        activeIndex: 0,
+        hymnId: hymn.id,
+      });
+      showToast(`Aperçu : Cantique #${hymn.number}`, 'info');
+    },
+    [hymns, previewScripture, liveScripture, showToast]
+  );
+
   const handleRegenerateDuplexRoom = () => {
     const next = generateClientRoomId();
     try {
@@ -1627,8 +1810,12 @@ export default function App() {
     } catch {
       // ignore
     }
+    const freshToken = generateInviteToken();
+    cameraInviteTokenRef.current = freshToken;
+    setCameraInviteToken(freshToken);
+    setCameraSlotRotatedAt(undefined);
     setDuplexRoomId(next);
-    showToast('Nouveau lien duplex généré', 'info');
+    showToast('Nouvelle salle caméra générée', 'info');
   };
 
   const handleToggleGuestOnAir = (guest: DuplexGuestInfo) => {
@@ -2202,20 +2389,33 @@ export default function App() {
     );
   };
 
-  // Start or reuse a specific physical camera / capture device stream
+  // Start or reuse a specific physical/virtual camera or capture card stream
   const ensureCameraDeviceStream = useCallback(
     async (
       deviceId: string,
-      resolution?: '2160p' | '1440p' | '1080p' | '720p' | '480p'
+      resolution?: '2160p' | '1440p' | '1080p' | '720p' | '480p',
+      options?: { captureAudio?: boolean }
     ) => {
       if (!deviceId) return false;
       const existing = extraCameraStreamsRef.current.get(deviceId);
-      if (existing && existing.active) return true;
+      const wantsAudio = Boolean(options?.captureAudio);
+      if (
+        existing &&
+        existing.active &&
+        (!wantsAudio || existing.getAudioTracks().length > 0)
+      ) {
+        return true;
+      }
+      if (existing) {
+        stopStream(existing);
+        audioEngineRef.current?.detachGuestStream(`cam-dev-${deviceId}`);
+      }
       try {
         const stream = await startCameraStream(
           cameraFacing,
           resolution || settings.resolution,
-          deviceId
+          deviceId,
+          { captureAudio: wantsAudio }
         );
         extraCameraStreamsRef.current.set(deviceId, stream);
         if (!mediaRef.current.cameraVideos) {
@@ -2232,6 +2432,13 @@ export default function App() {
         mountHiddenVideo(video);
         video.srcObject = stream;
         await video.play();
+        if (stream.getAudioTracks().length > 0) {
+          audioEngineRef.current?.resume();
+          audioEngineRef.current?.attachGuestStream(
+            `cam-dev-${deviceId}`,
+            stream
+          );
+        }
         setActiveCamDeviceIds(Array.from(extraCameraStreamsRef.current.keys()));
         return true;
       } catch (err) {
@@ -3423,8 +3630,64 @@ export default function App() {
     });
   };
 
-  const handleAddCameraDevice = (deviceId: string, label: string) => {
+  const handleSelectOutputDevice = (deviceId: string, label: string) => {
+    setSettings((prev) => ({
+      ...prev,
+      monitoringOutputDeviceId: deviceId || undefined,
+    }));
+    void audioEngineRef.current?.setOutputDevice(deviceId).then((supported) => {
+      showToast(
+        supported
+          ? `Sortie audio : ${label}`
+          : 'Sortie enregistrée (ce navigateur utilise la sortie système par défaut).',
+        supported ? 'success' : 'info'
+      );
+    });
+  };
+
+  const handleCaptureAudioOutput = async () => {
+    try {
+      stopStream(audioOutputStreamRef.current);
+      const stream = await startAudioOutputCaptureStream();
+      audioOutputStreamRef.current = stream;
+      audioEngineRef.current?.resume();
+      const attached =
+        audioEngineRef.current?.attachStream('desktop', stream) ?? false;
+      setScreenAudioActive(attached);
+      stream.getAudioTracks()[0]?.addEventListener('ended', () => {
+        audioOutputStreamRef.current = null;
+        if (!screenStreamRef.current?.getAudioTracks().length) {
+          audioEngineRef.current?.detachStream('desktop');
+          setScreenAudioActive(false);
+        }
+      });
+      if (attached) {
+        showToast(
+          'Sortie audio (son système) capturée dans le mixeur !',
+          'success'
+        );
+      } else {
+        showToast(
+          'Aucun flux audio détecté — cochez « Partager l’audio système » dans la fenêtre.',
+          'info'
+        );
+      }
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Capture de la sortie audio annulée.';
+      showToast(msg, 'error');
+    }
+  };
+
+  const handleAddCameraDevice = (
+    deviceId: string,
+    label: string,
+    options?: { captureAudio?: boolean }
+  ) => {
     const shortName = label.length > 28 ? `${label.slice(0, 27)}…` : label;
+    const captureAudio = Boolean(options?.captureAudio);
     const newSource: SceneSource = {
       id: `src-${Date.now()}-cam`,
       name: shortName || 'Caméra / Capture',
@@ -3442,6 +3705,7 @@ export default function App() {
       borderColor: '#3B82F6',
       borderWidth: 0,
       deviceId,
+      captureDeviceAudio: captureAudio,
       facingMode: cameraFacing,
       cameraBrightness: 1,
       cameraContrast: 1,
@@ -3457,10 +3721,14 @@ export default function App() {
       )
     );
     setSelectedSourceId(newSource.id);
-    void ensureCameraDeviceStream(deviceId, settings.resolution).then((ok) => {
+    void ensureCameraDeviceStream(deviceId, settings.resolution, {
+      captureAudio,
+    }).then((ok) => {
       if (ok) {
         showToast(
-          `« ${shortName} » ajoutée à l’aperçu. Appuyez sur Transition pour passer en direct.`,
+          captureAudio
+            ? `« ${shortName} » (vidéo + audio) ajoutée à l’aperçu.`
+            : `« ${shortName} » ajoutée à l’aperçu. Appuyez sur Transition pour passer en direct.`,
           'success'
         );
       }
@@ -3663,7 +3931,8 @@ export default function App() {
     } else if (source.type === 'camera' && source.deviceId) {
       void ensureCameraDeviceStream(
         source.deviceId,
-        source.cameraResolution || settings.resolution
+        source.cameraResolution || settings.resolution,
+        { captureAudio: Boolean(source.captureDeviceAudio) }
       );
       showToast(`Caméra « ${source.name} » enregistrée en aperçu`, 'success');
     } else if (source.type === 'streamLink' && source.streamUrl) {
@@ -7283,6 +7552,19 @@ export default function App() {
         previewActivatedAtRef={previewActivatedAtRef}
         liveScripture={liveScripture}
         previewScripture={previewScripture}
+        hymns={hymns}
+        onSelectScriptureIndex={handleSelectScriptureIndex}
+        onChangeScriptureChapter={(delta) =>
+          void handleChangeScriptureChapter(delta)
+        }
+        onSelectHymnById={handleSelectHymnById}
+        onPushScriptureLive={handlePushScriptureLive}
+        onClearPreviewScripture={() => setPreviewScripture(null)}
+        onClearLiveScripture={() => {
+          setLiveScripture(null);
+          showToast('Texte retiré du direct', 'info');
+        }}
+        onOpenBibleModal={() => setShowBible(true)}
         hasPendingPreview={hasPendingPreview}
         monitorLayoutMode={effectiveMonitorLayoutMode}
         onChangeMonitorLayoutMode={(nextMode) =>
@@ -7311,50 +7593,27 @@ export default function App() {
         </button>
       )}
 
-        {/* Quick 1-tap pending preview / clear pill for Bible & Hymns */}
-        {!showBible && (hasPendingScripture || liveScripture) && (
-          <div className="absolute bottom-3 left-3 z-20 flex flex-wrap items-center gap-2">
-            {hasPendingScripture && previewScripture && (
-              <div className="flex items-center gap-2 rounded-lg border border-amber-400/60 bg-[#1B160C]/95 px-3 py-1.5 text-xs shadow-xl backdrop-blur-md">
-                <span className="h-2 w-2 rounded-full bg-amber-400 animate-pulse shrink-0" />
-                <button
-                  type="button"
-                  onClick={() => setShowBible(true)}
-                  className="max-w-[180px] truncate font-semibold text-amber-200 hover:underline"
-                >
-                  Aperçu : {previewScripture.title}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPreviewScripture(null)}
-                  className="rounded px-1.5 py-0.5 text-[11px] text-[#CBD5E1] hover:bg-white/10"
-                >
-                  Annuler
-                </button>
-              </div>
-            )}
-            {liveScripture && (
-              <div className="flex items-center gap-2 rounded-lg border border-[#22C55E]/60 bg-[#0D1A12]/95 px-3 py-1.5 text-xs shadow-xl backdrop-blur-md">
-                <span className="h-2 w-2 rounded-full bg-[#22C55E] animate-pulse shrink-0" />
-                <button
-                  type="button"
-                  onClick={() => setShowBible(true)}
-                  className="max-w-[180px] truncate font-semibold text-white hover:underline"
-                >
-                  En direct : {liveScripture.title}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLiveScripture(null);
-                    showToast('Texte retiré du direct', 'info');
-                  }}
-                  className="rounded px-1.5 py-0.5 text-[11px] font-medium text-[#FCA5A5] hover:bg-[#E53935]/25"
-                >
-                  Retirer
-                </button>
-              </div>
-            )}
+        {/* Quick live clear indicator only when a live scripture differs from the preview bar */}
+        {!showBible && liveScripture && previewScripture && (
+          <div className="pointer-events-auto absolute right-3 top-3 z-20 flex items-center gap-2 rounded-lg border border-[#22C55E]/60 bg-[#0D1A12]/95 px-2.5 py-1 text-[11px] shadow-xl backdrop-blur-md">
+            <span className="h-2 w-2 rounded-full bg-[#22C55E] animate-pulse shrink-0" />
+            <button
+              type="button"
+              onClick={() => setShowBible(true)}
+              className="max-w-[150px] truncate font-semibold text-white hover:underline"
+            >
+              En direct : {liveScripture.title}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setLiveScripture(null);
+                showToast('Texte retiré du direct', 'info');
+              }}
+              className="rounded px-1.5 py-0.5 text-[10px] font-medium text-[#FCA5A5] hover:bg-[#E53935]/25"
+            >
+              Retirer
+            </button>
           </div>
         )}
 
@@ -8492,10 +8751,13 @@ export default function App() {
       {showCameraHub && (
         <CameraHubModal
           roomId={duplexRoomId}
+          inviteToken={cameraInviteToken}
+          slotRotatedAt={cameraSlotRotatedAt}
           status={duplexStatus}
           cameras={phoneCameras}
           intercomMessages={intercomMessages}
           onRegenerateRoom={handleRegenerateDuplexRoom}
+          onRotateInviteToken={handleRotateCameraInviteToken}
           onSetCameraLive={handleSetPhoneCameraLive}
           onAddCameraToScene={handleAddPhoneCameraToScene}
           onMuteCamera={(id, muted) =>
@@ -8517,9 +8779,13 @@ export default function App() {
           onClose={() => setShowDevices(false)}
           activeMicDeviceId={audioChannels.find((c) => c.id === 'mic')?.deviceId}
           micActive={micActive}
+          desktopActive={screenAudioActive}
+          activeOutputDeviceId={settings.monitoringOutputDeviceId}
           activeCameraDeviceIds={new Set(activeCamDeviceIds)}
           onAddCameraDevice={handleAddCameraDevice}
           onSelectMicDevice={handleSelectMicDevice}
+          onSelectOutputDevice={handleSelectOutputDevice}
+          onCaptureAudioOutput={() => void handleCaptureAudioOutput()}
           onToggleScreen={() => void handleToggleScreen()}
           onDevicesUpdated={(d: EnumeratedMediaDevices) =>
             setAvailableMics(d.microphones)

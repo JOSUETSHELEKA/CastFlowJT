@@ -135,6 +135,7 @@ export interface SceneSource {
   /** Type-specific properties */
   facingMode?: 'user' | 'environment';
   deviceId?: string;
+  captureDeviceAudio?: boolean;
   cameraResolution?: '2160p' | '1440p' | '1080p' | '720p' | '480p';
   cameraBrightness?: number; // 0.5 to 1.6 (default 1)
   cameraContrast?: number; // 0.5 to 1.6 (default 1)
@@ -364,6 +365,8 @@ export interface StudioSettings {
   relayWsUrl: string;
   /** Require explicit confirmation before leaving the active scene */
   lockSceneSwitch?: boolean;
+  /** Audio output device ID for studio monitoring (setSinkId) */
+  monitoringOutputDeviceId?: string;
   /** OBS-style resource usage limiters */
   performanceLimits?: PerformanceLimits;
 }
@@ -478,6 +481,19 @@ export interface ScriptureOverlayState {
   accentColor: string;
   highlightText?: string;
   highlightColor?: string;
+  /** Optional list of verses/strophes enabling direct scrolling from the preview monitor */
+  items?: Array<{ label: string; subtitle?: string; body: string }>;
+  activeIndex?: number;
+  /** Optional metadata for switching chapters or hymns directly from Preview */
+  bibleMeta?: {
+    translationSlug: string;
+    translationName: string;
+    bookNr: number;
+    bookName: string;
+    chapter: number;
+    totalChapters: number;
+  };
+  hymnId?: string;
 }
 
 export type LiveChatPlatform =

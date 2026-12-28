@@ -27,6 +27,13 @@ import {
   parseBibleReference,
 } from '../data/bibleBooks';
 import {
+  OfflineVersionMeta,
+  downloadBibleVersionOffline,
+  getAllOfflineVersionMeta,
+  getOfflineChapter,
+  saveOfflineChapter,
+} from '../data/bibleOfflineStore';
+import {
   BibleVersionDefinition,
   DEFAULT_BIBLE_VERSIONS,
   loadCustomBibleVersions,
@@ -208,7 +215,16 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
   const [chapterData, setChapterData] = useState<BibleChapterData | null>(null);
   const [loadingBible, setLoadingBible] = useState(false);
   const [bibleError, setBibleError] = useState<string | null>(null);
+  const [offlineMeta, setOfflineMeta] = useState<Record<string, OfflineVersionMeta>>({});
+  const [downloadingVersion, setDownloadingVersion] = useState(false);
+  const [downloadPct, setDownloadPct] = useState(0);
+  const [downloadLabel, setDownloadLabel] = useState('');
+  const [usingOfflineData, setUsingOfflineData] = useState(false);
   const verseListRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    void getAllOfflineVersionMeta().then(setOfflineMeta);
+  }, []);
 
   // Hymns state
   const [hymnSearch, setHymnSearch] = useState('');
@@ -226,13 +242,14 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
 
   const currentBook = getBibleBookByNr(bookNr);
 
-  // Load chapter from local custom Bible OR backend cached proxy
+  // Load chapter from local custom Bible OR IndexedDB offline cache OR backend proxy
   const fetchChapter = useCallback(
     async (
       targetBook: number,
       targetChapter: number,
       version: BibleVersionDefinition
     ) => {
+      const slug = version.apiSlug || 'ls1910';
       const key = `${version.id}:${targetBook}:${targetChapter}`;
 
       if (version.source === 'local') {
@@ -245,9 +262,11 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
             chapter: targetChapter,
             verses: localVerses,
           });
+          setUsingOfflineData(true);
           setBibleError(null);
         } else {
           setChapterData(null);
+          setUsingOfflineData(false);
           setBibleError(
             `Ce chapitre (${getBibleBookByNr(targetBook).name} ${targetChapter}) n’est pas présent dans la version importée « ${version.shortLabel} ».`
           );
@@ -266,10 +285,34 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
 
       setLoadingBible(true);
       setBibleError(null);
+
+      // Check IndexedDB offline store first so offline mode is instant & zero-error
+      const offlineHit = await getOfflineChapter(slug, targetBook, targetChapter);
+      if (offlineHit && offlineHit.verses.length > 0) {
+        chapterClientCache.set(key, offlineHit);
+        setChapterData(offlineHit);
+        setUsingOfflineData(true);
+        setLoadingBible(false);
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          return;
+        }
+      }
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        if (!offlineHit) {
+          setChapterData(null);
+          setUsingOfflineData(false);
+          setBibleError(
+            `Mode hors ligne : ce chapitre (${getBibleBookByNr(targetBook).name} ${targetChapter}) n’est pas encore téléchargé pour « ${version.shortLabel} ». Téléchargez la version complète dès le retour de la connexion.`
+          );
+        }
+        setLoadingBible(false);
+        return;
+      }
+
       try {
-        const slug = encodeURIComponent(version.apiSlug || 'ls1910');
         const res = await fetch(
-          `/api/bible/${targetBook}/${targetChapter}?translation=${slug}`
+          `/api/bible/${targetBook}/${targetChapter}?translation=${encodeURIComponent(slug)}`
         );
         if (!res.ok) {
           const err = (await res.json().catch(() => null)) as {
@@ -279,20 +322,61 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
         }
         const data = (await res.json()) as BibleChapterData;
         chapterClientCache.set(key, data);
+        void saveOfflineChapter(slug, data);
         setChapterData(data);
+        setUsingOfflineData(Boolean(offlineHit));
       } catch (e) {
-        setBibleError(
-          e instanceof Error
-            ? e.message
-            : 'Impossible de charger la Bible pour le moment.'
-        );
-        setChapterData(null);
+        if (offlineHit && offlineHit.verses.length > 0) {
+          setChapterData(offlineHit);
+          setUsingOfflineData(true);
+          setBibleError(null);
+        } else {
+          setBibleError(
+            e instanceof Error
+              ? e.message
+              : 'Impossible de charger la Bible pour le moment (vérifiez votre connexion ou téléchargez la version hors ligne).'
+          );
+          setChapterData(null);
+          setUsingOfflineData(false);
+        }
       } finally {
         setLoadingBible(false);
       }
     },
     []
   );
+
+  const handleDownloadVersionOffline = async () => {
+    if (activeVersion.source === 'local' || downloadingVersion) return;
+    const slug = activeVersion.apiSlug || 'ls1910';
+    setDownloadingVersion(true);
+    setDownloadPct(5);
+    setDownloadLabel(`Préparation de ${activeVersion.shortLabel}…`);
+    setBibleError(null);
+    try {
+      const meta = await downloadBibleVersionOffline(
+        slug,
+        activeVersion.name,
+        (pct, label) => {
+          setDownloadPct(pct);
+          setDownloadLabel(label);
+        }
+      );
+      setOfflineMeta((prev) => ({ ...prev, [slug]: meta }));
+      setUsingOfflineData(true);
+      void fetchChapter(bookNr, chapter, activeVersion);
+    } catch (err) {
+      setBibleError(
+        err instanceof Error
+          ? err.message
+          : 'Échec du téléchargement hors ligne.'
+      );
+    } finally {
+      window.setTimeout(() => {
+        setDownloadingVersion(false);
+      }, 600);
+    }
+  };
 
   useEffect(() => {
     void fetchChapter(bookNr, chapter, activeVersion);
@@ -464,6 +548,15 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
       picked.length === 1
         ? picked[0].text
         : picked.map((v) => `${v.verse}. ${v.text}`).join(' ');
+    const items = chapterData.verses.map((v) => ({
+      label: `${currentBook.name} ${chapter}:${v.verse}`,
+      subtitle: activeVersion.name,
+      body: v.text,
+    }));
+    const activeIdx = Math.max(
+      0,
+      chapterData.verses.findIndex((v) => v.verse === start)
+    );
     return {
       mode: 'bible',
       title: refLabel,
@@ -476,13 +569,26 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
       accentColor,
       highlightText: highlightText.trim() || undefined,
       highlightColor,
+      items,
+      activeIndex: activeIdx,
+      bibleMeta: {
+        translationSlug: activeVersion.apiSlug || 'ls1910',
+        translationName: activeVersion.name,
+        bookNr: currentBook.nr,
+        bookName: currentBook.name,
+        chapter,
+        totalChapters: currentBook.chapters,
+      },
     };
   }, [
     chapterData,
     verseStart,
     verseEnd,
+    currentBook.nr,
     currentBook.name,
+    currentBook.chapters,
     chapter,
+    activeVersion.apiSlug,
     activeVersion.name,
     layout,
     fontFamily,
@@ -513,6 +619,15 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
 
   const stagedHymnOverlay = useMemo<ScriptureOverlayState | null>(() => {
     if (!activeHymn || !activeSlide) return null;
+    const clampedSlideIdx = Math.min(
+      selectedSlideIdx,
+      Math.max(0, activeHymn.slides.length - 1)
+    );
+    const items = activeHymn.slides.map((s) => ({
+      label: `Cantique #${activeHymn.number} — ${activeHymn.title}`,
+      subtitle: s.label,
+      body: s.lines,
+    }));
     return {
       mode: 'hymn',
       title: `Cantique #${activeHymn.number} — ${activeHymn.title}`,
@@ -525,10 +640,14 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
       accentColor,
       highlightText: highlightText.trim() || undefined,
       highlightColor,
+      items,
+      activeIndex: clampedSlideIdx,
+      hymnId: activeHymn.id,
     };
   }, [
     activeHymn,
     activeSlide,
+    selectedSlideIdx,
     layout,
     fontFamily,
     fontSize,
@@ -897,6 +1016,51 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                       </select>
                     </div>
                   </div>
+
+                  {/* Offline Bible status & full-version download bar */}
+                  {activeVersion.source !== 'local' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#262B34] bg-[#0F1216] px-2.5 py-1.5 text-[11px]">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`h-2 w-2 rounded-full shrink-0 ${
+                            offlineMeta[activeVersion.apiSlug || 'ls1910']?.complete
+                              ? 'bg-[#22C55E]'
+                              : usingOfflineData
+                                ? 'bg-amber-400'
+                                : 'bg-[#64748B]'
+                          }`}
+                        />
+                        <span className="truncate text-[#CBD5E1]">
+                          {downloadingVersion
+                            ? downloadLabel
+                            : offlineMeta[activeVersion.apiSlug || 'ls1910']?.complete
+                              ? `${activeVersion.shortLabel} prête hors ligne (${offlineMeta[activeVersion.apiSlug || 'ls1910'].chaptersCount} chap.)`
+                              : usingOfflineData
+                                ? `${activeVersion.shortLabel} · cache local actif`
+                                : `${activeVersion.shortLabel} · disponible en ligne (mise en cache auto)`}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={downloadingVersion}
+                        onClick={() => void handleDownloadVersionOffline()}
+                        className="flex shrink-0 items-center gap-1 rounded border border-[#3B82F6]/50 bg-[#3B82F6]/15 px-2 py-1 text-[10px] font-semibold text-[#93C5FD] hover:bg-[#3B82F6]/25 disabled:opacity-50"
+                      >
+                        {downloadingVersion ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Download className="h-3 w-3" />
+                        )}
+                        <span>
+                          {downloadingVersion
+                            ? `${downloadPct}%`
+                            : offlineMeta[activeVersion.apiSlug || 'ls1910']?.complete
+                              ? 'Mettre à jour'
+                              : 'Télécharger hors ligne'}
+                        </span>
+                      </button>
+                    </div>
+                  )}
 
                   {/* Version quick bar: show active full name + add/manage custom versions */}
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px]">

@@ -2,15 +2,18 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Camera,
   Check,
+  Headphones,
   Mic,
   Monitor,
   Plus,
   RefreshCw,
   ShieldCheck,
+  Volume2,
   X,
 } from 'lucide-react';
 import {
   EnumeratedMediaDevices,
+  getVideoDeviceCategoryLabel,
   listMediaDevices,
   requestMediaPermissions,
 } from '../engine/mediaManager';
@@ -19,9 +22,17 @@ interface DevicesModalProps {
   onClose: () => void;
   activeMicDeviceId?: string;
   micActive: boolean;
+  desktopActive?: boolean;
+  activeOutputDeviceId?: string;
   activeCameraDeviceIds: Set<string>;
-  onAddCameraDevice: (deviceId: string, label: string) => void;
+  onAddCameraDevice: (
+    deviceId: string,
+    label: string,
+    options?: { captureAudio?: boolean }
+  ) => void;
   onSelectMicDevice: (deviceId: string, label: string) => void;
+  onSelectOutputDevice?: (deviceId: string, label: string) => void;
+  onCaptureAudioOutput?: () => void;
   onToggleScreen: () => void;
   onDevicesUpdated?: (devices: EnumeratedMediaDevices) => void;
 }
@@ -30,9 +41,13 @@ export const DevicesModal: React.FC<DevicesModalProps> = ({
   onClose,
   activeMicDeviceId,
   micActive,
+  desktopActive = false,
+  activeOutputDeviceId,
   activeCameraDeviceIds,
   onAddCameraDevice,
   onSelectMicDevice,
+  onSelectOutputDevice,
+  onCaptureAudioOutput,
   onToggleScreen,
   onDevicesUpdated,
 }) => {
@@ -43,6 +58,7 @@ export const DevicesModal: React.FC<DevicesModalProps> = ({
     hasLabels: false,
   });
   const [loading, setLoading] = useState(true);
+  const [includeCardAudio, setIncludeCardAudio] = useState(false);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -156,23 +172,54 @@ export const DevicesModal: React.FC<DevicesModalProps> = ({
               </button>
             </div>
 
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#94A3B8]">
+              <span>
+                Compatible Iriun Webcam, DroidCam, OBS Virtual Camera, cartes HDMI/USB (Elgato, Cam Link, AVerMedia…)
+              </span>
+              <label className="flex cursor-pointer items-center gap-1.5 text-[#CBD5E1]">
+                <input
+                  type="checkbox"
+                  checked={includeCardAudio}
+                  onChange={(e) => setIncludeCardAudio(e.target.checked)}
+                  className="accent-[#3B82F6]"
+                />
+                <span>Inclure l’audio du périphérique</span>
+              </label>
+            </div>
+
             {devices.cameras.length === 0 ? (
               <div className="rounded-lg border border-[#232830] bg-[#161A20] p-4 text-center text-xs text-[#94A3B8]">
-                Aucune caméra ou carte de capture détectée. Branchez un
-                périphérique puis cliquez sur <strong>Rafraîchir</strong>.
+                Aucune caméra ou carte de capture détectée. Ouvrez d’abord{' '}
+                <strong>Iriun Webcam</strong> / branchez votre carte HDMI puis cliquez sur{' '}
+                <strong>Rafraîchir</strong>.
               </div>
             ) : (
               <div className="space-y-1.5">
                 {devices.cameras.map((cam, idx) => {
                   const isActive = activeCameraDeviceIds.has(cam.deviceId);
+                  const cat = cam.category || 'camera';
+                  const catLabel = getVideoDeviceCategoryLabel(cat);
                   return (
                     <div
                       key={cam.deviceId || `cam-${idx}`}
                       className="flex items-center justify-between gap-3 rounded-lg border border-[#232830] bg-[#161A20] px-3.5 py-2.5"
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-xs font-medium text-white">
-                          {cam.label}
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="truncate text-xs font-medium text-white">
+                            {cam.label}
+                          </span>
+                          <span
+                            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                              cat === 'virtual'
+                                ? 'bg-[#7C3AED]/20 text-[#C4B5FD] border border-[#7C3AED]/40'
+                                : cat === 'captureCard'
+                                  ? 'bg-[#0EA5E9]/20 text-[#7DD3FC] border border-[#0EA5E9]/40'
+                                  : 'bg-[#262B34] text-[#CBD5E1]'
+                            }`}
+                          >
+                            {catLabel}
+                          </span>
                         </div>
                         <div className="text-[11px] text-[#64748B]">
                           {isActive
@@ -182,7 +229,11 @@ export const DevicesModal: React.FC<DevicesModalProps> = ({
                       </div>
                       <button
                         type="button"
-                        onClick={() => onAddCameraDevice(cam.deviceId, cam.label)}
+                        onClick={() =>
+                          onAddCameraDevice(cam.deviceId, cam.label, {
+                            captureAudio: includeCardAudio,
+                          })
+                        }
                         className={`flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap ${
                           isActive
                             ? 'border border-[#16A34A]/50 bg-[#16A34A]/15 text-[#4ADE80]'
@@ -264,6 +315,94 @@ export const DevicesModal: React.FC<DevicesModalProps> = ({
                           <span>Utiliser</span>
                         )}
                       </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Audio output devices (monitoring + loopback system audio capture) */}
+          <section className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                <Headphones className="h-4 w-4 text-[#A78BFA]" />
+                <span>
+                  Sorties audio &amp; son système ({devices.speakers.length})
+                </span>
+              </div>
+              {onCaptureAudioOutput && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCaptureAudioOutput();
+                    onClose();
+                  }}
+                  className={`flex min-h-[32px] items-center gap-1.5 rounded-md border px-3 text-[11px] font-medium whitespace-nowrap ${
+                    desktopActive
+                      ? 'border-[#16A34A]/50 bg-[#16A34A]/15 text-[#4ADE80]'
+                      : 'border-[#7C3AED]/50 bg-[#7C3AED]/15 text-[#DDD6FE] hover:bg-[#7C3AED]/25'
+                  }`}
+                >
+                  <Volume2 className="h-3.5 w-3.5" />
+                  <span>
+                    {desktopActive
+                      ? 'Son de sortie actif'
+                      : '+ Capturer la sortie audio (PC)'}
+                  </span>
+                </button>
+              )}
+            </div>
+
+            {devices.speakers.length === 0 ? (
+              <div className="rounded-lg border border-[#232830] bg-[#161A20] p-4 text-center text-xs text-[#94A3B8]">
+                Liste des sorties audio non exposée par ce navigateur. Utilisez{' '}
+                <strong>Capturer la sortie audio (PC)</strong> ci-dessus pour
+                récupérer le son du système ou d’un onglet.
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {devices.speakers.map((spk, idx) => {
+                  const selected =
+                    activeOutputDeviceId === spk.deviceId ||
+                    (!activeOutputDeviceId && idx === 0);
+                  return (
+                    <div
+                      key={spk.deviceId || `spk-${idx}`}
+                      className="flex items-center justify-between gap-3 rounded-lg border border-[#232830] bg-[#161A20] px-3.5 py-2.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs font-medium text-white">
+                          {spk.label}
+                        </div>
+                        <div className="text-[11px] text-[#64748B]">
+                          {selected
+                            ? 'Sortie d’écoute (monitoring) sélectionnée'
+                            : 'Disponible pour l’écoute / retour studio'}
+                        </div>
+                      </div>
+                      {onSelectOutputDevice && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onSelectOutputDevice(spk.deviceId, spk.label)
+                          }
+                          className={`flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap ${
+                            selected
+                              ? 'border border-[#A78BFA]/50 bg-[#7C3AED]/15 text-[#DDD6FE]'
+                              : 'border border-[#2C333F] bg-[#1E232B] text-[#E2E8F0] hover:border-[#A78BFA]/60 hover:text-white'
+                          }`}
+                        >
+                          {selected ? (
+                            <>
+                              <Check className="h-3.5 w-3.5" />
+                              <span>Écoute active</span>
+                            </>
+                          ) : (
+                            <span>Choisir</span>
+                          )}
+                        </button>
+                      )}
                     </div>
                   );
                 })}
