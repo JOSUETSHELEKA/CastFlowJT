@@ -119,10 +119,10 @@ function Root() {
   const [chatRoomId, setChatRoomId] = useState<string | null>(() =>
     readRoomParam('chat')
   );
-  const [radioRoomId, setRadioRoomId] = useState<string | null>(() =>
+  const [radioRoomId] = useState<string | null>(() =>
     readRoomParam('radio')
   );
-  const [tvRoomId, setTvRoomId] = useState<string | null>(() =>
+  const [tvRoomId] = useState<string | null>(() =>
     readRoomParam('tv')
   );
   const [confRoomId, setConfRoomId] = useState<string | null>(() =>
@@ -151,31 +151,11 @@ function Root() {
   }, [camRoomId, guestRoomId, projectorRoomId, chatRoomId, radioRoomId, tvRoomId, confRoomId]);
 
   if (tvRoomId) {
-    return (
-      <PublicTvView
-        roomId={tvRoomId}
-        onExit={() => {
-          const url = new URL(window.location.href);
-          url.searchParams.delete('tv');
-          window.history.replaceState({}, '', url.toString());
-          setTvRoomId(null);
-        }}
-      />
-    );
+    return <PublicTvView roomId={tvRoomId} />;
   }
 
   if (radioRoomId) {
-    return (
-      <PublicRadioView
-        roomId={radioRoomId}
-        onExit={() => {
-          const url = new URL(window.location.href);
-          url.searchParams.delete('radio');
-          window.history.replaceState({}, '', url.toString());
-          setRadioRoomId(null);
-        }}
-      />
-    );
+    return <PublicRadioView roomId={radioRoomId} />;
   }
 
   if (confRoomId) {

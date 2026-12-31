@@ -29,6 +29,7 @@ import {
 import { SCRIPTURE_LAYOUTS } from '../data/scriptureLayouts';
 import {
   OfflineVersionMeta,
+  deleteOfflineVersion,
   downloadBibleVersionOffline,
   getAllOfflineVersionMeta,
   getOfflineChapter,
@@ -42,7 +43,11 @@ import {
   parseLocalBibleJson,
   saveCustomBibleVersions,
 } from '../data/bibleVersions';
-import { HYMN_COLLECTIONS, Hymn, HymnCollection, HymnSlide } from '../data/hymns';
+import { DEFAULT_HYMN_COLLECTIONS, Hymn, HymnCollection, HymnSlide } from '../data/hymns';
+import {
+  loadCustomCollections,
+  saveCustomCollections,
+} from '../data/hymnsOfflineStore';
 import {
   ScriptureLayoutMode,
   ScriptureOverlayState,
@@ -217,23 +222,53 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
   const [loadingBible, setLoadingBible] = useState(false);
   const [bibleError, setBibleError] = useState<string | null>(null);
   const [offlineMeta, setOfflineMeta] = useState<Record<string, OfflineVersionMeta>>({});
+  const [downloadingSlug, setDownloadingSlug] = useState<string | null>(null);
   const [downloadingVersion, setDownloadingVersion] = useState(false);
   const [downloadPct, setDownloadPct] = useState(0);
   const [downloadLabel, setDownloadLabel] = useState('');
   const [usingOfflineData, setUsingOfflineData] = useState(false);
+  const [showVersionsManager, setShowVersionsManager] = useState(false);
+  const [versionNotice, setVersionNotice] = useState<string | null>(null);
   const verseListRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     void getAllOfflineVersionMeta().then(setOfflineMeta);
   }, []);
 
-  // Hymns state
+  // Hymns state & dynamic custom collections
+  const [customCollections, setCustomCollections] = useState<string[]>([]);
   const [hymnSearch, setHymnSearch] = useState('');
   const [hymnCollection, setHymnCollection] = useState<HymnCollection>('Tous');
   const [hymnNotice, setHymnNotice] = useState<string | null>(null);
+  const [showBulkImport, setShowBulkImport] = useState(false);
+  const [importTargetCollection, setImportTargetCollection] = useState<string>('Chants de Victoire');
+  const [newCollectionName, setNewCollectionName] = useState('');
+  const [importReplaceMode, setImportReplaceMode] = useState(false);
+  const [bulkPasteText, setBulkPasteText] = useState('');
+  const [importingHymns, setImportingHymns] = useState(false);
   const hymnFileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedHymnId, setSelectedHymnId] = useState<string>(hymns[0]?.id || '');
   const [selectedSlideIdx, setSelectedSlideIdx] = useState<number>(0);
+
+  useEffect(() => {
+    void loadCustomCollections().then(setCustomCollections);
+  }, []);
+
+  const allCollections = useMemo(() => {
+    const discovered = new Set<string>(DEFAULT_HYMN_COLLECTIONS);
+    customCollections.forEach((c) => c.trim() && discovered.add(c.trim()));
+    hymns.forEach((h) => h.collection?.trim() && discovered.add(h.collection.trim()));
+    return Array.from(discovered);
+  }, [customCollections, hymns]);
+
+  const collectionCounts = useMemo(() => {
+    const counts: Record<string, number> = { Tous: hymns.length };
+    for (const h of hymns) {
+      const col = h.collection || (h.custom ? 'Personnel' : 'Classiques');
+      counts[col] = (counts[col] || 0) + 1;
+    }
+    return counts;
+  }, [hymns]);
 
   // Manual box position & resize for Bible/Hymn projection
   const initialRect = liveScripture?.customRect || previewScripture?.customRect;
@@ -308,6 +343,19 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
         }
       }
 
+      // Offline-only starter pack (no remote getbible slug)
+      if (version.offlineOnly) {
+        if (!offlineHit) {
+          setChapterData(null);
+          setUsingOfflineData(false);
+          setBibleError(
+            `« ${version.shortLabel} » est un extrait local inclus (ex. Jean 3:16). Utilisez LSG 1910, Martin 1744 ou Darby FR pour télécharger la Bible complète hors ligne, ou importez votre fichier JSON.`
+          );
+        }
+        setLoadingBible(false);
+        return;
+      }
+
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         if (!offlineHit) {
           setChapterData(null);
@@ -356,36 +404,60 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     []
   );
 
-  const handleDownloadVersionOffline = async () => {
-    if (activeVersion.source === 'local' || downloadingVersion) return;
-    const slug = activeVersion.apiSlug || 'ls1910';
+  const handleDownloadVersionOffline = async (targetVersion?: BibleVersionDefinition) => {
+    const ver = targetVersion || activeVersion;
+    if (ver.source === 'local' || ver.offlineOnly || downloadingVersion) return;
+    const slug = ver.apiSlug || 'ls1910';
+    setDownloadingSlug(slug);
     setDownloadingVersion(true);
     setDownloadPct(5);
-    setDownloadLabel(`Préparation de ${activeVersion.shortLabel}…`);
+    setDownloadLabel(`Préparation de ${ver.shortLabel}…`);
     setBibleError(null);
+    setVersionNotice(null);
     try {
       const meta = await downloadBibleVersionOffline(
         slug,
-        activeVersion.name,
+        ver.name,
         (pct, label) => {
           setDownloadPct(pct);
           setDownloadLabel(label);
         }
       );
       setOfflineMeta((prev) => ({ ...prev, [slug]: meta }));
-      setUsingOfflineData(true);
-      void fetchChapter(bookNr, chapter, activeVersion);
+      setVersionNotice(`${ver.name} téléchargée et gardée hors ligne (${meta.chaptersCount} chapitres).`);
+      if (ver.id === activeVersion.id) {
+        setUsingOfflineData(true);
+        void fetchChapter(bookNr, chapter, ver);
+      }
     } catch (err) {
-      setBibleError(
+      const msg =
         err instanceof Error
           ? err.message
-          : 'Échec du téléchargement hors ligne.'
-      );
+          : 'Échec du téléchargement hors ligne.';
+      setBibleError(msg);
+      setVersionNotice(msg);
     } finally {
       window.setTimeout(() => {
         setDownloadingVersion(false);
+        setDownloadingSlug(null);
       }, 600);
     }
+  };
+
+  const handleDeleteOfflineCache = async (ver: BibleVersionDefinition) => {
+    const slug = ver.apiSlug;
+    if (!slug) return;
+    await deleteOfflineVersion(slug);
+    setOfflineMeta((prev) => {
+      const next = { ...prev };
+      delete next[slug];
+      return next;
+    });
+    // Clear client chapter cache entries for this version
+    for (const key of Array.from(chapterClientCache.keys())) {
+      if (key.startsWith(`${ver.id}:`)) chapterClientCache.delete(key);
+    }
+    setVersionNotice(`Cache hors ligne supprimé pour ${ver.shortLabel}.`);
   };
 
   useEffect(() => {
@@ -472,52 +544,165 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     }
   };
 
+  const resolveImportCollectionName = (): string => {
+    const typed = newCollectionName.trim();
+    if (typed) return typed;
+    if (importTargetCollection && importTargetCollection !== 'Tous') {
+      return importTargetCollection;
+    }
+    return 'Personnel';
+  };
+
+  const commitImportedHymns = async (
+    drafts: ReturnType<typeof parseBulkHymnsFile>,
+    targetCol: string,
+    replaceTarget: boolean
+  ) => {
+    if (drafts.length === 0) {
+      setHymnNotice('Aucun cantique valide trouvé. Vérifiez le format (.json, .txt, .csv, .xml, .cho).');
+      return;
+    }
+
+    // Persist newly created collection if not in defaults
+    if (!DEFAULT_HYMN_COLLECTIONS.includes(targetCol) && !customCollections.includes(targetCol)) {
+      const nextCols = [...customCollections, targetCol];
+      setCustomCollections(nextCols);
+      await saveCustomCollections(nextCols);
+    }
+
+    const baseList = replaceTarget
+      ? hymns.filter((h) => (h.collection || (h.custom ? 'Personnel' : 'Classiques')) !== targetCol)
+      : hymns;
+
+    const stamp = Date.now();
+    const newEntries: Hymn[] = drafts.map((item, i) => ({
+      id: `hymn-imp-${stamp}-${i}`,
+      number: item.number,
+      title: item.title,
+      author: item.author,
+      collection: item.collection || targetCol,
+      slides: item.slides,
+      custom: true,
+    }));
+
+    const merged = [...baseList, ...newEntries].sort((a, b) => {
+      const ca = a.collection || '';
+      const cb = b.collection || '';
+      if (ca !== cb) return ca.localeCompare(cb);
+      return a.number - b.number;
+    });
+    onSaveHymns(merged);
+    setHymnCollection(targetCol);
+    setImportTargetCollection(targetCol);
+    setNewCollectionName('');
+    setSelectedHymnId(newEntries[0].id);
+    setSelectedSlideIdx(0);
+    setHymnNotice(
+      `${newEntries.length} cantique${newEntries.length > 1 ? 's' : ''} enregistré${newEntries.length > 1 ? 's' : ''} hors ligne dans « ${targetCol} ».`
+    );
+  };
+
   const handleImportHymnsFile = async (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
-    const file = e.target.files?.[0];
+    const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!file) return;
+    if (files.length === 0) return;
+
+    setImportingHymns(true);
     try {
-      const raw = await file.text();
-      const startNum = Math.max(0, ...hymns.map((h) => h.number)) + 1;
-      const imported = parseBulkHymnsFile(raw, file.name, startNum);
-      if (imported.length === 0) {
-        setHymnNotice('Aucun cantique valide trouvé dans ce fichier.');
+      const targetCol = resolveImportCollectionName();
+      let nextNum = Math.max(0, ...hymns.filter((h) => h.collection === targetCol).map((h) => h.number)) + 1;
+      const collected: ReturnType<typeof parseBulkHymnsFile> = [];
+      let failed = 0;
+
+      for (const file of files) {
+        try {
+          const raw = await file.text();
+          const parsed = parseBulkHymnsFile(raw, file.name, nextNum);
+          if (parsed.length > 0) {
+            collected.push(...parsed);
+            nextNum = Math.max(nextNum + parsed.length, ...parsed.map((p) => p.number + 1));
+          }
+        } catch {
+          failed++;
+        }
+      }
+
+      if (collected.length === 0) {
+        setHymnNotice(
+          `Aucun cantique exploitable trouvé dans ${files.length} fichier${files.length > 1 ? 's' : ''}.`
+        );
         return;
       }
-      const newEntries: Hymn[] = imported.map((item, i) => ({
-        id: `hymn-imp-${Date.now()}-${i}`,
-        number: item.number,
-        title: item.title,
-        author: item.author,
-        slides: item.slides,
-        custom: true,
-      }));
-      const merged = [...hymns, ...newEntries].sort(
-        (a, b) => a.number - b.number
-      );
-      onSaveHymns(merged);
-      setSelectedHymnId(newEntries[0].id);
-      setSelectedSlideIdx(0);
-      setHymnNotice(
-        `${newEntries.length} cantique${newEntries.length > 1 ? 's' : ''} importé${newEntries.length > 1 ? 's' : ''} avec succès.`
-      );
+      await commitImportedHymns(collected, targetCol, importReplaceMode);
+      if (failed > 0) {
+        setHymnNotice(
+          `${collected.length} cantiques importés dans « ${targetCol} » (${failed} fichier(s) ignoré(s)).`
+        );
+      }
+      setShowBulkImport(false);
     } catch (err) {
       setHymnNotice(
         err instanceof Error ? err.message : 'Erreur lors de l’import.'
       );
+    } finally {
+      setImportingHymns(false);
     }
   };
 
+  const handleImportPastedHymns = async () => {
+    if (!bulkPasteText.trim()) return;
+    setImportingHymns(true);
+    try {
+      const targetCol = resolveImportCollectionName();
+      const startNum = Math.max(0, ...hymns.filter((h) => h.collection === targetCol).map((h) => h.number)) + 1;
+      const parsed = parseBulkHymnsFile(bulkPasteText, 'recueil.txt', startNum);
+      await commitImportedHymns(parsed, targetCol, importReplaceMode);
+      if (parsed.length > 0) {
+        setBulkPasteText('');
+        setShowBulkImport(false);
+      }
+    } catch (err) {
+      setHymnNotice(err instanceof Error ? err.message : 'Impossible de lire le texte collé.');
+    } finally {
+      setImportingHymns(false);
+    }
+  };
+
+  const handleDeleteCollection = async (colName: string) => {
+    if (colName === 'Tous') return;
+    const remaining = hymns.filter(
+      (h) => (h.collection || (h.custom ? 'Personnel' : 'Classiques')) !== colName
+    );
+    if (remaining.length === 0) {
+      setHymnNotice('Impossible de supprimer le dernier recueil contenant tous les cantiques.');
+      return;
+    }
+    onSaveHymns(remaining);
+    if (customCollections.includes(colName)) {
+      const nextCols = customCollections.filter((c) => c !== colName);
+      setCustomCollections(nextCols);
+      await saveCustomCollections(nextCols);
+    }
+    setHymnCollection('Tous');
+    setSelectedHymnId(remaining[0].id);
+    setHymnNotice(`Recueil « ${colName} » supprimé.`);
+  };
+
   const handleExportHymnsJson = () => {
-    const blob = new Blob([JSON.stringify(hymns, null, 2)], {
+    const scope =
+      hymnCollection === 'Tous'
+        ? hymns
+        : hymns.filter((h) => (h.collection || (h.custom ? 'Personnel' : 'Classiques')) === hymnCollection);
+    const blob = new Blob([JSON.stringify(scope, null, 2)], {
       type: 'application/json;charset=utf-8',
     });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `JT-STUDIO-2026-Cantiques-${hymns.length}.json`;
+    const label = hymnCollection === 'Tous' ? 'Tous' : hymnCollection.replace(/\s+/g, '-');
+    a.download = `JT-STUDIO-2026-Cantiques-${label}-${scope.length}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -1055,51 +1240,61 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                   </div>
 
                   {/* Offline Bible status & full-version download bar */}
-                  {activeVersion.source !== 'local' && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#262B34] bg-[#0F1216] px-2.5 py-1.5 text-[11px]">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className={`h-2 w-2 rounded-full shrink-0 ${
-                            offlineMeta[activeVersion.apiSlug || 'ls1910']?.complete
-                              ? 'bg-[#22C55E]'
-                              : usingOfflineData
-                                ? 'bg-amber-400'
-                                : 'bg-[#64748B]'
-                          }`}
-                        />
-                        <span className="truncate text-[#CBD5E1]">
-                          {downloadingVersion
-                            ? downloadLabel
-                            : offlineMeta[activeVersion.apiSlug || 'ls1910']?.complete
-                              ? `${activeVersion.shortLabel} prête hors ligne (${offlineMeta[activeVersion.apiSlug || 'ls1910'].chaptersCount} chap.)`
-                              : usingOfflineData
-                                ? `${activeVersion.shortLabel} · cache local actif`
-                                : `${activeVersion.shortLabel} · disponible en ligne (mise en cache auto)`}
-                        </span>
+                  {activeVersion.source !== 'local' && !activeVersion.offlineOnly && (
+                    <div className="space-y-1.5 rounded-md border border-[#262B34] bg-[#0F1216] px-2.5 py-1.5 text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`h-2 w-2 rounded-full shrink-0 ${
+                              offlineMeta[activeVersion.apiSlug || 'ls1910']?.complete
+                                ? 'bg-[#22C55E]'
+                                : usingOfflineData
+                                  ? 'bg-amber-400'
+                                  : 'bg-[#64748B]'
+                            }`}
+                          />
+                          <span className="truncate text-[#CBD5E1]">
+                            {downloadingVersion && downloadingSlug === activeVersion.apiSlug
+                              ? downloadLabel
+                              : offlineMeta[activeVersion.apiSlug || 'ls1910']?.complete
+                                ? `${activeVersion.shortLabel} prête hors ligne (${offlineMeta[activeVersion.apiSlug || 'ls1910'].chaptersCount} chap.)`
+                                : usingOfflineData
+                                  ? `${activeVersion.shortLabel} · cache local actif`
+                                  : `${activeVersion.shortLabel} · disponible à télécharger hors ligne`}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={downloadingVersion}
+                          onClick={() => void handleDownloadVersionOffline()}
+                          className="flex shrink-0 items-center gap-1 rounded border border-[#3B82F6]/50 bg-[#3B82F6]/15 px-2 py-1 text-[10px] font-semibold text-[#93C5FD] hover:bg-[#3B82F6]/25 disabled:opacity-50"
+                        >
+                          {downloadingVersion && downloadingSlug === activeVersion.apiSlug ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Download className="h-3 w-3" />
+                          )}
+                          <span>
+                            {downloadingVersion && downloadingSlug === activeVersion.apiSlug
+                              ? `${downloadPct}%`
+                              : offlineMeta[activeVersion.apiSlug || 'ls1910']?.complete
+                                ? 'Mettre à jour'
+                                : 'Télécharger'}
+                          </span>
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        disabled={downloadingVersion}
-                        onClick={() => void handleDownloadVersionOffline()}
-                        className="flex shrink-0 items-center gap-1 rounded border border-[#3B82F6]/50 bg-[#3B82F6]/15 px-2 py-1 text-[10px] font-semibold text-[#93C5FD] hover:bg-[#3B82F6]/25 disabled:opacity-50"
-                      >
-                        {downloadingVersion ? (
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                        ) : (
-                          <Download className="h-3 w-3" />
-                        )}
-                        <span>
-                          {downloadingVersion
-                            ? `${downloadPct}%`
-                            : offlineMeta[activeVersion.apiSlug || 'ls1910']?.complete
-                              ? 'Mettre à jour'
-                              : 'Télécharger hors ligne'}
-                        </span>
-                      </button>
+                      {downloadingVersion && downloadingSlug === activeVersion.apiSlug && (
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1C2128]">
+                          <div
+                            className="h-full bg-[#3B82F6] transition-all duration-300"
+                            style={{ width: `${downloadPct}%` }}
+                          />
+                        </div>
+                      )}
                     </div>
                   )}
 
-                  {/* Version quick bar: show active full name + add/manage custom versions */}
+                  {/* Version quick bar: show active full name + open full Versions & Downloads catalog */}
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px]">
                     <div className="flex items-center gap-1.5 text-[#94A3B8] min-w-0">
                       <span className="truncate">
@@ -1122,18 +1317,202 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                         </button>
                       )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowAddVersion((v) => !v);
-                        setNewVersionError(null);
-                      }}
-                      className="flex items-center gap-1 rounded border border-[#3B82F6]/40 bg-[#3B82F6]/10 px-2 py-0.5 text-[10px] font-semibold text-[#93C5FD] hover:bg-[#3B82F6]/20 whitespace-nowrap"
-                    >
-                      <Plus className="h-3 w-3" />
-                      <span>Ajouter une version</span>
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowVersionsManager((v) => !v);
+                          setVersionNotice(null);
+                        }}
+                        className={`flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap transition-colors ${
+                          showVersionsManager
+                            ? 'border-[#22C55E]/60 bg-[#22C55E]/20 text-[#86EFAC]'
+                            : 'border-[#3B82F6]/40 bg-[#3B82F6]/15 text-[#93C5FD] hover:bg-[#3B82F6]/25'
+                        }`}
+                      >
+                        <Download className="h-3 w-3" />
+                        <span>
+                          Versions &amp; Téléchargements ({allVersions.length})
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowAddVersion((v) => !v);
+                          setNewVersionError(null);
+                        }}
+                        className="flex items-center gap-1 rounded border border-[#2C333F] bg-[#181C22] px-2 py-0.5 text-[10px] font-semibold text-[#CBD5E1] hover:text-white whitespace-nowrap"
+                      >
+                        <Plus className="h-3 w-3" />
+                        <span>Importer</span>
+                      </button>
+                    </div>
                   </div>
+
+                  {/* Full catalog of ALL Bible versions with 1-click download & permanent offline storage */}
+                  {showVersionsManager && (
+                    <div className="rounded-lg border border-[#2C333F] bg-[#0D1015] p-2.5 space-y-2 text-xs">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <div className="text-[11px] font-bold text-white">
+                            Toutes les versions de la Bible ({allVersions.length})
+                          </div>
+                          <div className="text-[10px] text-[#94A3B8]">
+                            Téléchargez une version pour la garder définitivement hors ligne dans JT STUDIO 2026.
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowVersionsManager(false)}
+                          className="rounded px-2 py-0.5 text-[10px] text-[#94A3B8] hover:bg-[#1E242D] hover:text-white"
+                        >
+                          Fermer
+                        </button>
+                      </div>
+
+                      {versionNotice && (
+                        <div className="rounded border border-[#3B82F6]/35 bg-[#131C2B] px-2.5 py-1.5 text-[11px] text-[#93C5FD]">
+                          {versionNotice}
+                        </div>
+                      )}
+
+                      {downloadingVersion && (
+                        <div className="space-y-1 rounded border border-[#3B82F6]/40 bg-[#101827] px-2.5 py-2">
+                          <div className="flex items-center justify-between text-[11px] text-[#BFDBFE]">
+                            <span className="flex items-center gap-1.5 truncate">
+                              <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                              {downloadLabel}
+                            </span>
+                            <span className="font-mono font-bold">{downloadPct}%</span>
+                          </div>
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#1E293B]">
+                            <div
+                              className="h-full bg-[#3B82F6] transition-all duration-300"
+                              style={{ width: `${downloadPct}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="max-h-56 overflow-y-auto space-y-1 pr-1">
+                        {allVersions.map((ver) => {
+                          const slug = ver.apiSlug || '';
+                          const meta = slug ? offlineMeta[slug] : undefined;
+                          const isReady = ver.source === 'local' || Boolean(meta?.complete);
+                          const isPartial = Boolean(meta && !meta.complete);
+                          const isCurrent = ver.id === activeVersion.id;
+                          const isBusy = downloadingVersion && downloadingSlug === slug;
+
+                          return (
+                            <div
+                              key={ver.id}
+                              className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 transition-colors ${
+                                isCurrent
+                                  ? 'border-[#3B82F6]/60 bg-[#3B82F6]/10'
+                                  : 'border-[#232830] bg-[#14181F] hover:border-[#374151]'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono text-[10px] font-bold text-[#60A5FA]">
+                                    {ver.shortLabel}
+                                  </span>
+                                  <span className="truncate text-[11px] font-semibold text-white">
+                                    {ver.name}
+                                  </span>
+                                  <span className="text-[10px] text-[#64748B]">
+                                    • {ver.language}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 text-[10px]">
+                                  {ver.source === 'local' ? (
+                                    <span className="text-[#4ADE80]">
+                                      Importée localement ({Object.keys(ver.localChapters || {}).length} chap.)
+                                    </span>
+                                  ) : ver.offlineOnly ? (
+                                    <span className="text-amber-300">
+                                      Pack extrait inclus (hors ligne)
+                                    </span>
+                                  ) : isReady ? (
+                                    <span className="text-[#4ADE80]">
+                                      Hors ligne prêt ({meta?.chaptersCount} chapitres)
+                                    </span>
+                                  ) : isPartial ? (
+                                    <span className="text-amber-300">
+                                      Partiel ({meta?.chaptersCount} chap. en cache)
+                                    </span>
+                                  ) : (
+                                    <span className="text-[#94A3B8]">
+                                      Prête à télécharger pour usage hors ligne
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedVersionId(ver.id)}
+                                  className={`rounded px-2 py-1 text-[10px] font-semibold ${
+                                    isCurrent
+                                      ? 'bg-[#22C55E]/20 text-[#86EFAC] border border-[#22C55E]/40'
+                                      : 'bg-[#1F2530] text-[#CBD5E1] hover:bg-[#2C3545] hover:text-white'
+                                  }`}
+                                >
+                                  {isCurrent ? 'Active' : 'Utiliser'}
+                                </button>
+
+                                {ver.source !== 'local' && !ver.offlineOnly && (
+                                  <button
+                                    type="button"
+                                    disabled={downloadingVersion}
+                                    onClick={() => void handleDownloadVersionOffline(ver)}
+                                    className={`flex items-center gap-1 rounded px-2 py-1 text-[10px] font-semibold disabled:opacity-50 ${
+                                      isReady
+                                        ? 'border border-[#22C55E]/40 bg-[#22C55E]/10 text-[#86EFAC] hover:bg-[#22C55E]/20'
+                                        : 'bg-[#3B82F6] text-white hover:bg-[#2563EB]'
+                                    }`}
+                                    title={isReady ? 'Mettre à jour le cache hors ligne' : 'Télécharger cette version complète'}
+                                  >
+                                    {isBusy ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : isReady ? (
+                                      <Check className="h-3 w-3" />
+                                    ) : (
+                                      <Download className="h-3 w-3" />
+                                    )}
+                                    <span>{isBusy ? `${downloadPct}%` : isReady ? 'Hors ligne' : 'Télécharger'}</span>
+                                  </button>
+                                )}
+
+                                {ver.source !== 'local' && !ver.offlineOnly && meta && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteOfflineCache(ver)}
+                                    className="rounded border border-[#2C333F] p-1 text-[#94A3B8] hover:border-[#EF4444]/60 hover:text-[#FCA5A5]"
+                                    title="Supprimer le cache hors ligne"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                )}
+
+                                {ver.custom && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteCustomVersion(ver.id)}
+                                    className="rounded border border-[#EF4444]/40 p-1 text-[#FCA5A5] hover:bg-[#EF4444]/20"
+                                    title="Supprimer cette version personnalisée"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   {showAddVersion && (
                     <div className="rounded-lg border border-[#2C333F] bg-[#101318] p-2.5 space-y-2 text-xs">
@@ -1204,7 +1583,7 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                             type="text"
                             value={newVersionSlug}
                             onChange={(e) => setNewVersionSlug(e.target.value)}
-                            placeholder="Code getbible.net (ex. schlachter, asv, luther1912)"
+                            placeholder="Code getbible.net (ex. schlachter, asv, luther1545, giovanni)"
                             className="min-w-[180px] flex-1 rounded border border-[#2C333F] bg-[#0D0F12] px-2 py-1.5 font-mono text-[11px] text-white outline-none focus:border-[#3B82F6]"
                           />
                           <button
@@ -1427,24 +1806,34 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                         <input
                           ref={hymnFileInputRef}
                           type="file"
-                          accept=".json,.txt,application/json,text/plain"
+                          multiple
+                          accept=".json,.txt,.csv,.xml,.cho,.pro,.chopro,application/json,text/plain,text/csv,application/xml,text/xml"
                           onChange={(e) => void handleImportHymnsFile(e)}
                           className="hidden"
                         />
                         <button
                           type="button"
-                          onClick={() => hymnFileInputRef.current?.click()}
-                          className="flex min-h-[36px] items-center gap-1 rounded-md border border-[#2C333F] bg-[#1A1E24] px-2.5 text-xs font-medium text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white whitespace-nowrap"
-                          title="Importer des cantiques (.txt séparés par === ou .json)"
+                          onClick={() => {
+                            setShowBulkImport((v) => !v);
+                            if (hymnCollection !== 'Tous') {
+                              setImportTargetCollection(hymnCollection);
+                            }
+                          }}
+                          className={`flex min-h-[36px] items-center gap-1 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap transition-colors ${
+                            showBulkImport
+                              ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                              : 'border-[#2C333F] bg-[#1A1E24] text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white'
+                          }`}
+                          title="Importer un recueil complet (.json, .txt, .csv, .xml OpenLP/OpenSong, ChordPro ou texte collé)"
                         >
                           <Upload className="h-3.5 w-3.5" />
-                          <span>Importer</span>
+                          <span>Importer recueil</span>
                         </button>
                         <button
                           type="button"
                           onClick={handleExportHymnsJson}
                           className="flex min-h-[36px] w-9 items-center justify-center rounded-md border border-[#2C333F] bg-[#1A1E24] text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white"
-                          title="Exporter tous les cantiques (.json)"
+                          title={`Exporter ${hymnCollection === 'Tous' ? 'tous les cantiques' : hymnCollection} (.json)`}
                           aria-label="Exporter les cantiques"
                         >
                           <Download className="h-3.5 w-3.5" />
@@ -1467,22 +1856,143 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                           <span>Nouveau</span>
                         </button>
                       </div>
-                      {/* Collection tabs: Chants de Victoire, Nyimbo za Mungu, Nyimbo za Wokovu */}
+
+                      {/* Full Hymnbook Bulk Import Panel */}
+                      {showBulkImport && (
+                        <div className="rounded-lg border border-[#3B82F6]/40 bg-[#0D1117] p-3 space-y-2.5 text-xs">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <div className="text-[11px] font-bold text-white">
+                                Importation complète de cantiques et recueils
+                              </div>
+                              <div className="text-[10px] text-[#94A3B8]">
+                                Formats acceptés : <strong className="text-[#CBD5E1]">JSON, TXT, CSV, XML (OpenLP/OpenSong), ChordPro (.cho/.pro)</strong>. Sélection multiple possible. Stockage hors ligne illimité.
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setShowBulkImport(false)}
+                              className="text-[#94A3B8] hover:text-white"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            <label className="space-y-1">
+                              <span className="text-[10px] font-semibold uppercase tracking-wide text-[#94A3B8]">
+                                Recueil de destination
+                              </span>
+                              <select
+                                value={importTargetCollection}
+                                onChange={(e) => setImportTargetCollection(e.target.value)}
+                                className="w-full rounded border border-[#2C333F] bg-[#14181F] px-2 py-1.5 text-[11px] text-white outline-none focus:border-[#3B82F6]"
+                              >
+                                {allCollections
+                                  .filter((c) => c !== 'Tous')
+                                  .map((c) => (
+                                    <option key={c} value={c}>
+                                      {c}
+                                    </option>
+                                  ))}
+                              </select>
+                            </label>
+                            <label className="space-y-1">
+                              <span className="text-[10px] font-semibold uppercase tracking-wide text-[#94A3B8]">
+                                Ou créer un nouveau recueil
+                              </span>
+                              <input
+                                type="text"
+                                value={newCollectionName}
+                                onChange={(e) => setNewCollectionName(e.target.value)}
+                                placeholder="Ex. Chants de Louange 2026, Tenzi za Rohoni…"
+                                className="w-full rounded border border-[#2C333F] bg-[#14181F] px-2 py-1.5 text-[11px] text-white placeholder:text-[#64748B] outline-none focus:border-[#3B82F6]"
+                              />
+                            </label>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="flex items-center gap-1.5 text-[11px] text-[#CBD5E1] cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={importReplaceMode}
+                                onChange={(e) => setImportReplaceMode(e.target.checked)}
+                                className="rounded border-[#2C333F]"
+                              />
+                              <span>Remplacer les cantiques existants de ce recueil</span>
+                            </label>
+
+                            <button
+                              type="button"
+                              disabled={importingHymns}
+                              onClick={() => hymnFileInputRef.current?.click()}
+                              className="flex items-center gap-1.5 rounded bg-[#3B82F6] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#2563EB] disabled:opacity-50"
+                            >
+                              {importingHymns ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Upload className="h-3.5 w-3.5" />
+                              )}
+                              <span>Choisir fichier(s)</span>
+                            </button>
+                          </div>
+
+                          <div className="space-y-1.5 pt-1 border-t border-[#232830]">
+                            <div className="text-[10px] text-[#94A3B8]">
+                              Ou collez directement un recueil complet (séparez les cantiques par <code className="text-[#CBD5E1]">===</code>, <code className="text-[#CBD5E1]">---</code> ou <code className="text-[#CBD5E1]">Cantique 1</code> / <code className="text-[#CBD5E1]">#1</code>) :
+                            </div>
+                            <textarea
+                              rows={3}
+                              value={bulkPasteText}
+                              onChange={(e) => setBulkPasteText(e.target.value)}
+                              placeholder={'#1 À Toi la gloire\n[Couplet 1]\nÀ toi la gloire, ô Ressuscité !\n\n[Refrain]\nÀ toi la gloire !\n===\n#2 Grand Dieu nous te bénissons\n[Couplet 1]\nGrand Dieu...'}
+                              className="w-full rounded border border-[#2C333F] bg-[#14181F] p-2 font-mono text-[11px] text-white placeholder:text-[#64748B] outline-none focus:border-[#3B82F6]"
+                            />
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                disabled={!bulkPasteText.trim() || importingHymns}
+                                onClick={() => void handleImportPastedHymns()}
+                                className="flex items-center gap-1 rounded bg-[#16A34A] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#15803D] disabled:opacity-40"
+                              >
+                                <Check className="h-3 w-3" />
+                                <span>Importer le texte collé</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Collection tabs with song counts: Chants de Victoire, Nyimbo za Mungu, Nyimbo za Wokovu + custom */}
                       <div className="flex items-center gap-1.5 overflow-x-auto pt-0.5">
-                        {HYMN_COLLECTIONS.map((col) => (
-                          <button
-                            key={col}
-                            type="button"
-                            onClick={() => setHymnCollection(col)}
-                            className={`rounded-md px-2.5 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
-                              hymnCollection === col
-                                ? 'bg-[#3B82F6] text-white'
-                                : 'bg-[#0D0F12] text-[#94A3B8] border border-[#232830] hover:text-white'
-                            }`}
-                          >
-                            {col}
-                          </button>
-                        ))}
+                        {allCollections.map((col) => {
+                          const isCustomCol = customCollections.includes(col);
+                          return (
+                            <div key={col} className="flex items-center shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setHymnCollection(col)}
+                                className={`rounded-md px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                                  hymnCollection === col
+                                    ? 'bg-[#3B82F6] text-white'
+                                    : 'bg-[#0D0F12] text-[#94A3B8] border border-[#232830] hover:text-white'
+                                }`}
+                              >
+                                {col} <span className="opacity-75">({collectionCounts[col] || 0})</span>
+                              </button>
+                              {isCustomCol && hymnCollection === col && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDeleteCollection(col)}
+                                  className="ml-1 rounded border border-[#EF4444]/40 p-1 text-[#FCA5A5] hover:bg-[#EF4444]/20"
+                                  title={`Supprimer le recueil « ${col} »`}
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                       {hymnNotice && (
                         <div className="flex items-center justify-between rounded border border-[#3B82F6]/30 bg-[#131C2B] px-2.5 py-1 text-[11px] text-[#93C5FD]">

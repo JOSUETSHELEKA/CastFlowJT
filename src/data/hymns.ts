@@ -1,12 +1,6 @@
-export type HymnCollection =
-  | 'Tous'
-  | 'Chants de Victoire'
-  | 'Nyimbo za Mungu'
-  | 'Nyimbo za Wokovu'
-  | 'Classiques'
-  | 'Personnel';
+export type HymnCollection = string;
 
-export const HYMN_COLLECTIONS: HymnCollection[] = [
+export const DEFAULT_HYMN_COLLECTIONS: string[] = [
   'Tous',
   'Chants de Victoire',
   'Nyimbo za Mungu',
@@ -14,6 +8,8 @@ export const HYMN_COLLECTIONS: HymnCollection[] = [
   'Classiques',
   'Personnel',
 ];
+
+export const HYMN_COLLECTIONS: string[] = DEFAULT_HYMN_COLLECTIONS;
 
 export interface HymnSlide {
   label: string;
@@ -24,7 +20,7 @@ export interface Hymn {
   id: string;
   number: number;
   title: string;
-  collection?: Exclude<HymnCollection, 'Tous'>;
+  collection?: string;
   author?: string;
   slides: HymnSlide[];
   custom?: boolean;

@@ -15,6 +15,8 @@ import {
 interface TvChannelModalProps {
   roomId: string;
   isOnAir: boolean;
+  audioLevel?: number;
+  programCanvasRef?: React.RefObject<HTMLCanvasElement | null>;
   viewerCount: number;
   channelName: string;
   channelSlogan: string;
@@ -45,6 +47,8 @@ const TV_BITRATE_PRESETS = [
 export const TvChannelModal: React.FC<TvChannelModalProps> = ({
   roomId,
   isOnAir,
+  audioLevel = 0,
+  programCanvasRef,
   viewerCount,
   channelName,
   channelSlogan,
@@ -59,6 +63,7 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
 }) => {
   const [copied, setCopied] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState('');
+  const miniPreviewRef = React.useRef<HTMLCanvasElement | null>(null);
 
   const watchUrl = `${window.location.origin}/?tv=${encodeURIComponent(roomId)}`;
 
@@ -67,6 +72,18 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
       .then(setQrDataUrl)
       .catch(() => {});
   }, [watchUrl]);
+
+  useEffect(() => {
+    const src = programCanvasRef?.current;
+    const dst = miniPreviewRef.current;
+    if (!src || !dst) return;
+    const timer = window.setInterval(() => {
+      const ctx = dst.getContext('2d');
+      if (!ctx || !src.width || !src.height) return;
+      ctx.drawImage(src, 0, 0, dst.width, dst.height);
+    }, 150);
+    return () => window.clearInterval(timer);
+  }, [programCanvasRef]);
 
   const handleCopy = () => {
     void navigator.clipboard?.writeText(watchUrl).then(() => {
@@ -95,7 +112,7 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                 )}
               </div>
               <p className="text-xs text-[#94A3B8]">
-                Diffusez votre écran Direct (vidéo + son) en ligne 24h/24 pour vos téléspectateurs
+                Diffusez votre écran Direct (vidéo + son) compatible PC, Android &amp; iPhone
               </p>
             </div>
           </div>
@@ -111,6 +128,32 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
 
         <div className="grid flex-1 grid-cols-1 gap-4 overflow-y-auto p-4 sm:p-5 md:grid-cols-2">
           <div className="space-y-4">
+            <div className="overflow-hidden rounded-xl border border-[#262B34] bg-black">
+              <div className="relative aspect-video w-full bg-black">
+                <canvas
+                  ref={miniPreviewRef}
+                  width={480}
+                  height={270}
+                  className="h-full w-full object-contain"
+                />
+                <span className="absolute left-2 top-2 rounded bg-black/70 px-2 py-0.5 text-[10px] font-bold text-white">
+                  {isOnAir ? '● EN ONDE TV' : 'APERÇU DU DIRECT'}
+                </span>
+              </div>
+              {isOnAir && (
+                <div className="flex items-center gap-2 bg-[#0D1015] px-3 py-1.5 text-[10px]">
+                  <span className="text-[#94A3B8]">Son TV</span>
+                  <div className="h-2 flex-1 overflow-hidden rounded-full bg-[#1C222C]">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-[#22C55E] via-[#FACC15] to-[#3B82F6] transition-all duration-100"
+                      style={{ width: `${Math.min(100, Math.round(audioLevel * 100))}%` }}
+                    />
+                  </div>
+                  <span className="font-mono text-[#CBD5E1]">{Math.round(audioLevel * 100)}%</span>
+                </div>
+              )}
+            </div>
+
             <div className="rounded-xl border border-[#262B34] bg-[#161B23] p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold uppercase tracking-wide text-[#94A3B8]">
@@ -146,7 +189,7 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
             <div className="rounded-xl border border-[#262B34] bg-[#161B23] p-4 space-y-3">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-bold uppercase tracking-wide text-[#94A3B8]">
-                  Débit de la chaîne TV
+                  Qualité &amp; Débit TV
                 </span>
                 <span className="font-mono font-semibold text-[#93C5FD]">
                   {bitrateKbps >= 1000
@@ -180,7 +223,7 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                 ))}
               </div>
               <p className="text-[10px] text-[#64748B]">
-                Ajustable dès 100 kbps pour les connexions Internet lentes ou mobiles.
+                Ajustable dès 100 kbps — résolution et fréquence d’images s’adaptent automatiquement à votre débit.
               </p>
 
               {!isOnAir ? (

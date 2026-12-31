@@ -353,6 +353,69 @@ export class StudioAudioEngine {
     }
   }
 
+  /**
+   * Captures live mixed studio audio (mic + media/MP3/video + duplex guests)
+   * as downsampled Int16LE PCM frames for universal WebSocket playback (Chrome,
+   * Firefox, Edge, Safari/iOS). Returns a cleanup stop() function.
+   */
+  public startMasterPcmTap(
+    onChunk: (pcmInt16: Int16Array, level: number) => void,
+    targetSampleRate = 24000
+  ): { stop: () => void; sampleRate: number } | null {
+    const stream = this.ensureMasterAudioStream();
+    const ctx = this.ctx;
+    if (!stream || !ctx || stream.getAudioTracks().length === 0) {
+      return null;
+    }
+    const source = ctx.createMediaStreamSource(stream);
+    const bufferSize = 4096;
+    const processor = ctx.createScriptProcessor(bufferSize, 2, 1);
+    const silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
+
+    const srcRate = ctx.sampleRate;
+    const ratio = srcRate / targetSampleRate;
+
+    processor.onaudioprocess = (ev) => {
+      const left = ev.inputBuffer.getChannelData(0);
+      const right = ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : left;
+      const outLen = Math.max(1, Math.floor(left.length / ratio));
+      const pcm = new Int16Array(outLen);
+      let sumSq = 0;
+      for (let i = 0; i < outLen; i++) {
+        const start = Math.floor(i * ratio);
+        const end = Math.min(left.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+        let acc = 0;
+        for (let j = start; j < end; j++) {
+          acc += 0.5 * (left[j] + right[j]);
+        }
+        const sample = Math.max(-1, Math.min(1, acc / (end - start)));
+        sumSq += sample * sample;
+        pcm[i] = sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767);
+      }
+      const rms = Math.min(1, Math.sqrt(sumSq / outLen) * 3.2);
+      onChunk(pcm, rms);
+    };
+
+    source.connect(processor);
+    processor.connect(silentGain);
+    silentGain.connect(ctx.destination);
+
+    return {
+      sampleRate: targetSampleRate,
+      stop: () => {
+        try {
+          processor.onaudioprocess = null;
+          source.disconnect();
+          processor.disconnect();
+          silentGain.disconnect();
+        } catch {
+          // ignore
+        }
+      },
+    };
+  }
+
   public async setOutputDevice(deviceId: string): Promise<boolean> {
     const ctx = this.ensureContext() as AudioContext & {
       setSinkId?: (id: string) => Promise<void>;

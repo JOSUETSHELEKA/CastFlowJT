@@ -2005,6 +2005,9 @@ async function startServer() {
   });
 
   // === 24/7 Web Radio WebSocket Relay (/ws/radio) ===
+  // Uses tagged binary frames:
+  //   0x01 + Int16LE PCM payload (universal playback on ALL browsers including iOS Safari)
+  //   0x02 + WebM/Opus payload (legacy/fallback)
   interface RadioRoomState {
     hostWs: WebSocket | null;
     listeners: Set<WebSocket>;
@@ -2012,12 +2015,14 @@ async function startServer() {
     stationName: string;
     stationSlogan: string;
     nowPlaying: string;
+    sampleRate: number;
+    audioMode: 'pcm' | 'webm';
     initChunk: Buffer | null;
   }
   const radioRooms = new Map<string, RadioRoomState>();
   const radioWss = new WebSocketServer({
     noServer: true,
-    maxPayload: 256 * 1024,
+    maxPayload: 512 * 1024,
   });
 
   const broadcastRadioMeta = (room: RadioRoomState) => {
@@ -2027,6 +2032,8 @@ async function startServer() {
       stationName: room.stationName,
       stationSlogan: room.stationSlogan,
       nowPlaying: room.nowPlaying,
+      sampleRate: room.sampleRate,
+      audioMode: room.audioMode,
       listeners: room.listeners.size,
     });
     if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
@@ -2058,7 +2065,11 @@ async function startServer() {
           : Array.isArray(data)
             ? Buffer.concat(data)
             : Buffer.from(data as ArrayBuffer);
-        if (!room.initChunk) room.initChunk = buf;
+        if (buf.length < 2) return;
+        // Cache init chunk only for WebM mode (tag 0x02)
+        if (buf[0] === 0x02 && !room.initChunk) {
+          room.initChunk = buf;
+        }
         room.listeners.forEach((listener) => {
           if (listener.readyState === WebSocket.OPEN && listener.bufferedAmount < 512 * 1024) {
             listener.send(buf, { binary: true });
@@ -2078,6 +2089,11 @@ async function startServer() {
       if (msg.type === 'radio:host-start' && rid) {
         role = 'host';
         roomId = rid;
+        const sampleRate =
+          typeof msg.sampleRate === 'number' && msg.sampleRate >= 8000 && msg.sampleRate <= 48000
+            ? Math.round(msg.sampleRate)
+            : 24000;
+        const audioMode: 'pcm' | 'webm' = msg.audioMode === 'webm' ? 'webm' : 'pcm';
         let room = radioRooms.get(rid);
         if (!room) {
           room = {
@@ -2087,6 +2103,8 @@ async function startServer() {
             stationName: sanitizeText(msg.stationName, 80) || 'JT STUDIO 2026 Radio',
             stationSlogan: sanitizeText(msg.stationSlogan, 120) || '24h/24 en direct',
             nowPlaying: sanitizeText(msg.nowPlaying, 120) || 'En direct',
+            sampleRate,
+            audioMode,
             initChunk: null,
           };
           radioRooms.set(rid, room);
@@ -2094,6 +2112,8 @@ async function startServer() {
           room.hostWs = ws;
           room.onAir = true;
           room.initChunk = null;
+          room.sampleRate = sampleRate;
+          room.audioMode = audioMode;
           if (msg.stationName) room.stationName = sanitizeText(msg.stationName, 80);
           if (msg.stationSlogan) room.stationSlogan = sanitizeText(msg.stationSlogan, 120);
           if (msg.nowPlaying) room.nowPlaying = sanitizeText(msg.nowPlaying, 120);
@@ -2101,14 +2121,14 @@ async function startServer() {
         broadcastRadioMeta(room);
       } else if (msg.type === 'radio:host-meta' && roomId) {
         const room = radioRooms.get(roomId);
-        if (!room) return;
+        if (!room || role !== 'host') return;
         if (msg.stationName) room.stationName = sanitizeText(msg.stationName, 80);
         if (msg.stationSlogan) room.stationSlogan = sanitizeText(msg.stationSlogan, 120);
         if (msg.nowPlaying) room.nowPlaying = sanitizeText(msg.nowPlaying, 120);
         broadcastRadioMeta(room);
       } else if (msg.type === 'radio:host-stop' && roomId) {
         const room = radioRooms.get(roomId);
-        if (!room) return;
+        if (!room || role !== 'host') return;
         room.onAir = false;
         room.initChunk = null;
         broadcastRadioMeta(room);
@@ -2124,13 +2144,15 @@ async function startServer() {
             stationName: 'JT STUDIO 2026 Radio',
             stationSlogan: '24h/24 en direct',
             nowPlaying: 'En attente du flux...',
+            sampleRate: 24000,
+            audioMode: 'pcm',
             initChunk: null,
           };
           radioRooms.set(rid, room);
         }
         room.listeners.add(ws);
         broadcastRadioMeta(room);
-        if (room.onAir && room.initChunk && ws.readyState === WebSocket.OPEN) {
+        if (room.onAir && room.audioMode === 'webm' && room.initChunk && ws.readyState === WebSocket.OPEN) {
           ws.send(room.initChunk, { binary: true });
         }
       }
@@ -2156,6 +2178,10 @@ async function startServer() {
   });
 
   // === 24/7 Online TV Channel WebSocket Relay (/ws/tv) ===
+  // Universal tagged binary frames so EVERY device (Chrome, Firefox, Edge, Safari/iOS) plays live TV + sound:
+  //   0x01 + Int16LE PCM audio chunk (24 kHz mono)
+  //   0x02 + JPEG video frame snapshot (instant live video, zero MSE/codec failures)
+  //   0x03 + WebM/VP8 chunk (optional high-fps stream)
   interface TvRoomState {
     hostWs: WebSocket | null;
     viewers: Set<WebSocket>;
@@ -2164,6 +2190,8 @@ async function startServer() {
     channelSlogan: string;
     nowPlaying: string;
     bitrateKbps: number;
+    sampleRate: number;
+    lastFrame: Buffer | null;
     initChunk: Buffer | null;
     mimeType: string;
   }
@@ -2181,6 +2209,7 @@ async function startServer() {
       channelSlogan: room.channelSlogan,
       nowPlaying: room.nowPlaying,
       bitrateKbps: room.bitrateKbps,
+      sampleRate: room.sampleRate,
       mimeType: room.mimeType,
       viewers: room.viewers.size,
     });
@@ -2213,9 +2242,16 @@ async function startServer() {
           : Array.isArray(data)
             ? Buffer.concat(data)
             : Buffer.from(data as ArrayBuffer);
-        if (!room.initChunk) room.initChunk = buf;
+        if (buf.length < 2) return;
+        const tag = buf[0];
+        if (tag === 0x02) {
+          room.lastFrame = buf;
+        } else if (tag === 0x03 && !room.initChunk) {
+          room.initChunk = buf;
+        }
+        const maxBuf = tag === 0x01 ? 512 * 1024 : 1536 * 1024;
         room.viewers.forEach((viewer) => {
-          if (viewer.readyState === WebSocket.OPEN && viewer.bufferedAmount < 2 * 1024 * 1024) {
+          if (viewer.readyState === WebSocket.OPEN && viewer.bufferedAmount < maxBuf) {
             viewer.send(buf, { binary: true });
           }
         });
@@ -2237,6 +2273,10 @@ async function startServer() {
           typeof msg.bitrateKbps === 'number' && Number.isFinite(msg.bitrateKbps)
             ? Math.max(100, Math.min(100000, Math.round(msg.bitrateKbps)))
             : 1500;
+        const sampleRate =
+          typeof msg.sampleRate === 'number' && msg.sampleRate >= 8000 && msg.sampleRate <= 48000
+            ? Math.round(msg.sampleRate)
+            : 24000;
         const mimeType =
           typeof msg.mimeType === 'string' && msg.mimeType.startsWith('video/webm')
             ? sanitizeText(msg.mimeType, 80)
@@ -2251,6 +2291,8 @@ async function startServer() {
             channelSlogan: sanitizeText(msg.channelSlogan, 120) || 'Votre chaîne en direct 24h/24',
             nowPlaying: sanitizeText(msg.nowPlaying, 120) || 'Émission en direct',
             bitrateKbps: bitrate,
+            sampleRate,
+            lastFrame: null,
             initChunk: null,
             mimeType,
           };
@@ -2258,8 +2300,10 @@ async function startServer() {
         } else {
           room.hostWs = ws;
           room.onAir = true;
+          room.lastFrame = null;
           room.initChunk = null;
           room.bitrateKbps = bitrate;
+          room.sampleRate = sampleRate;
           room.mimeType = mimeType;
           if (msg.channelName) room.channelName = sanitizeText(msg.channelName, 80);
           if (msg.channelSlogan) room.channelSlogan = sanitizeText(msg.channelSlogan, 120);
@@ -2280,6 +2324,7 @@ async function startServer() {
         const room = tvRooms.get(roomId);
         if (!room || role !== 'host') return;
         room.onAir = false;
+        room.lastFrame = null;
         room.initChunk = null;
         broadcastTvMeta(room);
       } else if (msg.type === 'tv:watch' && rid) {
@@ -2295,6 +2340,8 @@ async function startServer() {
             channelSlogan: 'Votre chaîne en direct 24h/24',
             nowPlaying: 'En attente du direct...',
             bitrateKbps: 1500,
+            sampleRate: 24000,
+            lastFrame: null,
             initChunk: null,
             mimeType: 'video/webm;codecs=vp8,opus',
           };
@@ -2302,8 +2349,11 @@ async function startServer() {
         }
         room.viewers.add(ws);
         broadcastTvMeta(room);
-        if (room.onAir && room.initChunk && ws.readyState === WebSocket.OPEN) {
-          ws.send(room.initChunk, { binary: true });
+        if (room.onAir && room.lastFrame && ws.readyState === WebSocket.OPEN) {
+          ws.send(room.lastFrame, { binary: true });
+        }
+        if (room.onAir && room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+          room.hostWs.send(JSON.stringify({ type: 'tv:viewer-joined', viewers: room.viewers.size }));
         }
       }
     });
@@ -2315,6 +2365,7 @@ async function startServer() {
       if (role === 'host' && room.hostWs === ws) {
         room.hostWs = null;
         room.onAir = false;
+        room.lastFrame = null;
         room.initChunk = null;
         broadcastTvMeta(room);
       } else if (role === 'viewer') {

@@ -18,6 +18,7 @@ import { RadioTrack } from '../types/studio';
 interface RadioModalProps {
   roomId: string;
   isOnAir: boolean;
+  audioLevel?: number;
   listenerCount: number;
   stationName: string;
   stationSlogan: string;
@@ -38,6 +39,7 @@ interface RadioModalProps {
 export const RadioModal: React.FC<RadioModalProps> = ({
   roomId,
   isOnAir,
+  audioLevel = 0,
   listenerCount,
   stationName,
   stationSlogan,
@@ -89,7 +91,7 @@ export const RadioModal: React.FC<RadioModalProps> = ({
                 )}
               </div>
               <p className="text-xs text-[#94A3B8]">
-                Diffusez votre son en continu sur Internet et partagez le lien d’écoute à vos auditeurs
+                Diffusez votre son en continu sur Internet (compatible PC, Android &amp; iPhone)
               </p>
             </div>
           </div>
@@ -167,6 +169,28 @@ export const RadioModal: React.FC<RadioModalProps> = ({
                   <div className="mt-0.5 text-[10px] opacity-80">Boucle continue ({tracks.length} pistes)</div>
                 </button>
               </div>
+
+              {isOnAir && (
+                <div className="space-y-1.5 rounded-lg border border-pink-500/25 bg-[#0D1015] p-2.5">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="font-semibold text-pink-300">Signal audio transmis</span>
+                    <span className="font-mono text-[#CBD5E1]">
+                      {Math.round(audioLevel * 100)}%
+                    </span>
+                  </div>
+                  <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#1C222C]">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-[#22C55E] via-[#FACC15] to-[#EC4899] transition-all duration-100"
+                      style={{ width: `${Math.min(100, Math.round(audioLevel * 100))}%` }}
+                    />
+                  </div>
+                  {audioLevel < 0.02 && (
+                    <p className="text-[10px] text-amber-300">
+                      Aucun son détecté : activez votre micro, lancez un média ou utilisez le mode Auto-DJ.
+                    </p>
+                  )}
+                </div>
+              )}
 
               {!isOnAir ? (
                 <button

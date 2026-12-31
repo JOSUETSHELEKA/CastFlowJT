@@ -1,12 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Check, Headphones, Play, Radio, Share2, Square, Users, Volume2 } from 'lucide-react';
+import {
+  Check,
+  Headphones,
+  Play,
+  Radio,
+  Share2,
+  Square,
+  Users,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 
 interface PublicRadioViewProps {
   roomId: string;
-  onExit: () => void;
 }
 
-export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId, onExit }) => {
+export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
   const [status, setStatus] = useState<'connecting' | 'live' | 'offline'>('connecting');
   const [playing, setPlaying] = useState(false);
   const [listeners, setListeners] = useState(0);
@@ -15,188 +24,377 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId, onExit
   const [nowPlaying, setNowPlaying] = useState('En attente du flux...');
   const [copied, setCopied] = useState(false);
   const [volume, setVolume] = useState(0.9);
+  const [muted, setMuted] = useState(false);
+  const [level, setLevel] = useState(0);
+  const [needsInteraction, setNeedsInteraction] = useState(false);
+  const [packetCount, setPacketCount] = useState(0);
 
-  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
+  const nextPlayTimeRef = useRef<number>(0);
+  const sampleRateRef = useRef<number>(24000);
+  const playingRef = useRef<boolean>(false);
   const wsRef = useRef<WebSocket | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+
+  // Legacy WebM fallback refs
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
   const sbRef = useRef<SourceBuffer | null>(null);
-  const queueRef = useRef<ArrayBuffer[]>([]);
-  const mediaSourceRef = useRef<MediaSource | null>(null);
+  const webmQueueRef = useRef<ArrayBuffer[]>([]);
+
+  const ensureAudioCtx = () => {
+    if (!audioCtxRef.current) {
+      const Ctx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new Ctx({ latencyHint: 'playback' });
+      const gain = ctx.createGain();
+      gain.gain.value = muted ? 0 : volume;
+      gain.connect(ctx.destination);
+      audioCtxRef.current = ctx;
+      gainNodeRef.current = gain;
+      nextPlayTimeRef.current = ctx.currentTime + 0.15;
+    }
+    if (audioCtxRef.current.state === 'suspended') {
+      void audioCtxRef.current.resume().catch(() => {
+        setNeedsInteraction(true);
+      });
+    }
+    return audioCtxRef.current;
+  };
+
+  const schedulePcmChunk = (bytes: Uint8Array) => {
+    if (bytes.byteLength < 2) return;
+    // Copy to aligned buffer for Int16Array
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const int16 = new Int16Array(copy.buffer);
+    if (int16.length === 0) return;
+
+    // Visual VU level always updates even before user hits Play
+    let sumSq = 0;
+    for (let i = 0; i < int16.length; i += 4) {
+      const v = int16[i] / 32768;
+      sumSq += v * v;
+    }
+    const rms = Math.min(1, Math.sqrt(sumSq / Math.max(1, int16.length / 4)) * 3.2);
+    setLevel(rms);
+    setPacketCount((c) => c + 1);
+
+    if (!playingRef.current) return;
+    const ctx = audioCtxRef.current;
+    const gain = gainNodeRef.current;
+    if (!ctx || !gain || ctx.state !== 'running') {
+      setNeedsInteraction(true);
+      return;
+    }
+
+    const float32 = new Float32Array(int16.length);
+    for (let i = 0; i < int16.length; i++) {
+      float32[i] = int16[i] / 32768;
+    }
+    const audioBuffer = ctx.createBuffer(1, float32.length, sampleRateRef.current);
+    audioBuffer.getChannelData(0).set(float32);
+
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuffer;
+    src.connect(gain);
+
+    const now = ctx.currentTime;
+    // Keep a healthy 150ms–1.2s jitter buffer so sound never crackles or drifts
+    if (nextPlayTimeRef.current < now + 0.04 || nextPlayTimeRef.current > now + 2.0) {
+      nextPlayTimeRef.current = now + 0.22;
+    }
+    src.start(nextPlayTimeRef.current);
+    nextPlayTimeRef.current += audioBuffer.duration;
+  };
 
   useEffect(() => {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws/radio`);
-    ws.binaryType = 'arraybuffer';
-    wsRef.current = ws;
+    let disposed = false;
 
-    const resetAudio = () => {
-      queueRef.current = [];
-      sbRef.current = null;
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current.src = '';
-      }
-      if (typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported('audio/webm; codecs=opus')) {
-        const ms = new MediaSource();
-        mediaSourceRef.current = ms;
-        if (audioRef.current) {
-          audioRef.current.src = URL.createObjectURL(ms);
-        }
-        ms.addEventListener('sourceopen', () => {
-          try {
-            const sb = ms.addSourceBuffer('audio/webm; codecs=opus');
-            sb.mode = 'sequence';
-            sbRef.current = sb;
-            sb.addEventListener('updateend', () => {
-              if (!sb.updating && queueRef.current.length > 0) {
-                const next = queueRef.current.shift()!;
-                try {
-                  sb.appendBuffer(next);
-                } catch {
-                  // ignore
-                }
+    const initWebmFallback = () => {
+      const el = audioElRef.current;
+      if (!el || typeof MediaSource === 'undefined') return;
+      if (!MediaSource.isTypeSupported('audio/webm; codecs=opus')) return;
+      const ms = new MediaSource();
+      el.src = URL.createObjectURL(ms);
+      ms.addEventListener('sourceopen', () => {
+        try {
+          const sb = ms.addSourceBuffer('audio/webm; codecs=opus');
+          sb.mode = 'sequence';
+          sbRef.current = sb;
+          sb.addEventListener('updateend', () => {
+            if (!sb.updating && webmQueueRef.current.length > 0) {
+              const next = webmQueueRef.current.shift()!;
+              try {
+                sb.appendBuffer(next);
+              } catch {
+                // ignore
               }
-            });
-          } catch {
-            // ignore
-          }
-        });
-      }
-    };
-
-    resetAudio();
-
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'radio:listen', roomId }));
-    };
-
-    ws.onmessage = (ev) => {
-      if (ev.data instanceof ArrayBuffer) {
-        const sb = sbRef.current;
-        if (!sb) return;
-        if (!sb.updating && queueRef.current.length === 0) {
-          try {
-            sb.appendBuffer(ev.data);
-          } catch {
-            queueRef.current.push(ev.data);
-          }
-        } else if (queueRef.current.length < 40) {
-          queueRef.current.push(ev.data);
+            }
+          });
+        } catch {
+          // ignore
         }
-        return;
-      }
-      try {
-        const msg = JSON.parse(String(ev.data));
-        if (msg.type === 'radio:meta') {
-          if (msg.stationName) setStationName(msg.stationName);
-          if (msg.stationSlogan) setSlogan(msg.stationSlogan);
-          if (msg.nowPlaying) setNowPlaying(msg.nowPlaying);
-          if (typeof msg.listeners === 'number') setListeners(msg.listeners);
-          setStatus(msg.onAir ? 'live' : 'offline');
-        }
-      } catch {
-        // ignore
-      }
+      });
     };
 
-    ws.onclose = () => setStatus('offline');
+    const connect = () => {
+      if (disposed) return;
+      setStatus('connecting');
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws/radio`);
+      ws.binaryType = 'arraybuffer';
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: 'radio:listen', roomId }));
+      };
+
+      ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          const raw = new Uint8Array(ev.data);
+          if (raw.length < 2) return;
+          const tag = raw[0];
+          const payload = raw.subarray(1);
+          if (tag === 0x01) {
+            schedulePcmChunk(payload);
+          } else if (tag === 0x02) {
+            if (!sbRef.current) initWebmFallback();
+            const sb = sbRef.current;
+            const copy = payload.slice().buffer;
+            if (sb && !sb.updating && webmQueueRef.current.length === 0) {
+              try {
+                sb.appendBuffer(copy);
+              } catch {
+                webmQueueRef.current.push(copy);
+              }
+            } else if (webmQueueRef.current.length < 40) {
+              webmQueueRef.current.push(copy);
+            }
+            if (playingRef.current && audioElRef.current?.paused) {
+              void audioElRef.current.play().catch(() => {});
+            }
+          }
+          return;
+        }
+        try {
+          const msg = JSON.parse(String(ev.data));
+          if (msg.type === 'radio:meta') {
+            if (msg.stationName) setStationName(msg.stationName);
+            if (msg.stationSlogan) setSlogan(msg.stationSlogan);
+            if (msg.nowPlaying) setNowPlaying(msg.nowPlaying);
+            if (typeof msg.sampleRate === 'number' && msg.sampleRate >= 8000) {
+              sampleRateRef.current = msg.sampleRate;
+            }
+            if (typeof msg.listeners === 'number') setListeners(msg.listeners);
+            setStatus(msg.onAir ? 'live' : 'offline');
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      ws.onclose = () => {
+        if (disposed) return;
+        setStatus('offline');
+        setLevel(0);
+        reconnectTimerRef.current = window.setTimeout(connect, 2500);
+      };
+
+      ws.onerror = () => {
+        ws.close();
+      };
+    };
+
+    connect();
 
     return () => {
-      ws.close();
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current.src = '';
+      disposed = true;
+      if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
+      wsRef.current?.close();
+      if (audioElRef.current) {
+        audioElRef.current.pause();
+        audioElRef.current.src = '';
+      }
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
       }
     };
   }, [roomId]);
 
   useEffect(() => {
-    if (audioRef.current) audioRef.current.volume = volume;
-  }, [volume]);
+    if (gainNodeRef.current && audioCtxRef.current) {
+      gainNodeRef.current.gain.setTargetAtTime(
+        muted ? 0 : volume,
+        audioCtxRef.current.currentTime,
+        0.02
+      );
+    }
+    if (audioElRef.current) {
+      audioElRef.current.volume = muted ? 0 : volume;
+    }
+  }, [volume, muted]);
 
   const togglePlay = () => {
-    const el = audioRef.current;
-    if (!el) return;
     if (playing) {
-      el.pause();
+      playingRef.current = false;
       setPlaying(false);
+      audioElRef.current?.pause();
+      if (audioCtxRef.current && audioCtxRef.current.state === 'running') {
+        void audioCtxRef.current.suspend().catch(() => {});
+      }
     } else {
-      void el.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
+      const ctx = ensureAudioCtx();
+      nextPlayTimeRef.current = ctx.currentTime + 0.18;
+      playingRef.current = true;
+      setPlaying(true);
+      setNeedsInteraction(false);
+      if (audioElRef.current?.src) {
+        void audioElRef.current.play().catch(() => {});
+      }
     }
   };
 
+  // Animated 14-bar visualizer driven by live audio RMS
+  const bars = Array.from({ length: 14 }, (_, idx) => {
+    const center = 6.5;
+    const shape = 1 - Math.abs(idx - center) / 8;
+    const liveH = status === 'live' ? Math.max(12, Math.min(100, Math.round(level * 120 * shape + (playing ? (idx % 3) * 8 : 0)))) : 10;
+    return liveH;
+  });
+
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-gradient-to-br from-[#090B11] via-[#1B1028] to-[#0B1220] p-4 text-white">
-      <audio ref={audioRef} playsInline className="hidden" />
+    <div className="flex min-h-screen flex-col items-center justify-center bg-gradient-to-br from-[#090B11] via-[#1B1028] to-[#0B1220] p-4 text-white select-none">
+      <audio ref={audioElRef} playsInline className="hidden" />
       <div className="w-full max-w-md rounded-2xl border border-pink-500/30 bg-[#12141E]/95 p-6 shadow-2xl backdrop-blur-md">
         <div className="flex items-center justify-between">
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-pink-500/40 bg-pink-500/15 px-3 py-1 text-[11px] font-bold text-pink-300">
-            <Radio className="h-3.5 w-3.5" />
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-bold ${
+              status === 'live'
+                ? 'border-pink-500/50 bg-pink-500/20 text-pink-200'
+                : status === 'connecting'
+                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                  : 'border-white/15 bg-white/5 text-[#94A3B8]'
+            }`}
+          >
+            <Radio className={`h-3.5 w-3.5 ${status === 'live' ? 'animate-pulse text-pink-400' : ''}`} />
             {status === 'live' ? 'EN DIRECT 24H/24' : status === 'connecting' ? 'CONNEXION...' : 'HORS ONDE'}
           </span>
-          <span className="inline-flex items-center gap-1 text-xs text-[#94A3B8]">
-            <Users className="h-3.5 w-3.5" /> {listeners}
+          <span className="inline-flex items-center gap-1 text-xs text-[#CBD5E1]">
+            <Users className="h-3.5 w-3.5 text-pink-400" /> {listeners} auditeur{listeners > 1 ? 's' : ''}
           </span>
         </div>
 
         <div className="mt-6 flex flex-col items-center text-center">
-          <div className={`flex h-24 w-24 items-center justify-center rounded-full bg-gradient-to-tr from-pink-600 to-violet-600 shadow-xl ${status === 'live' && playing ? 'animate-pulse' : ''}`}>
+          <div
+            className={`flex h-24 w-24 items-center justify-center rounded-full bg-gradient-to-tr from-pink-600 to-violet-600 shadow-xl transition-transform ${
+              status === 'live' && playing ? 'scale-105 ring-4 ring-pink-500/30' : ''
+            }`}
+          >
             <Headphones className="h-11 w-11 text-white" />
           </div>
           <h1 className="mt-4 text-xl font-bold text-white">{stationName}</h1>
           <p className="mt-1 text-xs text-[#94A3B8]">{slogan}</p>
-          <div className="mt-4 w-full rounded-xl border border-white/10 bg-black/30 px-4 py-3 text-xs">
-            <div className="text-[10px] uppercase tracking-wider text-pink-300">En cours d’écoute</div>
+
+          {/* Live Audio Level Bars */}
+          <div className="mt-5 flex h-10 w-full items-end justify-center gap-1.5 rounded-xl border border-white/10 bg-black/30 px-4 py-2">
+            {bars.map((hPct, i) => (
+              <div
+                key={i}
+                className="w-2 rounded-full bg-gradient-to-t from-pink-600 to-violet-400 transition-all duration-100"
+                style={{ height: `${hPct}%` }}
+              />
+            ))}
+          </div>
+
+          <div className="mt-3 w-full rounded-xl border border-white/10 bg-black/30 px-4 py-3 text-xs">
+            <div className="text-[10px] uppercase tracking-wider text-pink-300">
+              En cours d’écoute
+            </div>
             <div className="mt-0.5 font-semibold text-white">{nowPlaying}</div>
+            {status === 'live' && packetCount === 0 && (
+              <div className="mt-1 text-[10px] text-amber-300">
+                Réception du flux audio en cours…
+              </div>
+            )}
           </div>
         </div>
 
-        <div className="mt-6 flex flex-col gap-3">
+        <div className="mt-5 flex flex-col gap-3">
           <button
             type="button"
             onClick={togglePlay}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-pink-600 py-3.5 text-sm font-bold text-white shadow-lg hover:bg-pink-500"
+            className={`flex w-full items-center justify-center gap-2 rounded-xl py-3.5 text-sm font-bold text-white shadow-lg transition-colors ${
+              playing
+                ? 'bg-[#E53935] hover:bg-[#DC2626]'
+                : 'bg-pink-600 hover:bg-pink-500'
+            }`}
           >
             {playing ? <Square className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-            <span>{playing ? 'Mettre en pause' : 'Écouter la radio en direct'}</span>
+            <span>
+              {playing
+                ? 'Arrêter l’écoute'
+                : needsInteraction
+                  ? 'Appuyez ici pour activer le son'
+                  : 'Écouter la radio en direct'}
+            </span>
           </button>
 
           <div className="flex items-center gap-2 text-xs text-[#CBD5E1]">
-            <Volume2 className="h-4 w-4 shrink-0 text-pink-400" />
+            <button
+              type="button"
+              onClick={() => setMuted((v) => !v)}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/5 hover:bg-white/10"
+              aria-label={muted ? 'Activer le son' : 'Couper le son'}
+            >
+              {muted ? (
+                <VolumeX className="h-4 w-4 text-amber-300" />
+              ) : (
+                <Volume2 className="h-4 w-4 text-pink-400" />
+              )}
+            </button>
             <input
               type="range"
               min={0}
               max={1}
               step={0.05}
-              value={volume}
-              onChange={(e) => setVolume(parseFloat(e.target.value))}
+              value={muted ? 0 : volume}
+              onChange={(e) => {
+                const v = parseFloat(e.target.value);
+                setVolume(v);
+                if (v > 0 && muted) setMuted(false);
+              }}
               className="flex-1"
             />
-            <span className="w-9 text-right font-mono">{Math.round(volume * 100)}%</span>
+            <span className="w-9 text-right font-mono">
+              {muted ? '0%' : `${Math.round(volume * 100)}%`}
+            </span>
           </div>
 
-          <div className="mt-1 flex items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                void navigator.clipboard?.writeText(window.location.href).then(() => {
-                  setCopied(true);
-                  setTimeout(() => setCopied(false), 1800);
-                });
-              }}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-white/15 bg-white/5 py-2 text-xs font-medium text-white hover:bg-white/10"
-            >
-              {copied ? <Check className="h-3.5 w-3.5 text-[#4ADE80]" /> : <Share2 className="h-3.5 w-3.5" />}
-              <span>{copied ? 'Lien copié !' : 'Inviter des amis'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={onExit}
-              className="rounded-lg border border-white/10 bg-transparent px-3 py-2 text-xs text-[#94A3B8] hover:text-white"
-            >
-              Studio
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              void navigator.clipboard?.writeText(window.location.href).then(() => {
+                setCopied(true);
+                setTimeout(() => setCopied(false), 1800);
+              });
+            }}
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-white/15 bg-white/5 py-2.5 text-xs font-medium text-white hover:bg-white/10"
+          >
+            {copied ? (
+              <Check className="h-3.5 w-3.5 text-[#4ADE80]" />
+            ) : (
+              <Share2 className="h-3.5 w-3.5" />
+            )}
+            <span>{copied ? 'Lien de la radio copié !' : 'Inviter des amis à écouter'}</span>
+          </button>
         </div>
+
+        <p className="mt-4 text-center text-[10px] text-[#64748B]">
+          Espace auditeur · {stationName}
+        </p>
       </div>
     </div>
   );

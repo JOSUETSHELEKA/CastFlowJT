@@ -85,6 +85,10 @@ export interface PresentationSlide {
   title: string;
   bullets: string[];
   imageUrl?: string;
+  /** High-fidelity pre-rendered slide PNG matching original PowerPoint layout */
+  renderedImageUrl?: string;
+  widthPx?: number;
+  heightPx?: number;
   bgColor?: string;
 }
 

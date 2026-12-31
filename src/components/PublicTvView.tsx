@@ -14,10 +14,9 @@ import {
 
 interface PublicTvViewProps {
   roomId: string;
-  onExit: () => void;
 }
 
-export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId, onExit }) => {
+export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
   const [status, setStatus] = useState<'connecting' | 'live' | 'offline'>('connecting');
   const [viewers, setViewers] = useState(0);
   const [channelName, setChannelName] = useState('JT STUDIO 2026 TV');
@@ -27,132 +26,190 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId, onExit }) =>
   const [volume, setVolume] = useState(0.9);
   const [copied, setCopied] = useState(false);
   const [isFs, setIsFs] = useState(false);
-  const [needsClick, setNeedsClick] = useState(false);
+  const [hasFrame, setHasFrame] = useState(false);
+  const [audioUnlocked, setAudioUnlocked] = useState(false);
+  const [fpsDisplay, setFpsDisplay] = useState(0);
 
   const playerWrapRef = useRef<HTMLDivElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const sbRef = useRef<SourceBuffer | null>(null);
-  const queueRef = useRef<ArrayBuffer[]>([]);
-  const mediaSourceRef = useRef<MediaSource | null>(null);
-  const currentMimeRef = useRef<string>('video/webm;codecs=vp8,opus');
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
+  const nextPlayTimeRef = useRef<number>(0);
+  const sampleRateRef = useRef<number>(24000);
+  const mutedRef = useRef<boolean>(true);
+  const unlockedRef = useRef<boolean>(false);
+  const frameCountRef = useRef<number>(0);
+  const drawingRef = useRef<boolean>(false);
+
+  mutedRef.current = muted;
+  unlockedRef.current = audioUnlocked;
+
+  const unlockAudio = () => {
+    if (!audioCtxRef.current) {
+      const Ctx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new Ctx({ latencyHint: 'playback' });
+      const gain = ctx.createGain();
+      gain.gain.value = volume;
+      gain.connect(ctx.destination);
+      audioCtxRef.current = ctx;
+      gainNodeRef.current = gain;
+      nextPlayTimeRef.current = ctx.currentTime + 0.15;
+    }
+    void audioCtxRef.current.resume().then(() => {
+      setAudioUnlocked(true);
+      setMuted(false);
+      mutedRef.current = false;
+      unlockedRef.current = true;
+    }).catch(() => {});
+  };
 
   useEffect(() => {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws/tv`);
-    ws.binaryType = 'arraybuffer';
+    let disposed = false;
+    let reconnectTimer: number | null = null;
+    let ws: WebSocket | null = null;
+    let lastBlobUrl: string | null = null;
 
-    const initMediaSource = (preferredMime?: string) => {
-      queueRef.current = [];
-      sbRef.current = null;
-      const el = videoRef.current;
-      if (!el) return;
-      if (typeof MediaSource === 'undefined') return;
+    const fpsTimer = window.setInterval(() => {
+      setFpsDisplay(frameCountRef.current);
+      frameCountRef.current = 0;
+    }, 1000);
 
-      const candidates = [
-        preferredMime || currentMimeRef.current,
-        'video/webm;codecs=vp8,opus',
-        'video/webm;codecs=vp9,opus',
-        'video/webm;codecs=vp8',
-        'video/webm',
-      ];
-      const chosen = candidates.find((m) => m && MediaSource.isTypeSupported(m));
-      if (!chosen) return;
-      currentMimeRef.current = chosen;
+    const drawJpegFrame = (bytes: Uint8Array) => {
+      if (drawingRef.current) return;
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      drawingRef.current = true;
 
-      const ms = new MediaSource();
-      mediaSourceRef.current = ms;
-      el.src = URL.createObjectURL(ms);
-      ms.addEventListener('sourceopen', () => {
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const blob = new Blob([copy.buffer], { type: 'image/jpeg' });
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+        lastBlobUrl = url;
+        if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+          canvas.width = img.naturalWidth || 1280;
+          canvas.height = img.naturalHeight || 720;
+        }
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        }
+        frameCountRef.current += 1;
+        setHasFrame(true);
+        drawingRef.current = false;
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        drawingRef.current = false;
+      };
+      img.src = url;
+    };
+
+    const schedulePcm = (bytes: Uint8Array) => {
+      if (!unlockedRef.current || mutedRef.current) return;
+      const ctx = audioCtxRef.current;
+      const gain = gainNodeRef.current;
+      if (!ctx || !gain || ctx.state !== 'running' || bytes.byteLength < 2) return;
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const int16 = new Int16Array(copy.buffer);
+      if (int16.length === 0) return;
+      const float32 = new Float32Array(int16.length);
+      for (let i = 0; i < int16.length; i++) {
+        float32[i] = int16[i] / 32768;
+      }
+      const audioBuffer = ctx.createBuffer(1, float32.length, sampleRateRef.current);
+      audioBuffer.getChannelData(0).set(float32);
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuffer;
+      src.connect(gain);
+      const now = ctx.currentTime;
+      if (nextPlayTimeRef.current < now + 0.04 || nextPlayTimeRef.current > now + 2.0) {
+        nextPlayTimeRef.current = now + 0.22;
+      }
+      src.start(nextPlayTimeRef.current);
+      nextPlayTimeRef.current += audioBuffer.duration;
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      setStatus('connecting');
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${window.location.host}/ws/tv`);
+      ws.binaryType = 'arraybuffer';
+
+      ws.onopen = () => {
+        ws?.send(JSON.stringify({ type: 'tv:watch', roomId }));
+      };
+
+      ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          const raw = new Uint8Array(ev.data);
+          if (raw.length < 2) return;
+          const tag = raw[0];
+          const payload = raw.subarray(1);
+          if (tag === 0x01) {
+            schedulePcm(payload);
+          } else if (tag === 0x02) {
+            drawJpegFrame(payload);
+          }
+          return;
+        }
         try {
-          const sb = ms.addSourceBuffer(chosen);
-          sb.mode = 'sequence';
-          sbRef.current = sb;
-          sb.addEventListener('updateend', () => {
-            if (!sb.updating && queueRef.current.length > 0) {
-              const next = queueRef.current.shift()!;
-              try {
-                sb.appendBuffer(next);
-              } catch {
-                // ignore
-              }
+          const msg = JSON.parse(String(ev.data));
+          if (msg.type === 'tv:meta') {
+            if (msg.channelName) setChannelName(msg.channelName);
+            if (msg.channelSlogan) setSlogan(msg.channelSlogan);
+            if (msg.nowPlaying) setNowPlaying(msg.nowPlaying);
+            if (typeof msg.sampleRate === 'number' && msg.sampleRate >= 8000) {
+              sampleRateRef.current = msg.sampleRate;
             }
-          });
-          // Drain any chunks that arrived before sourceopen
-          if (!sb.updating && queueRef.current.length > 0) {
-            const first = queueRef.current.shift()!;
-            try {
-              sb.appendBuffer(first);
-            } catch {
-              // ignore
-            }
+            if (typeof msg.viewers === 'number') setViewers(msg.viewers);
+            setStatus(msg.onAir ? 'live' : 'offline');
+            if (!msg.onAir) setHasFrame(false);
           }
         } catch {
           // ignore
         }
-      });
+      };
+
+      ws.onclose = () => {
+        if (disposed) return;
+        setStatus('offline');
+        reconnectTimer = window.setTimeout(connect, 2500);
+      };
+
+      ws.onerror = () => {
+        ws?.close();
+      };
     };
 
-    initMediaSource();
-
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'tv:watch', roomId }));
-    };
-
-    ws.onmessage = (ev) => {
-      if (ev.data instanceof ArrayBuffer) {
-        const sb = sbRef.current;
-        if (!sb) {
-          if (queueRef.current.length < 30) queueRef.current.push(ev.data);
-          return;
-        }
-        if (!sb.updating && queueRef.current.length === 0) {
-          try {
-            sb.appendBuffer(ev.data);
-          } catch {
-            if (queueRef.current.length < 30) queueRef.current.push(ev.data);
-          }
-        } else if (queueRef.current.length < 30) {
-          queueRef.current.push(ev.data);
-        }
-        const el = videoRef.current;
-        if (el && el.paused) {
-          void el.play().then(() => setNeedsClick(false)).catch(() => setNeedsClick(true));
-        }
-        return;
-      }
-
-      try {
-        const msg = JSON.parse(String(ev.data));
-        if (msg.type === 'tv:meta') {
-          if (msg.channelName) setChannelName(msg.channelName);
-          if (msg.channelSlogan) setSlogan(msg.channelSlogan);
-          if (msg.nowPlaying) setNowPlaying(msg.nowPlaying);
-          if (typeof msg.viewers === 'number') setViewers(msg.viewers);
-          if (msg.mimeType && msg.mimeType !== currentMimeRef.current && msg.onAir) {
-            initMediaSource(msg.mimeType);
-          }
-          setStatus(msg.onAir ? 'live' : 'offline');
-        }
-      } catch {
-        // ignore
-      }
-    };
-
-    ws.onclose = () => setStatus('offline');
+    connect();
 
     return () => {
-      ws.close();
-      if (videoRef.current) {
-        videoRef.current.pause();
-        videoRef.current.src = '';
+      disposed = true;
+      window.clearInterval(fpsTimer);
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+      ws?.close();
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
       }
     };
   }, [roomId]);
 
   useEffect(() => {
-    if (videoRef.current) {
-      videoRef.current.muted = muted;
-      videoRef.current.volume = volume;
+    if (gainNodeRef.current && audioCtxRef.current) {
+      gainNodeRef.current.gain.setTargetAtTime(
+        muted ? 0 : volume,
+        audioCtxRef.current.currentTime,
+        0.02
+      );
     }
   }, [muted, volume]);
 
@@ -172,19 +229,11 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId, onExit }) =>
     }
   };
 
-  const handlePlayNow = () => {
-    const el = videoRef.current;
-    if (!el) return;
-    setMuted(false);
-    el.muted = false;
-    void el.play().then(() => setNeedsClick(false)).catch(() => {});
-  };
-
   const chatUrl = `${window.location.origin}/?chat=${encodeURIComponent(roomId)}`;
 
   return (
-    <div className="flex min-h-screen flex-col bg-[#080B10] text-white">
-      {/* Header */}
+    <div className="flex min-h-screen flex-col bg-[#080B10] text-white select-none">
+      {/* Header — strictly viewer-only, no Studio access */}
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#0F131A]/95 px-4 py-3 sm:px-6">
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#2563EB]/25 text-[#60A5FA]">
@@ -220,7 +269,7 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId, onExit }) =>
             className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-white hover:bg-white/10"
           >
             <MessageCircle className="h-3.5 w-3.5 text-[#4ADE80]" />
-            <span className="hidden sm:inline">Chat en direct</span>
+            <span className="hidden sm:inline">Commenter</span>
           </a>
           <button
             type="button"
@@ -235,13 +284,6 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId, onExit }) =>
             {copied ? <Check className="h-3.5 w-3.5" /> : <Share2 className="h-3.5 w-3.5" />}
             <span>{copied ? 'Copié !' : 'Partager'}</span>
           </button>
-          <button
-            type="button"
-            onClick={onExit}
-            className="rounded-lg border border-white/10 px-2.5 py-1.5 text-xs text-[#94A3B8] hover:text-white"
-          >
-            Studio
-          </button>
         </div>
       </header>
 
@@ -252,16 +294,25 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId, onExit }) =>
           className="relative w-full max-w-5xl overflow-hidden rounded-2xl border border-white/10 bg-black shadow-2xl"
         >
           <div className="relative aspect-video w-full bg-black">
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted={muted}
+            <canvas
+              ref={canvasRef}
+              width={1280}
+              height={720}
               className="h-full w-full object-contain bg-black"
             />
 
+            {status === 'live' && hasFrame && (
+              <div className="pointer-events-none absolute left-3 top-3 flex items-center gap-2 rounded-md bg-black/65 px-2.5 py-1 text-[11px] font-bold text-white backdrop-blur-sm">
+                <span className="h-2 w-2 rounded-full bg-[#E53935] animate-pulse" />
+                <span>DIRECT</span>
+                {fpsDisplay > 0 && (
+                  <span className="font-mono text-[10px] text-[#94A3B8]">{fpsDisplay} fps</span>
+                )}
+              </div>
+            )}
+
             {status !== 'live' && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#090D14]/90 p-6 text-center">
+              <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#090D14]/92 p-6 text-center">
                 <Tv className="h-12 w-12 text-[#3B82F6]/60" />
                 <h2 className="mt-3 text-lg font-bold text-white">
                   {status === 'connecting'
@@ -269,21 +320,28 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId, onExit }) =>
                     : 'La chaîne est momentanément hors onde'}
                 </h2>
                 <p className="mt-1 max-w-md text-xs text-[#94A3B8]">
-                  Dès que la régie JT STUDIO 2026 lance le direct, la vidéo et le son apparaîtront automatiquement ici.
+                  Dès que le direct démarre, l’image et le son apparaîtront automatiquement ici.
                 </p>
               </div>
             )}
 
-            {status === 'live' && needsClick && (
+            {status === 'live' && !hasFrame && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#090D14]/85 p-6 text-center">
+                <Tv className="h-10 w-10 text-[#60A5FA] animate-pulse" />
+                <p className="mt-3 text-sm font-semibold text-white">
+                  Réception de la vidéo en direct…
+                </p>
+              </div>
+            )}
+
+            {status === 'live' && hasFrame && !audioUnlocked && (
               <button
                 type="button"
-                onClick={handlePlayNow}
-                className="absolute inset-0 flex flex-col items-center justify-center bg-black/50 text-white hover:bg-black/40"
+                onClick={unlockAudio}
+                className="absolute bottom-4 right-4 flex items-center gap-2 rounded-full bg-[#2563EB] px-4 py-2 text-xs font-bold text-white shadow-xl hover:bg-[#1D4ED8]"
               >
-                <span className="flex h-16 w-16 items-center justify-center rounded-full bg-[#2563EB] shadow-xl">
-                  <Play className="h-8 w-8 pl-1" />
-                </span>
-                <span className="mt-3 text-sm font-semibold">Lancer la lecture (avec le son)</span>
+                <Play className="h-3.5 w-3.5" />
+                <span>Activer le son</span>
               </button>
             )}
           </div>
@@ -302,11 +360,21 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId, onExit }) =>
             <div className="flex items-center gap-2.5">
               <button
                 type="button"
-                onClick={() => setMuted((v) => !v)}
+                onClick={() => {
+                  if (!audioUnlocked) {
+                    unlockAudio();
+                  } else {
+                    setMuted((v) => !v);
+                  }
+                }}
                 className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-white hover:bg-white/10"
                 title={muted ? 'Activer le son' : 'Couper le son'}
               >
-                {muted ? <VolumeX className="h-4 w-4 text-amber-300" /> : <Volume2 className="h-4 w-4 text-[#60A5FA]" />}
+                {muted ? (
+                  <VolumeX className="h-4 w-4 text-amber-300" />
+                ) : (
+                  <Volume2 className="h-4 w-4 text-[#60A5FA]" />
+                )}
               </button>
               <input
                 type="range"
@@ -317,7 +385,10 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId, onExit }) =>
                 onChange={(e) => {
                   const val = parseFloat(e.target.value);
                   setVolume(val);
-                  if (val > 0 && muted) setMuted(false);
+                  if (val > 0) {
+                    if (!audioUnlocked) unlockAudio();
+                    else setMuted(false);
+                  }
                 }}
                 className="w-20 sm:w-24"
                 aria-label="Volume"

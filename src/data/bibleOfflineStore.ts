@@ -222,7 +222,7 @@ const OFFLINE_STARTER_CHAPTERS: Record<string, OfflineBibleChapter> = {
       { verse: 6, text: 'Hakika wema na fadhili zitanifuata siku zote za maisha yangu; nami nitakaa nyumbani mwa Bwana milele.' },
     ],
   },
-  'rv1909:43:3': {
+  'valera:43:3': {
     translation: 'Reina-Valera (1909)',
     bookNr: 43,
     bookName: 'Juan',
@@ -321,6 +321,32 @@ export async function saveOfflineVersionMeta(meta: OfflineVersionMeta): Promise<
     try {
       const tx = db.transaction(STORE_META, 'readwrite');
       tx.objectStore(STORE_META).put(meta);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+export async function deleteOfflineVersion(slug: string): Promise<void> {
+  const db = await openBibleDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction([STORE_CHAPTERS, STORE_META], 'readwrite');
+      tx.objectStore(STORE_META).delete(slug);
+      const chStore = tx.objectStore(STORE_CHAPTERS);
+      const req = chStore.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const val = cursor.value as { slug?: string };
+        if (val?.slug === slug) {
+          cursor.delete();
+        }
+        cursor.continue();
+      };
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {

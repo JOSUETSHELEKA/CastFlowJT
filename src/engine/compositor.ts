@@ -820,6 +820,51 @@ function drawSource(
         ctx.shadowBlur = 0;
       };
 
+      // Faithful pre-rendered PPTX slide: draw exact designed layout with zero overlay clutter
+      if (slide.renderedImageUrl) {
+        let rImg = media.imageCache.get(slide.renderedImageUrl);
+        if (!rImg) {
+          rImg = new Image();
+          rImg.crossOrigin = 'anonymous';
+          rImg.src = slide.renderedImageUrl;
+          media.imageCache.set(slide.renderedImageUrl, rImg);
+        }
+        ctx.fillStyle = slide.bgColor || '#0B0F17';
+        ctx.fillRect(x, y, w, h);
+        if (rImg.complete && rImg.naturalWidth > 0) {
+          drawMediaCover(
+            ctx,
+            rImg,
+            x,
+            y,
+            w,
+            h,
+            'contain',
+            src.cameraZoom ?? 1,
+            src.crop
+          );
+          // Slide counter pill
+          if (slides.length > 1) {
+            const badgeText = `${idx + 1} / ${slides.length}`;
+            const badgeSize = Math.max(11, Math.min(18, h * 0.028));
+            ctx.font = `600 ${badgeSize}px "JetBrains Mono", monospace`;
+            const tw = ctx.measureText(badgeText).width;
+            const bw = tw + badgeSize * 1.3;
+            const bh = badgeSize * 1.75;
+            const bx = x + w - bw - w * 0.02;
+            const by = y + h - bh - h * 0.025;
+            ctx.fillStyle = 'rgba(9, 11, 14, 0.68)';
+            drawRoundedRectPath(ctx, bx, by, bw, bh, bh / 2);
+            ctx.fill();
+            ctx.fillStyle = '#E2E8F0';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(badgeText, bx + bw / 2, by + bh / 2);
+          }
+          break;
+        }
+      }
+
       const hasValidImageUrl = Boolean(slide.imageUrl);
       let imgLoaded = false;
       if (hasValidImageUrl && slide.imageUrl) {
@@ -869,7 +914,7 @@ function drawSource(
       } else {
         // No image yet or image failed — render rich gradient broadcast slide card with ALL content!
         const grad = ctx.createLinearGradient(x, y, x + w, y + h);
-        grad.addColorStop(0, '#0F172A');
+        grad.addColorStop(0, slide.bgColor || '#0F172A');
         grad.addColorStop(1, '#1E293B');
         ctx.fillStyle = grad;
         ctx.fillRect(x, y, w, h);
