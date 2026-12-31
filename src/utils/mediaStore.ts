@@ -314,8 +314,11 @@ const EMU_PER_PT = 12700;
 
 interface PptxTheme {
   colors: Record<string, string>;
+  clrMap: Record<string, string>;
   majorFont: string;
   minorFont: string;
+  fillStyles: Element[];
+  bgFillStyles: Element[];
 }
 
 interface PptxBox {
@@ -330,6 +333,16 @@ interface PptxBox {
   chY?: number;
   chW?: number;
   chH?: number;
+}
+
+interface PptxPlaceholderInfo {
+  box: PptxBox | null;
+  lstStyle: Element | null;
+  spPr: Element | null;
+  prst: string | null;
+  adjVal: number | null;
+  fontRefColor: { color: string; alpha: number } | null;
+  fillRef: Element | null;
 }
 
 const DEFAULT_THEME_COLORS: Record<string, string> = {
@@ -372,6 +385,18 @@ const PRESET_COLOR_MAP: Record<string, string> = {
   gold: '#FFD700',
 };
 
+const REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+
+function getEmbedId(blip: Element | null): string {
+  if (!blip) return '';
+  return (
+    blip.getAttributeNS(REL_NS, 'embed') ||
+    blip.getAttribute('r:embed') ||
+    blip.getAttribute('embed') ||
+    ''
+  );
+}
+
 function directChildrenByLocal(el: Element, localName: string): Element[] {
   const out: Element[] = [];
   for (let i = 0; i < el.children.length; i++) {
@@ -406,6 +431,12 @@ function hexToRgb(hex: string): [number, number, number] {
   const n = parseInt(clean.slice(0, 6), 16);
   if (!Number.isFinite(n)) return [0, 0, 0];
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function isDarkHex(hex: string): boolean {
+  const [r, g, b] = hexToRgb(hex);
+  const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return lum < 0.52;
 }
 
 function rgbaStr(hex: string, alpha = 1): string {
@@ -444,6 +475,13 @@ function applyColorTransforms(baseHex: string, colorEl: Element): { color: strin
         g = g + 255 * val;
         b = b + 255 * val;
         break;
+      case 'satMod': {
+        const avg = (r + g + b) / 3;
+        r = avg + (r - avg) * val;
+        g = avg + (g - avg) * val;
+        b = avg + (b - avg) * val;
+        break;
+      }
       default:
         break;
     }
@@ -452,7 +490,11 @@ function applyColorTransforms(baseHex: string, colorEl: Element): { color: strin
   return { color: hex, alpha };
 }
 
-function resolvePptxColor(container: Element | null, theme: PptxTheme): { color: string; alpha: number } | null {
+function resolvePptxColor(
+  container: Element | null | undefined,
+  theme: PptxTheme,
+  phColorOverride?: string | null
+): { color: string; alpha: number } | null {
   if (!container) return null;
   const srgb = firstChildByLocal(container, 'srgbClr');
   if (srgb) {
@@ -461,15 +503,30 @@ function resolvePptxColor(container: Element | null, theme: PptxTheme): { color:
   }
   const scheme = firstChildByLocal(container, 'schemeClr');
   if (scheme) {
-    const name = scheme.getAttribute('val') || '';
-    const mapped = theme.colors[name] || DEFAULT_THEME_COLORS[name];
-    if (mapped) return applyColorTransforms(mapped, scheme);
+    const rawName = scheme.getAttribute('val') || '';
+    if (rawName === 'phClr' && phColorOverride) {
+      return applyColorTransforms(phColorOverride, scheme);
+    }
+    const mappedSlot = theme.clrMap[rawName] || rawName;
+    const mappedHex =
+      theme.colors[mappedSlot] ||
+      theme.colors[rawName] ||
+      DEFAULT_THEME_COLORS[mappedSlot] ||
+      DEFAULT_THEME_COLORS[rawName];
+    if (mappedHex) return applyColorTransforms(mappedHex, scheme);
   }
   const prst = firstChildByLocal(container, 'prstClr');
   if (prst) {
     const name = (prst.getAttribute('val') || '').toLowerCase();
     const mapped = PRESET_COLOR_MAP[name];
     if (mapped) return applyColorTransforms(mapped, prst);
+  }
+  const sysClr = firstChildByLocal(container, 'sysClr');
+  if (sysClr) {
+    const hex = sysClr.getAttribute('lastClr') || sysClr.getAttribute('val');
+    if (hex && /^[0-9a-fA-F]{6}$/.test(hex)) {
+      return applyColorTransforms(`#${hex}`, sysClr);
+    }
   }
   return null;
 }
@@ -542,6 +599,20 @@ function partDir(partPath: string): string {
   return idx === -1 ? '' : norm.slice(0, idx);
 }
 
+function parseRoundRectAdj(prstGeom: Element | null): number | null {
+  if (!prstGeom) return null;
+  const avLst = firstChildByLocal(prstGeom, 'avLst');
+  if (!avLst) return null;
+  for (const gd of directChildrenByLocal(avLst, 'gd')) {
+    if (gd.getAttribute('name') === 'adj') {
+      const fmla = gd.getAttribute('fmla') || '';
+      const m = fmla.match(/val\s+(\d+)/i);
+      if (m) return Math.max(0, Math.min(50000, parseInt(m[1], 10)));
+    }
+  }
+  return null;
+}
+
 function createFillStyle(
   ctx: CanvasRenderingContext2D,
   parent: Element | null,
@@ -549,15 +620,16 @@ function createFillStyle(
   x: number,
   y: number,
   w: number,
-  h: number
-): string | CanvasGradient | null {
+  h: number,
+  phColorOverride?: string | null
+): { style: string | CanvasGradient; dominantHex: string } | null {
   if (!parent) return null;
   if (firstChildByLocal(parent, 'noFill')) return null;
 
   const solid = firstChildByLocal(parent, 'solidFill');
   if (solid) {
-    const c = resolvePptxColor(solid, theme);
-    if (c) return rgbaStr(c.color, c.alpha);
+    const c = resolvePptxColor(solid, theme, phColorOverride);
+    if (c) return { style: rgbaStr(c.color, c.alpha), dominantHex: c.color };
   }
 
   const gradFill = firstChildByLocal(parent, 'gradFill');
@@ -565,30 +637,44 @@ function createFillStyle(
     const gsLst = firstChildByLocal(gradFill, 'gsLst');
     const gsNodes = gsLst ? directChildrenByLocal(gsLst, 'gs') : [];
     if (gsNodes.length >= 2) {
-      const lin = firstChildByLocal(gradFill, 'lin');
-      const angleDeg = lin ? parseFloat(lin.getAttribute('ang') || '0') / 60000 : 90;
-      const rad = (angleDeg * Math.PI) / 180;
-      const cx = x + w / 2;
-      const cy = y + h / 2;
-      const half = Math.sqrt(w * w + h * h) / 2;
-      const grad = ctx.createLinearGradient(
-        cx - Math.cos(rad) * half,
-        cy - Math.sin(rad) * half,
-        cx + Math.cos(rad) * half,
-        cy + Math.sin(rad) * half
-      );
       const stops = gsNodes
         .map((gs) => {
           const pos = Math.max(0, Math.min(1, parseFloat(gs.getAttribute('pos') || '0') / 100000));
-          const col = resolvePptxColor(gs, theme);
+          const col = resolvePptxColor(gs, theme, phColorOverride);
           return col ? { pos, col } : null;
         })
         .filter((s): s is { pos: number; col: { color: string; alpha: number } } => s !== null)
         .sort((a, b) => a.pos - b.pos);
-      for (const s of stops) {
-        grad.addColorStop(s.pos, rgbaStr(s.col.color, s.col.alpha));
+      if (stops.length > 0) {
+        const pathEl = firstChildByLocal(gradFill, 'path');
+        if (pathEl) {
+          const fillToRect = firstChildByLocal(pathEl, 'fillToRect');
+          const cx = x + (fillToRect ? parseFloat(fillToRect.getAttribute('l') || '50000') / 100000 : 0.5) * w;
+          const cy = y + (fillToRect ? parseFloat(fillToRect.getAttribute('t') || '50000') / 100000 : 0.5) * h;
+          const rad = Math.max(w, h) * 0.72;
+          const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, rad);
+          for (const s of stops) {
+            grad.addColorStop(s.pos, rgbaStr(s.col.color, s.col.alpha));
+          }
+          return { style: grad, dominantHex: stops[0].col.color };
+        }
+        const lin = firstChildByLocal(gradFill, 'lin');
+        const angleDeg = lin ? parseFloat(lin.getAttribute('ang') || '0') / 60000 : 90;
+        const rad = (angleDeg * Math.PI) / 180;
+        const cx = x + w / 2;
+        const cy = y + h / 2;
+        const half = Math.sqrt(w * w + h * h) / 2;
+        const grad = ctx.createLinearGradient(
+          cx - Math.cos(rad) * half,
+          cy - Math.sin(rad) * half,
+          cx + Math.cos(rad) * half,
+          cy + Math.sin(rad) * half
+        );
+        for (const s of stops) {
+          grad.addColorStop(s.pos, rgbaStr(s.col.color, s.col.alpha));
+        }
+        return { style: grad, dominantHex: stops[0].col.color };
       }
-      if (stops.length > 0) return grad;
     }
   }
   return null;
@@ -672,11 +758,27 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
   const scaleY = heightPx / sldCy;
   const pxPerPt = scaleX * EMU_PER_PT;
 
-  // 2) Read theme colors & fonts from ppt/theme/theme1.xml
+  // 2) Read theme colors, fonts & fmtScheme fill lists from ppt/theme/theme1.xml
   const theme: PptxTheme = {
     colors: { ...DEFAULT_THEME_COLORS },
+    clrMap: {
+      bg1: 'lt1',
+      tx1: 'dk1',
+      bg2: 'lt2',
+      tx2: 'dk2',
+      accent1: 'accent1',
+      accent2: 'accent2',
+      accent3: 'accent3',
+      accent4: 'accent4',
+      accent5: 'accent5',
+      accent6: 'accent6',
+      hlink: 'hlink',
+      folHlink: 'folHlink',
+    },
     majorFont: 'Manrope, "Segoe UI", Arial, sans-serif',
     minorFont: '"Plus Jakarta Sans", "Segoe UI", Arial, sans-serif',
+    fillStyles: [],
+    bgFillStyles: [],
   };
   const themeEntry =
     getEntry('ppt/theme/theme1.xml') ||
@@ -713,6 +815,14 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
       }
       if (minLatin && !minLatin.startsWith('+')) {
         theme.minorFont = `"${minLatin}", "Plus Jakarta Sans", "Segoe UI", Arial, sans-serif`;
+      }
+      const fillStyleLst = tDoc.getElementsByTagNameNS('*', 'fillStyleLst')[0];
+      if (fillStyleLst) {
+        theme.fillStyles = Array.from(fillStyleLst.children);
+      }
+      const bgFillStyleLst = tDoc.getElementsByTagNameNS('*', 'bgFillStyleLst')[0];
+      if (bgFillStyleLst) {
+        theme.bgFillStyles = Array.from(bgFillStyleLst.children);
       }
     } catch {
       // keep defaults
@@ -807,13 +917,15 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
     x: number,
     y: number,
     w: number,
-    h: number
+    h: number,
+    adjVal?: number | null
   ) => {
     ctx.beginPath();
     if (prst === 'ellipse' || prst === 'oval') {
       ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
     } else if (prst === 'roundRect' || prst === 'snip1Rect' || prst === 'round1Rect') {
-      const r = Math.min(w, h) * 0.14;
+      const ratio = adjVal != null ? adjVal / 100000 : 0.14;
+      const r = Math.min(w, h) * Math.max(0, Math.min(0.5, ratio));
       ctx.moveTo(x + r, y);
       ctx.arcTo(x + w, y, x + w, y + h, r);
       ctx.arcTo(x + w, y + h, x, y + h, r);
@@ -839,6 +951,29 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
     }
   };
 
+  const applyOuterShadow = (ctx: CanvasRenderingContext2D, spPr: Element | null, activeTheme: PptxTheme) => {
+    const effLst = firstChildByLocal(spPr, 'effectLst');
+    const shdw = firstChildByLocal(effLst, 'outerShdw');
+    if (!shdw) return false;
+    const distEmu = parseFloat(shdw.getAttribute('dist') || '0');
+    const blurEmu = parseFloat(shdw.getAttribute('blurRad') || '0');
+    const dirDeg = parseFloat(shdw.getAttribute('dir') || '0') / 60000;
+    const dirRad = (dirDeg * Math.PI) / 180;
+    const col = resolvePptxColor(shdw, activeTheme) || { color: '#000000', alpha: 0.25 };
+    ctx.shadowColor = rgbaStr(col.color, Math.min(0.65, col.alpha));
+    ctx.shadowBlur = Math.max(0, Math.min(28, blurEmu * scaleX));
+    ctx.shadowOffsetX = Math.cos(dirRad) * distEmu * scaleX;
+    ctx.shadowOffsetY = Math.sin(dirRad) * distEmu * scaleY;
+    return true;
+  };
+
+  const clearShadow = (ctx: CanvasRenderingContext2D) => {
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 0;
+  };
+
   const drawTextBody = (
     ctx: CanvasRenderingContext2D,
     txBody: Element,
@@ -848,7 +983,9 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
     boxH: number,
     defaultFontSizePt: number,
     defaultColor: string,
-    defaultFontFamily: string
+    defaultFontFamily: string,
+    activeTheme: PptxTheme,
+    inheritedLstStyles: (Element | null)[]
   ) => {
     const bodyPr = firstChildByLocal(txBody, 'bodyPr');
     const padL = bodyPr?.getAttribute('lIns') != null ? parseFloat(bodyPr.getAttribute('lIns')!) * scaleX : 8;
@@ -861,6 +998,10 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
 
     const pNodes = directChildrenByLocal(txBody, 'p');
     if (pNodes.length === 0) return;
+
+    const allLstStyles = [firstChildByLocal(txBody, 'lstStyle'), ...inheritedLstStyles].filter(
+      (el): el is Element => el !== null
+    );
 
     interface StyledRun {
       text: string;
@@ -876,6 +1017,7 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
       height: number;
       align: string;
       spaceAfter: number;
+      marLPx: number;
     }
 
     const wrappedLines: WrappedLine[] = [];
@@ -883,26 +1025,99 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
     for (let pi = 0; pi < pNodes.length; pi++) {
       const pNode = pNodes[pi];
       const pPr = firstChildByLocal(pNode, 'pPr');
-      const align = pPr?.getAttribute('algn') || 'l'; // l, ctr, r, just
-      const spcAft = firstChildByLocal(pPr, 'spcAft');
+      const lvl = Math.max(0, Math.min(8, parseInt(pPr?.getAttribute('lvl') || '0', 10) || 0));
+      const lvlTag = `lvl${lvl + 1}pPr`;
+
+      // Cascade paragraph properties: explicit pPr → lstStyle/master lvlNpPr → defPPr
+      const styleChain: Element[] = [];
+      if (pPr) styleChain.push(pPr);
+      for (const ls of allLstStyles) {
+        const lvlNode = firstChildByLocal(ls, lvlTag);
+        if (lvlNode) styleChain.push(lvlNode);
+        const defNode = firstChildByLocal(ls, 'defPPr');
+        if (defNode) styleChain.push(defNode);
+      }
+
+      const pickAttr = (attr: string): string | null => {
+        for (const s of styleChain) {
+          const v = s.getAttribute(attr);
+          if (v != null) return v;
+        }
+        return null;
+      };
+      const pickChild = (tag: string): Element | null => {
+        for (const s of styleChain) {
+          const c = firstChildByLocal(s, tag);
+          if (c) return c;
+        }
+        return null;
+      };
+      const pickDefRPrAttr = (attr: string): string | null => {
+        for (const s of styleChain) {
+          const d = firstChildByLocal(s, 'defRPr');
+          const v = d?.getAttribute(attr);
+          if (v != null) return v;
+        }
+        return null;
+      };
+      const pickDefRPrChild = (tag: string): Element | null => {
+        for (const s of styleChain) {
+          const d = firstChildByLocal(s, 'defRPr');
+          const c = firstChildByLocal(d, tag);
+          if (c) return c;
+        }
+        return null;
+      };
+
+      const align = pickAttr('algn') || 'l'; // l, ctr, r, just
+      const marLRaw = pickAttr('marL');
+      const marLPx = marLRaw ? Math.max(0, Math.min(innerW * 0.4, parseFloat(marLRaw) * scaleX)) : 0;
+      const availW = Math.max(12, innerW - marLPx);
+
+      const spcAft = pickChild('spcAft');
       const spcAftPt = firstChildByLocal(spcAft, 'spcPts');
       const spaceAfter = spcAftPt ? (parseFloat(spcAftPt.getAttribute('val') || '0') / 100) * pxPerPt : 3;
 
-      const lnSpc = firstChildByLocal(pPr, 'lnSpc');
+      const lnSpc = pickChild('lnSpc');
       const spcPct = firstChildByLocal(lnSpc, 'spcPct');
-      const lineMul = spcPct ? Math.max(1.05, Math.min(2.2, parseFloat(spcPct.getAttribute('val') || '120000') / 100000)) : 1.24;
+      const lineMul = spcPct
+        ? Math.max(1.05, Math.min(2.2, parseFloat(spcPct.getAttribute('val') || '120000') / 100000))
+        : 1.22;
 
-      // Bullet prefix if explicit <a:buChar> or <a:buAutoNum>
-      const buNone = firstChildByLocal(pPr, 'buNone');
-      const buChar = firstChildByLocal(pPr, 'buChar');
-      const buAutoNum = firstChildByLocal(pPr, 'buAutoNum');
-      const bulletPrefix = !buNone && buChar
-        ? `${buChar.getAttribute('char') || '•'} `
-        : !buNone && buAutoNum
-          ? `${pi + 1}. `
-          : '';
+      // Bullet prefix respecting explicit buNone override at higher priority
+      let bulletPrefix = '';
+      for (const s of styleChain) {
+        if (firstChildByLocal(s, 'buNone')) {
+          bulletPrefix = '';
+          break;
+        }
+        const buChar = firstChildByLocal(s, 'buChar');
+        if (buChar) {
+          bulletPrefix = `${buChar.getAttribute('char') || '•'} `;
+          break;
+        }
+        const buAutoNum = firstChildByLocal(s, 'buAutoNum');
+        if (buAutoNum) {
+          bulletPrefix = `${pi + 1}. `;
+          break;
+        }
+      }
 
-      const defRPr = firstChildByLocal(pPr, 'defRPr');
+      const inhSzAttr = pickDefRPrAttr('sz');
+      const inhSizePt = inhSzAttr ? parseFloat(inhSzAttr) / 100 : defaultFontSizePt;
+      const inhBoldAttr = pickDefRPrAttr('b');
+      const inhBold = inhBoldAttr === '1' || inhBoldAttr === 'true';
+      const inhItalicAttr = pickDefRPrAttr('i');
+      const inhItalic = inhItalicAttr === '1' || inhItalicAttr === 'true';
+      const inhLatin = pickDefRPrChild('latin')?.getAttribute('typeface');
+      const inhFontFamily =
+        inhLatin && !inhLatin.startsWith('+')
+          ? `"${inhLatin}", ${defaultFontFamily}`
+          : defaultFontFamily;
+      const inhSolid = pickDefRPrChild('solidFill');
+      const inhColorRes = resolvePptxColor(inhSolid, activeTheme);
+      const inhColor = inhColorRes ? rgbaStr(inhColorRes.color, inhColorRes.alpha) : defaultColor;
+
       const pRuns: StyledRun[] = [];
 
       for (let ci = 0; ci < pNode.children.length; ci++) {
@@ -910,33 +1125,35 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
         if (ch.localName === 'br') {
           pRuns.push({
             text: '\n',
-            font: `400 ${defaultFontSizePt * pxPerPt}px ${defaultFontFamily}`,
-            sizePx: defaultFontSizePt * pxPerPt,
-            color: defaultColor,
+            font: `400 ${inhSizePt * pxPerPt}px ${inhFontFamily}`,
+            sizePx: inhSizePt * pxPerPt,
+            color: inhColor,
             bold: false,
             italic: false,
           });
           continue;
         }
         if (ch.localName !== 'r' && ch.localName !== 'fld') continue;
-        const rPr = firstChildByLocal(ch, 'rPr') || defRPr;
+        const rPr = firstChildByLocal(ch, 'rPr');
         const tNode = firstChildByLocal(ch, 't');
         const txt = tNode?.textContent || '';
         if (!txt) continue;
 
-        const szAttr = rPr?.getAttribute('sz') || defRPr?.getAttribute('sz');
-        const sizePt = szAttr ? parseFloat(szAttr) / 100 : defaultFontSizePt;
+        const szAttr = rPr?.getAttribute('sz');
+        const sizePt = szAttr ? parseFloat(szAttr) / 100 : inhSizePt;
         const sizePx = Math.max(9, sizePt * pxPerPt);
-        const bold = rPr?.getAttribute('b') === '1' || rPr?.getAttribute('b') === 'true' || defRPr?.getAttribute('b') === '1';
-        const italic = rPr?.getAttribute('i') === '1' || rPr?.getAttribute('i') === 'true' || defRPr?.getAttribute('i') === '1';
+        const bAttr = rPr?.getAttribute('b');
+        const bold = bAttr != null ? bAttr === '1' || bAttr === 'true' : inhBold;
+        const iAttr = rPr?.getAttribute('i');
+        const italic = iAttr != null ? iAttr === '1' || iAttr === 'true' : inhItalic;
         const latinFont = firstChildByLocal(rPr, 'latin')?.getAttribute('typeface');
         const fontFamily =
           latinFont && !latinFont.startsWith('+')
-            ? `"${latinFont}", ${defaultFontFamily}`
-            : defaultFontFamily;
-        const solidFill = firstChildByLocal(rPr, 'solidFill') || firstChildByLocal(defRPr, 'solidFill');
-        const resolved = resolvePptxColor(solidFill, theme);
-        const color = resolved ? rgbaStr(resolved.color, resolved.alpha) : defaultColor;
+            ? `"${latinFont}", ${inhFontFamily}`
+            : inhFontFamily;
+        const solidFill = firstChildByLocal(rPr, 'solidFill');
+        const resolved = resolvePptxColor(solidFill, activeTheme);
+        const color = resolved ? rgbaStr(resolved.color, resolved.alpha) : inhColor;
 
         pRuns.push({
           text: txt,
@@ -949,23 +1166,29 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
       }
 
       if (pRuns.length === 0) {
-        // Blank spacer line
         wrappedLines.push({
           runs: [],
           width: 0,
-          height: defaultFontSizePt * pxPerPt * 0.65,
+          height: inhSizePt * pxPerPt * 0.65,
           align,
           spaceAfter: 0,
+          marLPx,
         });
         continue;
       }
 
       if (bulletPrefix) {
         const first = pRuns[0];
-        pRuns.unshift({ ...first, text: bulletPrefix });
+        const buClr = pickChild('buClr');
+        const buColorRes = resolvePptxColor(buClr, activeTheme);
+        pRuns.unshift({
+          ...first,
+          text: bulletPrefix,
+          color: buColorRes ? rgbaStr(buColorRes.color, buColorRes.alpha) : first.color,
+        });
       }
 
-      // Word-wrap runs across innerW preserving inline formatting
+      // Word-wrap runs across availW preserving inline formatting
       let curLine: StyledRun[] = [];
       let curWidth = 0;
       let maxSz = 0;
@@ -977,6 +1200,7 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
           height: Math.max(12, maxSz * lineMul),
           align,
           spaceAfter: isLastOfPara ? spaceAfter : 0,
+          marLPx,
         });
         curLine = [];
         curWidth = 0;
@@ -993,7 +1217,7 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
         for (const tok of tokens) {
           if (!tok) continue;
           const tw = ctx.measureText(tok).width;
-          if (curLine.length > 0 && curWidth + tw > innerW && !/^\s+$/.test(tok)) {
+          if (curLine.length > 0 && curWidth + tw > availW && !/^\s+$/.test(tok)) {
             pushLine(false);
           }
           if (curLine.length === 0 && /^\s+$/.test(tok)) continue;
@@ -1018,8 +1242,9 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
 
     for (const line of wrappedLines) {
       if (cursorY > boxY + boxH + line.height) break;
-      let cursorX = boxX + padL;
-      if (line.align === 'ctr') cursorX = boxX + padL + (innerW - line.width) / 2;
+      const availW = Math.max(12, innerW - line.marLPx);
+      let cursorX = boxX + padL + line.marLPx;
+      if (line.align === 'ctr') cursorX = boxX + padL + line.marLPx + (availW - line.width) / 2;
       else if (line.align === 'r') cursorX = boxX + boxW - padR - line.width;
 
       for (const run of line.runs) {
@@ -1036,7 +1261,8 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
     ctx: CanvasRenderingContext2D,
     bgEl: Element | null,
     rels: Map<string, { target: string; type: string }>,
-    partPath: string
+    partPath: string,
+    activeTheme: PptxTheme
   ): Promise<string | null> => {
     if (!bgEl) return null;
     const bgPr = firstChildByLocal(bgEl, 'bgPr');
@@ -1044,7 +1270,7 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
       const blipFill = firstChildByLocal(bgPr, 'blipFill');
       if (blipFill) {
         const blip = firstChildByLocal(blipFill, 'blip');
-        const embedId = blip?.getAttribute('r:embed') || blip?.getAttribute('embed') || '';
+        const embedId = getEmbedId(blip);
         const rel = rels.get(embedId);
         if (rel) {
           const mediaPath = resolveRelPath(partDir(partPath), rel.target);
@@ -1055,23 +1281,84 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
           }
         }
       }
-      const fillStyle = createFillStyle(ctx, bgPr, theme, 0, 0, widthPx, heightPx);
-      if (fillStyle) {
-        ctx.fillStyle = fillStyle;
+      const fillObj = createFillStyle(ctx, bgPr, activeTheme, 0, 0, widthPx, heightPx);
+      if (fillObj) {
+        ctx.fillStyle = fillObj.style;
         ctx.fillRect(0, 0, widthPx, heightPx);
-        return getDominantBgColor(bgEl, theme) || '#0F172A';
+        return fillObj.dominantHex;
       }
     }
     const bgRef = firstChildByLocal(bgEl, 'bgRef');
     if (bgRef) {
-      const c = resolvePptxColor(bgRef, theme);
-      if (c) {
-        ctx.fillStyle = rgbaStr(c.color, c.alpha);
+      const idx = parseInt(bgRef.getAttribute('idx') || '0', 10);
+      const refCol = resolvePptxColor(bgRef, activeTheme);
+      const phOverride = refCol?.color || null;
+      // idx 1001..100N maps into theme.bgFillStyles
+      if (idx >= 1001 && activeTheme.bgFillStyles[idx - 1001]) {
+        const styleEl = activeTheme.bgFillStyles[idx - 1001];
+        const fakeWrapper = {
+          children: [styleEl],
+        } as unknown as Element;
+        const fillObj = createFillStyle(ctx, fakeWrapper, activeTheme, 0, 0, widthPx, heightPx, phOverride);
+        if (fillObj) {
+          ctx.fillStyle = fillObj.style;
+          ctx.fillRect(0, 0, widthPx, heightPx);
+          return fillObj.dominantHex;
+        }
+      }
+      if (refCol) {
+        ctx.fillStyle = rgbaStr(refCol.color, refCol.alpha);
         ctx.fillRect(0, 0, widthPx, heightPx);
-        return c.color;
+        return refCol.color;
       }
     }
     return null;
+  };
+
+  // Extract placeholder geometry & styles from a slideLayout or slideMaster
+  const extractPlaceholders = (doc: Document | null, activeTheme: PptxTheme): Map<string, PptxPlaceholderInfo> => {
+    const map = new Map<string, PptxPlaceholderInfo>();
+    if (!doc) return map;
+    const cSld = doc.getElementsByTagNameNS('*', 'cSld')[0];
+    const spTree = firstChildByLocal(cSld, 'spTree');
+    if (!spTree) return map;
+
+    const walk = (container: Element) => {
+      for (let i = 0; i < container.children.length; i++) {
+        const node = container.children[i];
+        if (node.localName === 'grpSp') {
+          walk(node);
+          continue;
+        }
+        if (node.localName !== 'sp' && node.localName !== 'graphicFrame') continue;
+        const nvPr =
+          firstChildByLocal(firstChildByLocal(node, 'nvSpPr'), 'nvPr') ||
+          firstChildByLocal(firstChildByLocal(node, 'nvGraphicFramePr'), 'nvPr');
+        const ph = firstChildByLocal(nvPr, 'ph');
+        if (!ph) continue;
+        const phType = ph.getAttribute('type') || '';
+        const phIdx = ph.getAttribute('idx') || '';
+        const spPr = firstChildByLocal(node, 'spPr');
+        const xfrm =
+          firstChildByLocal(spPr, 'xfrm') || firstChildByLocal(node, 'xfrm');
+        const prstGeom = firstChildByLocal(spPr, 'prstGeom');
+        const txBody = firstChildByLocal(node, 'txBody');
+        const pStyle = firstChildByLocal(node, 'style');
+        const info: PptxPlaceholderInfo = {
+          box: parsePptxBox(xfrm),
+          lstStyle: firstChildByLocal(txBody, 'lstStyle'),
+          spPr,
+          prst: prstGeom?.getAttribute('prst') || null,
+          adjVal: parseRoundRectAdj(prstGeom),
+          fontRefColor: resolvePptxColor(firstChildByLocal(pStyle, 'fontRef'), activeTheme),
+          fillRef: firstChildByLocal(pStyle, 'fillRef'),
+        };
+        if (phIdx) map.set(`idx:${phIdx}`, info);
+        if (phType && !map.has(`type:${phType}`)) map.set(`type:${phType}`, info);
+      }
+    };
+    walk(spTree);
+    return map;
   };
 
   const renderSpTree = async (
@@ -1080,8 +1367,16 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
     rels: Map<string, { target: string; type: string }>,
     partPath: string,
     isMasterOrLayout: boolean,
-    coordMap: (x: number, y: number, w: number, h: number) => { x: number; y: number; w: number; h: number }
+    coordMap: (x: number, y: number, w: number, h: number) => { x: number; y: number; w: number; h: number },
+    activeTheme: PptxTheme,
+    slideBgHex: string,
+    layoutPhMap: Map<string, PptxPlaceholderInfo>,
+    masterPhMap: Map<string, PptxPlaceholderInfo>,
+    masterTxStyles: { title: Element | null; body: Element | null; other: Element | null }
   ): Promise<void> => {
+    const lookupPh = (map: Map<string, PptxPlaceholderInfo>, phType: string, phIdx: string) =>
+      (phIdx && map.get(`idx:${phIdx}`)) || (phType && map.get(`type:${phType}`)) || null;
+
     for (let i = 0; i < spTree.children.length; i++) {
       const node = spTree.children[i];
       const tag = node.localName;
@@ -1104,9 +1399,33 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
             const gh = (ch / box.chH!) * box.h;
             return coordMap(gx, gy, gw, gh);
           };
-          await renderSpTree(ctx, node, rels, partPath, isMasterOrLayout, nextMap);
+          await renderSpTree(
+            ctx,
+            node,
+            rels,
+            partPath,
+            isMasterOrLayout,
+            nextMap,
+            activeTheme,
+            slideBgHex,
+            layoutPhMap,
+            masterPhMap,
+            masterTxStyles
+          );
         } else {
-          await renderSpTree(ctx, node, rels, partPath, isMasterOrLayout, coordMap);
+          await renderSpTree(
+            ctx,
+            node,
+            rels,
+            partPath,
+            isMasterOrLayout,
+            coordMap,
+            activeTheme,
+            slideBgHex,
+            layoutPhMap,
+            masterPhMap,
+            masterTxStyles
+          );
         }
         continue;
       }
@@ -1118,7 +1437,7 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
         const m = coordMap(box.x, box.y, box.w, box.h);
         const blipFill = firstChildByLocal(node, 'blipFill');
         const blip = firstChildByLocal(blipFill, 'blip');
-        const embedId = blip?.getAttribute('r:embed') || blip?.getAttribute('embed') || '';
+        const embedId = getEmbedId(blip);
         const rel = rels.get(embedId);
         if (!rel) continue;
         const mediaPath = resolveRelPath(partDir(partPath), rel.target);
@@ -1149,14 +1468,31 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
       }
 
       if (tag === 'sp' || tag === 'cxnSp') {
+        const nvSpPr = firstChildByLocal(node, 'nvSpPr');
+        const nvPr = firstChildByLocal(nvSpPr, 'nvPr');
+        const phEl = firstChildByLocal(nvPr, 'ph');
+        const phType = phEl?.getAttribute('type') || '';
+        const phIdx = phEl?.getAttribute('idx') || '';
+        const layoutPh = phEl ? lookupPh(layoutPhMap, phType, phIdx) : null;
+        const masterPh = phEl ? lookupPh(masterPhMap, phType, phIdx) : null;
+
         const spPr = firstChildByLocal(node, 'spPr');
-        const box = parsePptxBox(firstChildByLocal(spPr, 'xfrm'));
+        const box =
+          parsePptxBox(firstChildByLocal(spPr, 'xfrm')) ||
+          layoutPh?.box ||
+          masterPh?.box;
         if (!box) continue;
         const m = coordMap(box.x, box.y, box.w, box.h);
-        const prstGeom = firstChildByLocal(spPr, 'prstGeom');
-        const prst = prstGeom?.getAttribute('prst') || (tag === 'cxnSp' ? 'line' : 'rect');
 
-        // Shape fill & stroke
+        const prstGeom = firstChildByLocal(spPr, 'prstGeom');
+        const prst =
+          prstGeom?.getAttribute('prst') ||
+          layoutPh?.prst ||
+          masterPh?.prst ||
+          (tag === 'cxnSp' ? 'line' : 'rect');
+        const adjVal =
+          parseRoundRectAdj(prstGeom) ?? layoutPh?.adjVal ?? masterPh?.adjVal ?? null;
+
         ctx.save();
         if (box.rotDeg) {
           ctx.translate(m.x + m.w / 2, m.y + m.h / 2);
@@ -1164,49 +1500,124 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
           ctx.translate(-(m.x + m.w / 2), -(m.y + m.h / 2));
         }
 
-        const fill = createFillStyle(ctx, spPr, theme, m.x, m.y, m.w, m.h);
-        if (fill && prst !== 'line') {
-          drawShapeGeometry(ctx, prst, m.x, m.y, m.w, m.h);
-          ctx.fillStyle = fill;
+        // Shape fill (explicit → inherited placeholder → style fillRef → shape blipFill)
+        let dominantShapeHex: string | null = null;
+        const explicitNoFill = !!firstChildByLocal(spPr, 'noFill');
+        const fillObj =
+          createFillStyle(ctx, spPr, activeTheme, m.x, m.y, m.w, m.h) ||
+          (!explicitNoFill && layoutPh?.spPr
+            ? createFillStyle(ctx, layoutPh.spPr, activeTheme, m.x, m.y, m.w, m.h)
+            : null) ||
+          (!explicitNoFill && masterPh?.spPr
+            ? createFillStyle(ctx, masterPh.spPr, activeTheme, m.x, m.y, m.w, m.h)
+            : null);
+
+        const hasShadow = applyOuterShadow(ctx, spPr, activeTheme);
+
+        if (fillObj && prst !== 'line') {
+          drawShapeGeometry(ctx, prst, m.x, m.y, m.w, m.h, adjVal);
+          ctx.fillStyle = fillObj.style;
           ctx.fill();
-        } else if (!fill && !firstChildByLocal(spPr, 'noFill')) {
+          dominantShapeHex = fillObj.dominantHex;
+        } else if (!explicitNoFill && prst !== 'line') {
           // Check <p:style><a:fillRef> for themed shapes
           const pStyle = firstChildByLocal(node, 'style');
-          const fillRef = firstChildByLocal(pStyle, 'fillRef');
+          const fillRef =
+            firstChildByLocal(pStyle, 'fillRef') || layoutPh?.fillRef || masterPh?.fillRef;
           const idxVal = parseInt(fillRef?.getAttribute('idx') || '0', 10);
           if (idxVal > 0 && fillRef) {
-            const fc = resolvePptxColor(fillRef, theme);
-            if (fc && prst !== 'line') {
-              drawShapeGeometry(ctx, prst, m.x, m.y, m.w, m.h);
+            const fc = resolvePptxColor(fillRef, activeTheme);
+            if (fc) {
+              drawShapeGeometry(ctx, prst, m.x, m.y, m.w, m.h, adjVal);
               ctx.fillStyle = rgbaStr(fc.color, fc.alpha);
               ctx.fill();
+              dominantShapeHex = fc.color;
+            }
+          }
+        }
+
+        if (hasShadow) clearShadow(ctx);
+
+        // Shape image fill (<a:blipFill> directly inside <p:sp><p:spPr>)
+        const spBlipFill = firstChildByLocal(spPr, 'blipFill');
+        if (spBlipFill && prst !== 'line') {
+          const blip = firstChildByLocal(spBlipFill, 'blip');
+          const embedId = getEmbedId(blip);
+          const rel = rels.get(embedId);
+          if (rel) {
+            const mediaPath = resolveRelPath(partDir(partPath), rel.target);
+            const img = await loadEmbeddedImage(mediaPath);
+            if (img) {
+              const srcRect = firstChildByLocal(spBlipFill, 'srcRect');
+              const cropL = parseFloat(srcRect?.getAttribute('l') || '0') / 100000;
+              const cropT = parseFloat(srcRect?.getAttribute('t') || '0') / 100000;
+              const cropR = parseFloat(srcRect?.getAttribute('r') || '0') / 100000;
+              const cropB = parseFloat(srcRect?.getAttribute('b') || '0') / 100000;
+              const sx = Math.max(0, cropL * img.naturalWidth);
+              const sy = Math.max(0, cropT * img.naturalHeight);
+              const sw = Math.max(1, img.naturalWidth * (1 - cropL - cropR));
+              const sh = Math.max(1, img.naturalHeight * (1 - cropT - cropB));
+              ctx.save();
+              drawShapeGeometry(ctx, prst, m.x, m.y, m.w, m.h, adjVal);
+              ctx.clip();
+              ctx.drawImage(img, sx, sy, sw, sh, m.x, m.y, m.w, m.h);
+              ctx.restore();
             }
           }
         }
 
         const ln = firstChildByLocal(spPr, 'ln');
         if (ln && !firstChildByLocal(ln, 'noFill')) {
-          const strokeCol = resolvePptxColor(firstChildByLocal(ln, 'solidFill'), theme);
+          const strokeCol = resolvePptxColor(firstChildByLocal(ln, 'solidFill'), activeTheme);
           if (strokeCol) {
-            const lw = Math.max(1, (parseFloat(ln.getAttribute('w') || '12700') * scaleX));
-            drawShapeGeometry(ctx, prst, m.x, m.y, m.w, m.h);
+            const lw = Math.max(1, parseFloat(ln.getAttribute('w') || '12700') * scaleX);
+            drawShapeGeometry(ctx, prst, m.x, m.y, m.w, m.h, adjVal);
             ctx.strokeStyle = rgbaStr(strokeCol.color, strokeCol.alpha);
             ctx.lineWidth = lw;
             ctx.stroke();
           }
         }
 
-        // Rich text body
+        // Rich text body with full master/layout style inheritance
         const txBody = firstChildByLocal(node, 'txBody');
         if (txBody && m.w > 4 && m.h > 4) {
-          const nvSpPr = firstChildByLocal(node, 'nvSpPr');
-          const nvPr = firstChildByLocal(nvSpPr, 'nvPr');
-          const phType = firstChildByLocal(nvPr, 'ph')?.getAttribute('type') || '';
           const isTitle = phType === 'title' || phType === 'ctrTitle';
+          const isBody = phType === 'body' || phType === 'subTitle' || phType === 'obj';
           const defaultFontPt = isTitle ? 36 : phType === 'subTitle' ? 22 : 18;
-          const defaultColor = fill ? '#FFFFFF' : theme.colors.dk1 || '#0F172A';
-          const defaultFont = isTitle ? theme.majorFont : theme.minorFont;
-          drawTextBody(ctx, txBody, m.x, m.y, m.w, m.h, defaultFontPt, defaultColor, defaultFont);
+          const pStyle = firstChildByLocal(node, 'style');
+          const fontRefCol =
+            resolvePptxColor(firstChildByLocal(pStyle, 'fontRef'), activeTheme) ||
+            layoutPh?.fontRefColor ||
+            masterPh?.fontRefColor;
+          const surfaceHex = dominantShapeHex || slideBgHex;
+          const defaultColor = fontRefCol
+            ? rgbaStr(fontRefCol.color, fontRefCol.alpha)
+            : isDarkHex(surfaceHex)
+              ? '#FFFFFF'
+              : activeTheme.colors.tx1 || '#0F172A';
+          const defaultFont = isTitle ? activeTheme.majorFont : activeTheme.minorFont;
+          const inheritedStyles = [
+            layoutPh?.lstStyle ?? null,
+            masterPh?.lstStyle ?? null,
+            isTitle
+              ? masterTxStyles.title
+              : isBody
+                ? masterTxStyles.body
+                : masterTxStyles.other,
+          ];
+          drawTextBody(
+            ctx,
+            txBody,
+            m.x,
+            m.y,
+            m.w,
+            m.h,
+            defaultFontPt,
+            defaultColor,
+            defaultFont,
+            activeTheme,
+            inheritedStyles
+          );
         }
 
         ctx.restore();
@@ -1214,8 +1625,14 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
       }
 
       if (tag === 'graphicFrame') {
+        const nvPr = firstChildByLocal(firstChildByLocal(node, 'nvGraphicFramePr'), 'nvPr');
+        const phEl = firstChildByLocal(nvPr, 'ph');
+        const phType = phEl?.getAttribute('type') || '';
+        const phIdx = phEl?.getAttribute('idx') || '';
+        const layoutPh = phEl ? lookupPh(layoutPhMap, phType, phIdx) : null;
+        const masterPh = phEl ? lookupPh(masterPhMap, phType, phIdx) : null;
         const xfrm = firstChildByLocal(node, 'xfrm');
-        const box = parsePptxBox(xfrm);
+        const box = parsePptxBox(xfrm) || layoutPh?.box || masterPh?.box;
         const tbl = node.getElementsByTagNameNS('*', 'tbl')[0];
         if (!tbl || !box) continue;
         const m = coordMap(box.x, box.y, box.w, box.h);
@@ -1248,9 +1665,10 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
               for (let s = 1; s < gridSpan; s++) {
                 cellW += colWidthsPx[cIdx + s] ?? 0;
               }
+              const cellFillObj = createFillStyle(ctx, tcPr, activeTheme, rx, ry, cellW, rh);
               const cellFill =
-                createFillStyle(ctx, tcPr, theme, rx, ry, cellW, rh) ||
-                (rIdx === 0 ? theme.colors.accent1 : rIdx % 2 === 1 ? '#F1F5F9' : '#FFFFFF');
+                cellFillObj?.style ||
+                (rIdx === 0 ? activeTheme.colors.accent1 : rIdx % 2 === 1 ? '#F1F5F9' : '#FFFFFF');
               ctx.fillStyle = cellFill;
               ctx.fillRect(rx, ry, cellW, rh);
               ctx.strokeStyle = 'rgba(15, 23, 42, 0.22)';
@@ -1268,7 +1686,9 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
                   rh,
                   13,
                   rIdx === 0 ? '#FFFFFF' : '#0F172A',
-                  theme.minorFont
+                  activeTheme.minorFont,
+                  activeTheme,
+                  []
                 );
               }
             }
@@ -1387,32 +1807,102 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
           const slideRoot = doc.documentElement;
           const showMasterSp = slideRoot.getAttribute('showMasterSp') !== '0';
 
+          // Build slide-local activeTheme incorporating master <p:clrMap> (and layout/slide overrides)
+          const activeClrMap = { ...theme.clrMap };
+          const masterClrMapEl = masterDoc?.getElementsByTagNameNS('*', 'clrMap')[0];
+          if (masterClrMapEl) {
+            for (let a = 0; a < masterClrMapEl.attributes.length; a++) {
+              const attr = masterClrMapEl.attributes[a];
+              if (attr.name && attr.value) activeClrMap[attr.name] = attr.value;
+            }
+          }
+          const slideClrMapOvr =
+            doc.getElementsByTagNameNS('*', 'overrideClrMapping')[0] ||
+            layoutDoc?.getElementsByTagNameNS('*', 'overrideClrMapping')[0];
+          if (slideClrMapOvr) {
+            for (let a = 0; a < slideClrMapOvr.attributes.length; a++) {
+              const attr = slideClrMapOvr.attributes[a];
+              if (attr.name && attr.value) activeClrMap[attr.name] = attr.value;
+            }
+          }
+          const activeTheme: PptxTheme = { ...theme, clrMap: activeClrMap };
+
+          // Extract master txStyles & placeholder geometry/style maps for faithful inheritance
+          const txStylesEl = masterDoc?.getElementsByTagNameNS('*', 'txStyles')[0] || null;
+          const masterTxStyles = {
+            title: firstChildByLocal(txStylesEl, 'titleStyle'),
+            body: firstChildByLocal(txStylesEl, 'bodyStyle'),
+            other: firstChildByLocal(txStylesEl, 'otherStyle'),
+          };
+          const masterPhMap = extractPlaceholders(masterDoc, activeTheme);
+          const layoutPhMap = extractPlaceholders(layoutDoc, activeTheme);
+
           // Cascade background: slide → slideLayout → slideMaster
           const slideCSld = doc.getElementsByTagNameNS('*', 'cSld')[0];
           const layoutCSld = layoutDoc?.getElementsByTagNameNS('*', 'cSld')[0];
           const masterCSld = masterDoc?.getElementsByTagNameNS('*', 'cSld')[0];
 
           const appliedBg =
-            (await renderBg(ctx, firstChildByLocal(slideCSld, 'bg'), slideRels, slidePath)) ||
-            (layoutPath && (await renderBg(ctx, firstChildByLocal(layoutCSld, 'bg'), layoutRels, layoutPath))) ||
-            (masterPath && (await renderBg(ctx, firstChildByLocal(masterCSld, 'bg'), masterRels, masterPath)));
+            (await renderBg(ctx, firstChildByLocal(slideCSld, 'bg'), slideRels, slidePath, activeTheme)) ||
+            (layoutPath && (await renderBg(ctx, firstChildByLocal(layoutCSld, 'bg'), layoutRels, layoutPath, activeTheme))) ||
+            (masterPath && (await renderBg(ctx, firstChildByLocal(masterCSld, 'bg'), masterRels, masterPath, activeTheme)));
 
           if (appliedBg) bgColor = appliedBg;
 
           // Draw master/layout decorative elements behind slide content
           if (showMasterSp && masterPath && masterCSld) {
             const mTree = firstChildByLocal(masterCSld, 'spTree');
-            if (mTree) await renderSpTree(ctx, mTree, masterRels, masterPath, true, baseMap);
+            if (mTree) {
+              await renderSpTree(
+                ctx,
+                mTree,
+                masterRels,
+                masterPath,
+                true,
+                baseMap,
+                activeTheme,
+                bgColor,
+                layoutPhMap,
+                masterPhMap,
+                masterTxStyles
+              );
+            }
           }
           if (layoutPath && layoutCSld) {
             const lTree = firstChildByLocal(layoutCSld, 'spTree');
-            if (lTree) await renderSpTree(ctx, lTree, layoutRels, layoutPath, true, baseMap);
+            if (lTree) {
+              await renderSpTree(
+                ctx,
+                lTree,
+                layoutRels,
+                layoutPath,
+                true,
+                baseMap,
+                activeTheme,
+                bgColor,
+                layoutPhMap,
+                masterPhMap,
+                masterTxStyles
+              );
+            }
           }
 
           // Draw actual slide elements in exact z-order
           const sTree = firstChildByLocal(slideCSld, 'spTree');
           if (sTree) {
-            await renderSpTree(ctx, sTree, slideRels, slidePath, false, baseMap);
+            await renderSpTree(
+              ctx,
+              sTree,
+              slideRels,
+              slidePath,
+              false,
+              baseMap,
+              activeTheme,
+              bgColor,
+              layoutPhMap,
+              masterPhMap,
+              masterTxStyles
+            );
           }
 
           renderedImageUrl = canvas.toDataURL('image/png');

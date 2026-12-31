@@ -208,6 +208,8 @@ import {
   TransitionEasing,
   TransitionPreset,
   TransitionType,
+  TvBroadcastMode,
+  TvVideoItem,
   ViewerTickerState,
 } from './types/studio';
 import {
@@ -610,6 +612,9 @@ export default function App() {
     label: 'EN DIRECT · COMMENTAIRES',
   });
   const [radioOnAir, setRadioOnAir] = useState(false);
+  const [radioWsStatus, setRadioWsStatus] = useState<
+    'connecting' | 'connected' | 'reconnecting' | 'offline'
+  >('offline');
   const [radioListeners, setRadioListeners] = useState(0);
   const [radioStationName, setRadioStationName] = useState(
     () => localStorage.getItem('jtstudio-radio-name') || 'JT STUDIO 2026 Radio'
@@ -623,10 +628,22 @@ export default function App() {
   const radioWsRef = useRef<WebSocket | null>(null);
   const radioRecorderRef = useRef<MediaRecorder | null>(null);
   const radioPcmStopRef = useRef<(() => void) | null>(null);
+  const radioPingTimerRef = useRef<number | null>(null);
+  const radioReconnectTimerRef = useRef<number | null>(null);
+  const radioWantedOnAirRef = useRef(false);
+  const radioActiveSourceRef = useRef<'studio' | 'autodj'>('studio');
+  const radioTracksRef = useRef<RadioTrack[]>([]);
+  const radioStationNameRef = useRef(radioStationName);
+  const radioStationSloganRef = useRef(radioStationSlogan);
+  const radioNowPlayingRef = useRef(radioNowPlaying);
   const autoDjAudioRef = useRef<HTMLAudioElement | null>(null);
   const autoDjCtxRef = useRef<AudioContext | null>(null);
   const autoDjTrackIdxRef = useRef<number>(0);
+
   const [tvOnAir, setTvOnAir] = useState(false);
+  const [tvWsStatus, setTvWsStatus] = useState<
+    'connecting' | 'connected' | 'reconnecting' | 'offline'
+  >('offline');
   const [tvViewers, setTvViewers] = useState(0);
   const [tvAudioLevel, setTvAudioLevel] = useState(0);
   const [tvChannelName, setTvChannelName] = useState(
@@ -640,10 +657,28 @@ export default function App() {
     const saved = Number(localStorage.getItem('jtstudio-tv-bitrate'));
     return Number.isFinite(saved) && saved >= 100 ? saved : 1500;
   });
+  const [tvBroadcastMode, setTvBroadcastMode] = useState<TvBroadcastMode>('program');
+  const [tvVideoPlaylist, setTvVideoPlaylist] = useState<TvVideoItem[]>([]);
+  const [tvActiveVideoId, setTvActiveVideoId] = useState<string | null>(null);
+  const [tvPlaylistLoop, setTvPlaylistLoop] = useState(true);
   const tvWsRef = useRef<WebSocket | null>(null);
   const tvRecorderRef = useRef<MediaRecorder | null>(null);
   const tvPcmStopRef = useRef<(() => void) | null>(null);
   const tvFrameTimerRef = useRef<number | null>(null);
+  const tvPingTimerRef = useRef<number | null>(null);
+  const tvReconnectTimerRef = useRef<number | null>(null);
+  const tvWantedOnAirRef = useRef(false);
+  const tvPlaylistVideoRef = useRef<HTMLVideoElement | null>(null);
+  const tvPlaylistAudioCtxRef = useRef<AudioContext | null>(null);
+  const tvPlaylistMediaSrcRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const tvBroadcastModeRef = useRef<TvBroadcastMode>('program');
+  const tvVideoPlaylistRef = useRef<TvVideoItem[]>([]);
+  const tvActiveVideoIdRef = useRef<string | null>(null);
+  const tvPlaylistLoopRef = useRef(true);
+  const tvBitrateKbpsRef = useRef(tvBitrateKbps);
+  const tvChannelNameRef = useRef(tvChannelName);
+  const tvChannelSloganRef = useRef(tvChannelSlogan);
+  const tvNowPlayingRef = useRef(tvNowPlaying);
   const [showLicense, setShowLicense] = useState(false);
   const [chatConnected, setChatConnected] = useState(false);
   const [chatMessages, setChatMessages] = useState<LiveChatMessage[]>([]);
@@ -1998,8 +2033,51 @@ export default function App() {
     ws.send(frame.buffer);
   }, []);
 
-  // JT STUDIO 2026 — 24/7 Web Radio broadcaster via /ws/radio (universal Int16 PCM)
-  const handleStopRadio = useCallback((silent = false) => {
+  // Keep live refs synced for WebSocket keepalive / reconnect handlers
+  useEffect(() => {
+    radioTracksRef.current = radioTracks;
+  }, [radioTracks]);
+  useEffect(() => {
+    radioStationNameRef.current = radioStationName;
+  }, [radioStationName]);
+  useEffect(() => {
+    radioStationSloganRef.current = radioStationSlogan;
+  }, [radioStationSlogan]);
+  useEffect(() => {
+    radioNowPlayingRef.current = radioNowPlaying;
+  }, [radioNowPlaying]);
+
+  useEffect(() => {
+    tvBroadcastModeRef.current = tvBroadcastMode;
+  }, [tvBroadcastMode]);
+  useEffect(() => {
+    tvVideoPlaylistRef.current = tvVideoPlaylist;
+  }, [tvVideoPlaylist]);
+  useEffect(() => {
+    tvActiveVideoIdRef.current = tvActiveVideoId;
+  }, [tvActiveVideoId]);
+  useEffect(() => {
+    tvPlaylistLoopRef.current = tvPlaylistLoop;
+  }, [tvPlaylistLoop]);
+  useEffect(() => {
+    tvBitrateKbpsRef.current = tvBitrateKbps;
+  }, [tvBitrateKbps]);
+  useEffect(() => {
+    tvChannelNameRef.current = tvChannelName;
+  }, [tvChannelName]);
+  useEffect(() => {
+    tvChannelSloganRef.current = tvChannelSlogan;
+  }, [tvChannelSlogan]);
+  useEffect(() => {
+    tvNowPlayingRef.current = tvNowPlaying;
+  }, [tvNowPlaying]);
+
+  // JT STUDIO 2026 — 24/7 Web Radio broadcaster via /ws/radio (universal Int16 PCM + keepalive/reconnect)
+  const teardownRadioConnection = useCallback((keepAutoDjAudio = false) => {
+    if (radioPingTimerRef.current) {
+      window.clearInterval(radioPingTimerRef.current);
+      radioPingTimerRef.current = null;
+    }
     if (radioPcmStopRef.current) {
       radioPcmStopRef.current();
       radioPcmStopRef.current = null;
@@ -2010,71 +2088,98 @@ export default function App() {
       // ignore
     }
     radioRecorderRef.current = null;
-    if (autoDjAudioRef.current) {
-      autoDjAudioRef.current.pause();
-      autoDjAudioRef.current.src = '';
-    }
-    try {
-      void autoDjCtxRef.current?.close();
-    } catch {
-      // ignore
-    }
-    autoDjCtxRef.current = null;
-    if (radioWsRef.current) {
+    if (!keepAutoDjAudio) {
+      if (autoDjAudioRef.current) {
+        autoDjAudioRef.current.pause();
+        autoDjAudioRef.current.src = '';
+        autoDjAudioRef.current = null;
+      }
       try {
-        if (radioWsRef.current.readyState === WebSocket.OPEN) {
-          radioWsRef.current.send(JSON.stringify({ type: 'radio:host-stop' }));
-        }
-        radioWsRef.current.close();
+        void autoDjCtxRef.current?.close();
       } catch {
         // ignore
       }
-      radioWsRef.current = null;
+      autoDjCtxRef.current = null;
     }
-    setRadioAudioLevel(0);
-    setRadioOnAir(false);
-    if (!silent) showToast('Radio 24h/24 arrêtée', 'info');
-  }, [showToast]);
-
-  const handleStartRadio = useCallback(
-    (source: 'studio' | 'autodj') => {
-      handleStopRadio(true);
-      const TARGET_RATE = 24000;
-
-      if (source === 'studio') {
-        const stream = audioEngineRef.current?.ensureMasterAudioStream();
-        if (!stream || stream.getAudioTracks().length === 0) {
-          showToast('Audio du studio indisponible — vérifiez les permissions audio.', 'error');
-          return;
+    if (radioWsRef.current) {
+      const oldWs = radioWsRef.current;
+      radioWsRef.current = null;
+      oldWs.onclose = null;
+      oldWs.onerror = null;
+      try {
+        if (oldWs.readyState === WebSocket.OPEN && !keepAutoDjAudio) {
+          oldWs.send(JSON.stringify({ type: 'radio:host-stop' }));
         }
-      } else if (radioTracks.length === 0) {
-        showToast('Ajoutez au moins un fichier MP3/WAV dans la playlist Auto-DJ.', 'error');
-        return;
+        oldWs.close();
+      } catch {
+        // ignore
       }
+    }
+  }, []);
 
+  const handleStopRadio = useCallback(
+    (silent = false) => {
+      radioWantedOnAirRef.current = false;
+      if (radioReconnectTimerRef.current) {
+        window.clearTimeout(radioReconnectTimerRef.current);
+        radioReconnectTimerRef.current = null;
+      }
+      teardownRadioConnection(false);
+      setRadioAudioLevel(0);
+      setRadioWsStatus('offline');
+      setRadioOnAir(false);
+      if (!silent) showToast('Radio 24h/24 arrêtée', 'info');
+    },
+    [showToast, teardownRadioConnection]
+  );
+
+  const openRadioSocket = useCallback(
+    (source: 'studio' | 'autodj', isReconnect: boolean) => {
+      const TARGET_RATE = 24000;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${window.location.host}/ws/radio`);
       ws.binaryType = 'arraybuffer';
       radioWsRef.current = ws;
+      setRadioWsStatus(isReconnect ? 'reconnecting' : 'connecting');
 
       ws.onopen = () => {
+        if (!radioWantedOnAirRef.current || radioWsRef.current !== ws) {
+          ws.close();
+          return;
+        }
+        setRadioWsStatus('connected');
+        const activeTracks = radioTracksRef.current;
+        const currentTrack = activeTracks[autoDjTrackIdxRef.current] || activeTracks[0];
         ws.send(
           JSON.stringify({
             type: 'radio:host-start',
             roomId: duplexRoomId,
-            stationName: radioStationName,
-            stationSlogan: radioStationSlogan,
-            nowPlaying: source === 'autodj' ? (radioTracks[0]?.title || radioNowPlaying) : radioNowPlaying,
+            stationName: radioStationNameRef.current,
+            stationSlogan: radioStationSloganRef.current,
+            nowPlaying:
+              source === 'autodj'
+                ? currentTrack?.title || radioNowPlayingRef.current
+                : radioNowPlayingRef.current,
             sampleRate: TARGET_RATE,
             audioMode: 'pcm',
           })
         );
 
+        // Keepalive ping every 12s to prevent proxy idle disconnects
+        if (radioPingTimerRef.current) window.clearInterval(radioPingTimerRef.current);
+        radioPingTimerRef.current = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'radio:ping' }));
+          }
+        }, 12000);
+
         let lastUiMeter = 0;
 
         if (source === 'studio') {
           const tap = audioEngineRef.current?.startMasterPcmTap((pcm, rms) => {
-            sendTaggedBinary(ws, 0x01, new Uint8Array(pcm.buffer));
+            if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 512 * 1024) {
+              sendTaggedBinary(ws, 0x01, new Uint8Array(pcm.buffer));
+            }
             const now = performance.now();
             if (now - lastUiMeter > 90) {
               lastUiMeter = now;
@@ -2091,7 +2196,9 @@ export default function App() {
           const audioEl = new Audio();
           audioEl.crossOrigin = 'anonymous';
           autoDjAudioRef.current = audioEl;
-          const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+          const Ctx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
           const ctx = new Ctx({ latencyHint: 'playback' });
           autoDjCtxRef.current = ctx;
           const srcNode = ctx.createMediaElementSource(audioEl);
@@ -2102,7 +2209,8 @@ export default function App() {
 
           processor.onaudioprocess = (ev) => {
             const left = ev.inputBuffer.getChannelData(0);
-            const right = ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : left;
+            const right =
+              ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : left;
             const outLen = Math.max(1, Math.floor(left.length / ratio));
             const pcm = new Int16Array(outLen);
             let sumSq = 0;
@@ -2115,7 +2223,9 @@ export default function App() {
               sumSq += sample * sample;
               pcm[i] = sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767);
             }
-            sendTaggedBinary(ws, 0x01, new Uint8Array(pcm.buffer));
+            if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 512 * 1024) {
+              sendTaggedBinary(ws, 0x01, new Uint8Array(pcm.buffer));
+            }
             const now = performance.now();
             if (now - lastUiMeter > 90) {
               lastUiMeter = now;
@@ -2140,10 +2250,11 @@ export default function App() {
           };
 
           const playIdx = (idx: number) => {
-            if (!radioTracks.length) return;
-            const safe = ((idx % radioTracks.length) + radioTracks.length) % radioTracks.length;
+            const list = radioTracksRef.current;
+            if (!list.length) return;
+            const safe = ((idx % list.length) + list.length) % list.length;
             autoDjTrackIdxRef.current = safe;
-            const track = radioTracks[safe];
+            const track = list[safe];
             audioEl.src = track.url;
             setRadioNowPlaying(track.title);
             void ctx.resume();
@@ -2152,24 +2263,26 @@ export default function App() {
               ws.send(
                 JSON.stringify({
                   type: 'radio:host-meta',
-                  stationName: radioStationName,
-                  stationSlogan: radioStationSlogan,
+                  stationName: radioStationNameRef.current,
+                  stationSlogan: radioStationSloganRef.current,
                   nowPlaying: track.title,
                 })
               );
             }
           };
           audioEl.onended = () => playIdx(autoDjTrackIdxRef.current + 1);
-          playIdx(0);
+          playIdx(isReconnect ? autoDjTrackIdxRef.current : 0);
         }
 
         setRadioOnAir(true);
-        showToast(
-          source === 'autodj'
-            ? 'Radio Auto-DJ 24h/24 EN ONDE (audio universel) !'
-            : 'Radio 24h/24 EN ONDE (audio du studio transmis) !',
-          'success'
-        );
+        if (!isReconnect) {
+          showToast(
+            source === 'autodj'
+              ? 'Radio Auto-DJ 24h/24 EN ONDE (audio universel) !'
+              : 'Radio 24h/24 EN ONDE (audio du studio transmis) !',
+            'success'
+          );
+        }
       };
 
       ws.onmessage = (ev) => {
@@ -2185,11 +2298,53 @@ export default function App() {
       };
 
       ws.onerror = () => {
-        showToast('Connexion au serveur radio impossible.', 'error');
-        setRadioOnAir(false);
+        if (!radioWantedOnAirRef.current) {
+          showToast('Connexion au serveur radio impossible.', 'error');
+          setRadioWsStatus('offline');
+          setRadioOnAir(false);
+        }
+      };
+
+      ws.onclose = () => {
+        if (radioWsRef.current !== ws) return;
+        teardownRadioConnection(false);
+        if (radioWantedOnAirRef.current) {
+          setRadioWsStatus('reconnecting');
+          if (radioReconnectTimerRef.current) window.clearTimeout(radioReconnectTimerRef.current);
+          radioReconnectTimerRef.current = window.setTimeout(() => {
+            if (radioWantedOnAirRef.current) {
+              openRadioSocket(radioActiveSourceRef.current, true);
+            }
+          }, 2000);
+        } else {
+          setRadioWsStatus('offline');
+          setRadioOnAir(false);
+        }
       };
     },
-    [duplexRoomId, handleStopRadio, radioNowPlaying, radioStationName, radioStationSlogan, radioTracks, sendTaggedBinary, showToast]
+    [duplexRoomId, handleStopRadio, sendTaggedBinary, showToast, teardownRadioConnection]
+  );
+
+  const handleStartRadio = useCallback(
+    (source: 'studio' | 'autodj') => {
+      handleStopRadio(true);
+
+      if (source === 'studio') {
+        const stream = audioEngineRef.current?.ensureMasterAudioStream();
+        if (!stream || stream.getAudioTracks().length === 0) {
+          showToast('Audio du studio indisponible — vérifiez les permissions audio.', 'error');
+          return;
+        }
+      } else if (radioTracksRef.current.length === 0) {
+        showToast('Ajoutez au moins un fichier MP3/WAV dans la playlist Auto-DJ.', 'error');
+        return;
+      }
+
+      radioWantedOnAirRef.current = true;
+      radioActiveSourceRef.current = source;
+      openRadioSocket(source, false);
+    },
+    [handleStopRadio, openRadioSocket, showToast]
   );
 
   const handleAddRadioTracks = useCallback((files: FileList) => {
@@ -2244,8 +2399,181 @@ export default function App() {
     [radioNowPlaying, radioStationName, radioStationSlogan]
   );
 
-  // JT STUDIO 2026 — 24/7 Online TV Channel broadcaster via /ws/tv (universal JPEG + PCM)
-  const handleStopTvChannel = useCallback((silent = false) => {
+  // JT STUDIO 2026 — 24/7 Online TV Channel broadcaster via /ws/tv (Écran Direct + Programme Vidéo + keepalive/reconnect)
+  const syncTvMeta = useCallback(
+    (overrides?: {
+      channelName?: string;
+      channelSlogan?: string;
+      nowPlaying?: string;
+      bitrateKbps?: number;
+      broadcastMode?: TvBroadcastMode;
+      playlist?: TvVideoItem[];
+    }) => {
+      const ws = tvWsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const list = overrides?.playlist ?? tvVideoPlaylistRef.current;
+      ws.send(
+        JSON.stringify({
+          type: 'tv:host-meta',
+          channelName: overrides?.channelName ?? tvChannelNameRef.current,
+          channelSlogan: overrides?.channelSlogan ?? tvChannelSloganRef.current,
+          nowPlaying: overrides?.nowPlaying ?? tvNowPlayingRef.current,
+          bitrateKbps: overrides?.bitrateKbps ?? tvBitrateKbpsRef.current,
+          broadcastMode: overrides?.broadcastMode ?? tvBroadcastModeRef.current,
+          programSchedule: list.map((v) => v.title).slice(0, 30),
+        })
+      );
+    },
+    []
+  );
+
+  const attachTvAudioTap = useCallback(
+    (ws: WebSocket, mode: TvBroadcastMode) => {
+      if (tvPcmStopRef.current) {
+        tvPcmStopRef.current();
+        tvPcmStopRef.current = null;
+      }
+      const TARGET_RATE = 24000;
+      let lastMeter = 0;
+
+      if (mode === 'program') {
+        const tap = audioEngineRef.current?.startMasterPcmTap((pcm, rms) => {
+          if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 512 * 1024) {
+            sendTaggedBinary(ws, 0x01, new Uint8Array(pcm.buffer));
+          }
+          const now = performance.now();
+          if (now - lastMeter > 90) {
+            lastMeter = now;
+            setTvAudioLevel(rms);
+          }
+        }, TARGET_RATE);
+        if (tap) tvPcmStopRef.current = tap.stop;
+        return;
+      }
+
+      // Playlist video mode — reuse single MediaElementAudioSourceNode per <video> element
+      const videoEl = tvPlaylistVideoRef.current;
+      if (!videoEl) return;
+      try {
+        const Ctx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (!tvPlaylistAudioCtxRef.current || tvPlaylistAudioCtxRef.current.state === 'closed') {
+          tvPlaylistAudioCtxRef.current = new Ctx({ latencyHint: 'playback' });
+          tvPlaylistMediaSrcRef.current = null;
+        }
+        const ctx = tvPlaylistAudioCtxRef.current;
+        if (!tvPlaylistMediaSrcRef.current) {
+          tvPlaylistMediaSrcRef.current = ctx.createMediaElementSource(videoEl);
+        }
+        const srcNode = tvPlaylistMediaSrcRef.current;
+        const processor = ctx.createScriptProcessor(4096, 2, 1);
+        const silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
+        const ratio = ctx.sampleRate / TARGET_RATE;
+
+        processor.onaudioprocess = (ev) => {
+          if (videoEl.paused || videoEl.ended) return;
+          const left = ev.inputBuffer.getChannelData(0);
+          const right =
+            ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : left;
+          const outLen = Math.max(1, Math.floor(left.length / ratio));
+          const pcm = new Int16Array(outLen);
+          let sumSq = 0;
+          for (let i = 0; i < outLen; i++) {
+            const start = Math.floor(i * ratio);
+            const end = Math.min(left.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+            let acc = 0;
+            for (let j = start; j < end; j++) acc += 0.5 * (left[j] + right[j]);
+            const sample = Math.max(-1, Math.min(1, acc / (end - start)));
+            sumSq += sample * sample;
+            pcm[i] = sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767);
+          }
+          if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 512 * 1024) {
+            sendTaggedBinary(ws, 0x01, new Uint8Array(pcm.buffer));
+          }
+          const now = performance.now();
+          if (now - lastMeter > 90) {
+            lastMeter = now;
+            setTvAudioLevel(Math.min(1, Math.sqrt(sumSq / outLen) * 3.2));
+          }
+        };
+
+        srcNode.connect(ctx.destination);
+        srcNode.connect(processor);
+        processor.connect(silentGain);
+        silentGain.connect(ctx.destination);
+        void ctx.resume();
+
+        tvPcmStopRef.current = () => {
+          try {
+            processor.onaudioprocess = null;
+            processor.disconnect();
+            silentGain.disconnect();
+            srcNode.disconnect(processor);
+          } catch {
+            // ignore
+          }
+        };
+      } catch {
+        // Video element may not have an audio track or context blocked
+      }
+    },
+    [sendTaggedBinary]
+  );
+
+  const playTvVideoById = useCallback(
+    (videoId: string, broadcast = true) => {
+      const list = tvVideoPlaylistRef.current;
+      const item = list.find((v) => v.id === videoId);
+      const videoEl = tvPlaylistVideoRef.current;
+      if (!item || !videoEl) return;
+      setTvActiveVideoId(item.id);
+      tvActiveVideoIdRef.current = item.id;
+      setTvNowPlaying(item.title);
+      tvNowPlayingRef.current = item.title;
+      if (videoEl.src !== item.url) {
+        videoEl.src = item.url;
+        videoEl.load();
+      }
+      videoEl.muted = false;
+      videoEl.volume = 1;
+      void tvPlaylistAudioCtxRef.current?.resume();
+      void videoEl.play().catch(() => {});
+      if (broadcast) {
+        syncTvMeta({ nowPlaying: item.title, broadcastMode: tvBroadcastModeRef.current });
+      }
+    },
+    [syncTvMeta]
+  );
+
+  // Wire playlist video ended / metadata events
+  useEffect(() => {
+    const videoEl = tvPlaylistVideoRef.current;
+    if (!videoEl) return;
+    const onEnded = () => {
+      if (!tvWantedOnAirRef.current && tvBroadcastModeRef.current !== 'playlist') return;
+      const list = tvVideoPlaylistRef.current;
+      if (list.length === 0) return;
+      const curIdx = list.findIndex((v) => v.id === tvActiveVideoIdRef.current);
+      const nextIdx = curIdx + 1;
+      if (nextIdx < list.length) {
+        playTvVideoById(list[nextIdx].id, true);
+      } else if (tvPlaylistLoopRef.current) {
+        playTvVideoById(list[0].id, true);
+      }
+    };
+    videoEl.addEventListener('ended', onEnded);
+    return () => {
+      videoEl.removeEventListener('ended', onEnded);
+    };
+  }, [playTvVideoById]);
+
+  const teardownTvConnection = useCallback((pauseVideo = true) => {
+    if (tvPingTimerRef.current) {
+      window.clearInterval(tvPingTimerRef.current);
+      tvPingTimerRef.current = null;
+    }
     if (tvFrameTimerRef.current) {
       window.clearInterval(tvFrameTimerRef.current);
       tvFrameTimerRef.current = null;
@@ -2260,133 +2588,375 @@ export default function App() {
       // ignore
     }
     tvRecorderRef.current = null;
+    if (pauseVideo && tvPlaylistVideoRef.current) {
+      tvPlaylistVideoRef.current.pause();
+    }
     if (tvWsRef.current) {
+      const oldWs = tvWsRef.current;
+      tvWsRef.current = null;
+      oldWs.onclose = null;
+      oldWs.onerror = null;
       try {
-        if (tvWsRef.current.readyState === WebSocket.OPEN) {
-          tvWsRef.current.send(JSON.stringify({ type: 'tv:host-stop' }));
+        if (oldWs.readyState === WebSocket.OPEN && pauseVideo) {
+          oldWs.send(JSON.stringify({ type: 'tv:host-stop' }));
         }
-        tvWsRef.current.close();
+        oldWs.close();
       } catch {
         // ignore
       }
-      tvWsRef.current = null;
     }
-    setTvAudioLevel(0);
-    setTvOnAir(false);
-    if (!silent) showToast('Chaîne TV 24h/24 arrêtée', 'info');
-  }, [showToast]);
+  }, []);
+
+  const handleStopTvChannel = useCallback(
+    (silent = false) => {
+      tvWantedOnAirRef.current = false;
+      if (tvReconnectTimerRef.current) {
+        window.clearTimeout(tvReconnectTimerRef.current);
+        tvReconnectTimerRef.current = null;
+      }
+      teardownTvConnection(true);
+      setTvAudioLevel(0);
+      setTvWsStatus('offline');
+      setTvOnAir(false);
+      if (!silent) showToast('Chaîne TV 24h/24 arrêtée', 'info');
+    },
+    [showToast, teardownTvConnection]
+  );
+
+  const openTvSocket = useCallback(
+    (isReconnect: boolean) => {
+      const TARGET_RATE = 24000;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws/tv`);
+      ws.binaryType = 'arraybuffer';
+      tvWsRef.current = ws;
+      setTvWsStatus(isReconnect ? 'reconnecting' : 'connecting');
+
+      const snapCanvas = document.createElement('canvas');
+      const getTvProfile = (kbps: number) => {
+        if (kbps <= 250) return { width: 426, height: 240, quality: 0.45, intervalMs: 220 };
+        if (kbps <= 600) return { width: 640, height: 360, quality: 0.58, intervalMs: 140 };
+        if (kbps <= 1500) return { width: 854, height: 480, quality: 0.68, intervalMs: 90 };
+        if (kbps <= 4000) return { width: 1024, height: 576, quality: 0.74, intervalMs: 75 };
+        return { width: 1280, height: 720, quality: 0.8, intervalMs: 66 };
+      };
+      let busyEncoding = false;
+      const pushFrame = () => {
+        if (busyEncoding || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 1024 * 1024) {
+          return;
+        }
+        const profile = getTvProfile(tvBitrateKbpsRef.current);
+        const mode = tvBroadcastModeRef.current;
+
+        if (mode === 'playlist') {
+          const vid = tvPlaylistVideoRef.current;
+          if (!vid || vid.readyState < 2 || !vid.videoWidth || !vid.videoHeight) return;
+          const outW = profile.width;
+          const outH = Math.round((outW * 9) / 16);
+          if (snapCanvas.width !== outW || snapCanvas.height !== outH) {
+            snapCanvas.width = outW;
+            snapCanvas.height = outH;
+          }
+          const sctx = snapCanvas.getContext('2d');
+          if (!sctx) return;
+          sctx.fillStyle = '#000000';
+          sctx.fillRect(0, 0, outW, outH);
+          const ratio = Math.min(outW / vid.videoWidth, outH / vid.videoHeight);
+          const dw = vid.videoWidth * ratio;
+          const dh = vid.videoHeight * ratio;
+          sctx.drawImage(vid, (outW - dw) / 2, (outH - dh) / 2, dw, dh);
+        } else {
+          const src = programCanvasRef.current;
+          if (!src || !src.width || !src.height) return;
+          const scaleH = Math.round((src.height / src.width) * profile.width);
+          if (snapCanvas.width !== profile.width || snapCanvas.height !== scaleH) {
+            snapCanvas.width = profile.width;
+            snapCanvas.height = Math.max(120, scaleH);
+          }
+          const sctx = snapCanvas.getContext('2d');
+          if (!sctx) return;
+          sctx.drawImage(src, 0, 0, snapCanvas.width, snapCanvas.height);
+        }
+
+        busyEncoding = true;
+        snapCanvas.toBlob(
+          (blob) => {
+            busyEncoding = false;
+            if (!blob || ws.readyState !== WebSocket.OPEN) return;
+            void blob.arrayBuffer().then((ab) => {
+              sendTaggedBinary(ws, 0x02, new Uint8Array(ab));
+            });
+          },
+          'image/jpeg',
+          profile.quality
+        );
+      };
+
+      ws.onopen = () => {
+        if (!tvWantedOnAirRef.current || tvWsRef.current !== ws) {
+          ws.close();
+          return;
+        }
+        setTvWsStatus('connected');
+        const mode = tvBroadcastModeRef.current;
+        const list = tvVideoPlaylistRef.current;
+        ws.send(
+          JSON.stringify({
+            type: 'tv:host-start',
+            roomId: duplexRoomId,
+            channelName: tvChannelNameRef.current,
+            channelSlogan: tvChannelSloganRef.current,
+            nowPlaying: tvNowPlayingRef.current,
+            bitrateKbps: tvBitrateKbpsRef.current,
+            sampleRate: TARGET_RATE,
+            broadcastMode: mode,
+            programSchedule: list.map((v) => v.title).slice(0, 30),
+          })
+        );
+
+        // Keepalive ping every 12s to prevent idle disconnects
+        if (tvPingTimerRef.current) window.clearInterval(tvPingTimerRef.current);
+        tvPingTimerRef.current = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'tv:ping' }));
+          }
+        }, 12000);
+
+        // Start playback automatically in playlist mode
+        if (mode === 'playlist' && list.length > 0) {
+          const targetId =
+            tvActiveVideoIdRef.current && list.some((v) => v.id === tvActiveVideoIdRef.current)
+              ? tvActiveVideoIdRef.current
+              : list[0].id;
+          playTvVideoById(targetId, true);
+        }
+
+        // Attach universal PCM audio tap for active mode
+        attachTvAudioTap(ws, mode);
+
+        // Push live video frames immediately & continuously
+        pushFrame();
+        const profile = getTvProfile(tvBitrateKbpsRef.current);
+        if (tvFrameTimerRef.current) window.clearInterval(tvFrameTimerRef.current);
+        tvFrameTimerRef.current = window.setInterval(pushFrame, profile.intervalMs);
+
+        setTvOnAir(true);
+        if (!isReconnect) {
+          showToast(
+            mode === 'playlist'
+              ? 'Programme Vidéo TV 24h/24 EN DIRECT !'
+              : 'Écran Direct TV 24h/24 EN DIRECT (vidéo + son universels) !',
+            'success'
+          );
+        }
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data !== 'string') return;
+        try {
+          const msg = JSON.parse(ev.data) as { type?: string; viewers?: number };
+          if (msg.type === 'tv:meta' && typeof msg.viewers === 'number') {
+            setTvViewers(msg.viewers);
+          } else if (msg.type === 'tv:viewer-joined') {
+            pushFrame();
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      ws.onerror = () => {
+        if (!tvWantedOnAirRef.current) {
+          showToast('Connexion au serveur TV impossible.', 'error');
+          setTvWsStatus('offline');
+          setTvOnAir(false);
+        }
+      };
+
+      ws.onclose = () => {
+        if (tvWsRef.current !== ws) return;
+        teardownTvConnection(false);
+        if (tvWantedOnAirRef.current) {
+          setTvWsStatus('reconnecting');
+          if (tvReconnectTimerRef.current) window.clearTimeout(tvReconnectTimerRef.current);
+          tvReconnectTimerRef.current = window.setTimeout(() => {
+            if (tvWantedOnAirRef.current) {
+              openTvSocket(true);
+            }
+          }, 2000);
+        } else {
+          setTvWsStatus('offline');
+          setTvOnAir(false);
+        }
+      };
+    },
+    [attachTvAudioTap, duplexRoomId, playTvVideoById, sendTaggedBinary, showToast, teardownTvConnection]
+  );
 
   const handleStartTvChannel = useCallback(() => {
     handleStopTvChannel(true);
-    const canvas = programCanvasRef.current;
-    if (!canvas) {
+    if (tvBroadcastModeRef.current === 'playlist') {
+      if (tvVideoPlaylistRef.current.length === 0) {
+        showToast('Ajoutez au moins une vidéo dans le Programme TV.', 'error');
+        return;
+      }
+    } else if (!programCanvasRef.current) {
       showToast('Écran Direct introuvable.', 'error');
       return;
     }
-    const TARGET_RATE = 24000;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws/tv`);
-    ws.binaryType = 'arraybuffer';
-    tvWsRef.current = ws;
+    tvWantedOnAirRef.current = true;
+    openTvSocket(false);
+  }, [handleStopTvChannel, openTvSocket, showToast]);
 
-    const snapCanvas = document.createElement('canvas');
-    const getTvProfile = (kbps: number) => {
-      if (kbps <= 250) return { width: 426, height: 240, quality: 0.45, intervalMs: 220 };
-      if (kbps <= 600) return { width: 640, height: 360, quality: 0.58, intervalMs: 140 };
-      if (kbps <= 1500) return { width: 854, height: 480, quality: 0.68, intervalMs: 90 };
-      if (kbps <= 4000) return { width: 1024, height: 576, quality: 0.74, intervalMs: 75 };
-      return { width: 1280, height: 720, quality: 0.80, intervalMs: 66 };
-    };
-    let busyEncoding = false;
-    const pushFrame = () => {
-      if (busyEncoding || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 1024 * 1024) return;
-      const src = programCanvasRef.current;
-      if (!src || !src.width || !src.height) return;
-      const profile = getTvProfile(tvBitrateKbps);
-      const scaleH = Math.round((src.height / src.width) * profile.width);
-      if (snapCanvas.width !== profile.width || snapCanvas.height !== scaleH) {
-        snapCanvas.width = profile.width;
-        snapCanvas.height = Math.max(120, scaleH);
+  const handleChangeTvMode = useCallback(
+    (mode: TvBroadcastMode) => {
+      if (mode === 'playlist' && tvVideoPlaylistRef.current.length === 0 && tvOnAir) {
+        showToast('Ajoutez d’abord une vidéo dans le Programme TV.', 'info');
       }
-      const sctx = snapCanvas.getContext('2d');
-      if (!sctx) return;
-      sctx.drawImage(src, 0, 0, snapCanvas.width, snapCanvas.height);
-      busyEncoding = true;
-      snapCanvas.toBlob(
-        (blob) => {
-          busyEncoding = false;
-          if (!blob || ws.readyState !== WebSocket.OPEN) return;
-          void blob.arrayBuffer().then((ab) => {
-            sendTaggedBinary(ws, 0x02, new Uint8Array(ab));
-          });
-        },
-        'image/jpeg',
-        profile.quality
-      );
-    };
+      setTvBroadcastMode(mode);
+      tvBroadcastModeRef.current = mode;
 
-    ws.onopen = () => {
-      ws.send(
-        JSON.stringify({
-          type: 'tv:host-start',
-          roomId: duplexRoomId,
-          channelName: tvChannelName,
-          channelSlogan: tvChannelSlogan,
-          nowPlaying: tvNowPlaying,
-          bitrateKbps: tvBitrateKbps,
-          sampleRate: TARGET_RATE,
-        })
-      );
-
-      // Push live audio via universal PCM
-      let lastMeter = 0;
-      const tap = audioEngineRef.current?.startMasterPcmTap((pcm, rms) => {
-        sendTaggedBinary(ws, 0x01, new Uint8Array(pcm.buffer));
-        const now = performance.now();
-        if (now - lastMeter > 90) {
-          lastMeter = now;
-          setTvAudioLevel(rms);
+      if (mode === 'playlist') {
+        const list = tvVideoPlaylistRef.current;
+        if (list.length > 0 && tvOnAir) {
+          const targetId =
+            tvActiveVideoIdRef.current && list.some((v) => v.id === tvActiveVideoIdRef.current)
+              ? tvActiveVideoIdRef.current
+              : list[0].id;
+          playTvVideoById(targetId, false);
         }
-      }, TARGET_RATE);
-      if (tap) tvPcmStopRef.current = tap.stop;
-
-      // Push live video frames immediately & continuously
-      pushFrame();
-      const profile = getTvProfile(tvBitrateKbps);
-      tvFrameTimerRef.current = window.setInterval(pushFrame, profile.intervalMs);
-
-      setTvOnAir(true);
-      showToast('Chaîne TV 24h/24 EN DIRECT (vidéo + son universels) !', 'success');
-    };
-
-    ws.onmessage = (ev) => {
-      if (typeof ev.data !== 'string') return;
-      try {
-        const msg = JSON.parse(ev.data) as { type?: string; viewers?: number };
-        if (msg.type === 'tv:meta' && typeof msg.viewers === 'number') {
-          setTvViewers(msg.viewers);
-        } else if (msg.type === 'tv:viewer-joined') {
-          pushFrame();
-        }
-      } catch {
-        // ignore
+      } else {
+        tvPlaylistVideoRef.current?.pause();
+        setTvNowPlaying('Émission en direct (Régie)');
+        tvNowPlayingRef.current = 'Émission en direct (Régie)';
       }
-    };
 
-    ws.onerror = () => {
-      showToast('Connexion au serveur TV impossible.', 'error');
-      setTvOnAir(false);
-    };
-  }, [
-    duplexRoomId,
-    handleStopTvChannel,
-    sendTaggedBinary,
-    showToast,
-    tvBitrateKbps,
-    tvChannelName,
-    tvChannelSlogan,
-    tvNowPlaying,
-  ]);
+      // Hot-switch audio tap live with zero viewer disconnect
+      if (tvOnAir && tvWsRef.current?.readyState === WebSocket.OPEN) {
+        attachTvAudioTap(tvWsRef.current, mode);
+        syncTvMeta({
+          broadcastMode: mode,
+          nowPlaying: mode === 'program' ? 'Émission en direct (Régie)' : tvNowPlayingRef.current,
+        });
+        showToast(
+          mode === 'program'
+            ? 'TV basculée sur l’Écran Direct (Régie)'
+            : 'TV basculée sur le Programme Vidéo',
+          'success'
+        );
+      }
+    },
+    [attachTvAudioTap, playTvVideoById, showToast, syncTvMeta, tvOnAir]
+  );
+
+  const handleToggleTvLoop = useCallback(() => {
+    setTvPlaylistLoop((prev) => {
+      tvPlaylistLoopRef.current = !prev;
+      return !prev;
+    });
+  }, []);
+
+  const handleAddTvVideos = useCallback(
+    (files: FileList) => {
+      const added: TvVideoItem[] = Array.from(files).map((file, i) => ({
+        id: `tvv-${Date.now()}-${i}`,
+        title: file.name.replace(/\.[^/.]+$/, ''),
+        url: URL.createObjectURL(file),
+      }));
+      setTvVideoPlaylist((prev) => {
+        const next = [...prev, ...added];
+        tvVideoPlaylistRef.current = next;
+        if (!tvActiveVideoIdRef.current && added[0]) {
+          setTvActiveVideoId(added[0].id);
+          tvActiveVideoIdRef.current = added[0].id;
+          if (tvPlaylistVideoRef.current) {
+            tvPlaylistVideoRef.current.src = added[0].url;
+          }
+        }
+        syncTvMeta({ playlist: next });
+        return next;
+      });
+      // Read duration asynchronously
+      added.forEach((item) => {
+        const probe = document.createElement('video');
+        probe.preload = 'metadata';
+        probe.src = item.url;
+        probe.onloadedmetadata = () => {
+          if (Number.isFinite(probe.duration) && probe.duration > 0) {
+            setTvVideoPlaylist((prev) =>
+              prev.map((v) =>
+                v.id === item.id ? { ...v, durationSec: probe.duration } : v
+              )
+            );
+          }
+          probe.src = '';
+        };
+      });
+      showToast(`${added.length} vidéo(s) ajoutée(s) au Programme TV`, 'success');
+    },
+    [showToast, syncTvMeta]
+  );
+
+  const handleRemoveTvVideo = useCallback(
+    (id: string) => {
+      setTvVideoPlaylist((prev) => {
+        const target = prev.find((v) => v.id === id);
+        if (target) URL.revokeObjectURL(target.url);
+        const next = prev.filter((v) => v.id !== id);
+        tvVideoPlaylistRef.current = next;
+        if (tvActiveVideoIdRef.current === id) {
+          if (next[0]) {
+            setTvActiveVideoId(next[0].id);
+            tvActiveVideoIdRef.current = next[0].id;
+            if (tvOnAir && tvBroadcastModeRef.current === 'playlist') {
+              playTvVideoById(next[0].id, true);
+            }
+          } else {
+            setTvActiveVideoId(null);
+            tvActiveVideoIdRef.current = null;
+            if (tvPlaylistVideoRef.current) {
+              tvPlaylistVideoRef.current.pause();
+              tvPlaylistVideoRef.current.src = '';
+            }
+          }
+        }
+        syncTvMeta({ playlist: next });
+        return next;
+      });
+    },
+    [playTvVideoById, syncTvMeta, tvOnAir]
+  );
+
+  const handleMoveTvVideo = useCallback(
+    (id: string, dir: -1 | 1) => {
+      setTvVideoPlaylist((prev) => {
+        const idx = prev.findIndex((v) => v.id === id);
+        const targetIdx = idx + dir;
+        if (idx === -1 || targetIdx < 0 || targetIdx >= prev.length) return prev;
+        const next = [...prev];
+        const [moved] = next.splice(idx, 1);
+        next.splice(targetIdx, 0, moved);
+        tvVideoPlaylistRef.current = next;
+        syncTvMeta({ playlist: next });
+        return next;
+      });
+    },
+    [syncTvMeta]
+  );
+
+  const handlePlayTvVideoNow = useCallback(
+    (id: string) => {
+      setTvBroadcastMode('playlist');
+      tvBroadcastModeRef.current = 'playlist';
+      playTvVideoById(id, true);
+      if (tvOnAir && tvWsRef.current?.readyState === WebSocket.OPEN) {
+        attachTvAudioTap(tvWsRef.current, 'playlist');
+        syncTvMeta({ broadcastMode: 'playlist' });
+      }
+      showToast('Lecture vidéo lancée sur la chaîne TV', 'success');
+    },
+    [attachTvAudioTap, playTvVideoById, showToast, syncTvMeta, tvOnAir]
+  );
 
   const handleUpdateTvChannel = useCallback(
     (patch: {
@@ -2397,6 +2967,7 @@ export default function App() {
     }) => {
       if (patch.channelName !== undefined) {
         setTvChannelName(patch.channelName);
+        tvChannelNameRef.current = patch.channelName;
         try {
           localStorage.setItem('jtstudio-tv-name', patch.channelName);
         } catch {
@@ -2405,40 +2976,41 @@ export default function App() {
       }
       if (patch.channelSlogan !== undefined) {
         setTvChannelSlogan(patch.channelSlogan);
+        tvChannelSloganRef.current = patch.channelSlogan;
         try {
           localStorage.setItem('jtstudio-tv-slogan', patch.channelSlogan);
         } catch {
           // ignore
         }
       }
-      if (patch.nowPlaying !== undefined) setTvNowPlaying(patch.nowPlaying);
+      if (patch.nowPlaying !== undefined) {
+        setTvNowPlaying(patch.nowPlaying);
+        tvNowPlayingRef.current = patch.nowPlaying;
+      }
       if (patch.bitrateKbps !== undefined) {
         const clamped = Math.max(100, Math.min(100000, Math.round(patch.bitrateKbps)));
         setTvBitrateKbps(clamped);
+        tvBitrateKbpsRef.current = clamped;
         try {
           localStorage.setItem('jtstudio-tv-bitrate', String(clamped));
         } catch {
           // ignore
         }
       }
-      if (tvWsRef.current?.readyState === WebSocket.OPEN) {
-        tvWsRef.current.send(
-          JSON.stringify({
-            type: 'tv:host-meta',
-            channelName: patch.channelName ?? tvChannelName,
-            channelSlogan: patch.channelSlogan ?? tvChannelSlogan,
-            nowPlaying: patch.nowPlaying ?? tvNowPlaying,
-            bitrateKbps: patch.bitrateKbps ?? tvBitrateKbps,
-          })
-        );
-      }
+      syncTvMeta(patch);
     },
-    [tvBitrateKbps, tvChannelName, tvChannelSlogan, tvNowPlaying]
+    [syncTvMeta]
   );
 
   // Cleanup radio & TV on unmount
   useEffect(() => {
     return () => {
+      radioWantedOnAirRef.current = false;
+      tvWantedOnAirRef.current = false;
+      if (radioReconnectTimerRef.current) window.clearTimeout(radioReconnectTimerRef.current);
+      if (tvReconnectTimerRef.current) window.clearTimeout(tvReconnectTimerRef.current);
+      if (radioPingTimerRef.current) window.clearInterval(radioPingTimerRef.current);
+      if (tvPingTimerRef.current) window.clearInterval(tvPingTimerRef.current);
       if (radioPcmStopRef.current) radioPcmStopRef.current();
       if (tvPcmStopRef.current) tvPcmStopRef.current();
       if (tvFrameTimerRef.current) window.clearInterval(tvFrameTimerRef.current);
@@ -2450,6 +3022,11 @@ export default function App() {
       radioWsRef.current?.close();
       try {
         void autoDjCtxRef.current?.close();
+      } catch {
+        // ignore
+      }
+      try {
+        void tvPlaylistAudioCtxRef.current?.close();
       } catch {
         // ignore
       }
@@ -9975,6 +10552,7 @@ export default function App() {
         <RadioModal
           roomId={duplexRoomId}
           isOnAir={radioOnAir}
+          wsStatus={radioWsStatus}
           audioLevel={radioAudioLevel}
           listenerCount={radioListeners}
           stationName={radioStationName}
@@ -9985,7 +10563,7 @@ export default function App() {
           onAddTracks={handleAddRadioTracks}
           onRemoveTrack={handleRemoveRadioTrack}
           onStartRadio={handleStartRadio}
-          onStopRadio={handleStopRadio}
+          onStopRadio={() => handleStopRadio(false)}
           onClose={() => setShowRadio(false)}
         />
       )}
@@ -9994,17 +10572,29 @@ export default function App() {
         <TvChannelModal
           roomId={duplexRoomId}
           isOnAir={tvOnAir}
+          wsStatus={tvWsStatus}
           audioLevel={tvAudioLevel}
           programCanvasRef={programCanvasRef}
+          playlistVideoRef={tvPlaylistVideoRef}
           viewerCount={tvViewers}
           channelName={tvChannelName}
           channelSlogan={tvChannelSlogan}
           nowPlaying={tvNowPlaying}
           bitrateKbps={tvBitrateKbps}
           radioOnAir={radioOnAir}
+          broadcastMode={tvBroadcastMode}
+          videoPlaylist={tvVideoPlaylist}
+          activeVideoId={tvActiveVideoId}
+          playlistLoop={tvPlaylistLoop}
+          onChangeMode={handleChangeTvMode}
+          onToggleLoop={handleToggleTvLoop}
+          onAddVideos={handleAddTvVideos}
+          onRemoveVideo={handleRemoveTvVideo}
+          onMoveVideo={handleMoveTvVideo}
+          onPlayVideoNow={handlePlayTvVideoNow}
           onUpdateChannel={handleUpdateTvChannel}
           onStartTv={handleStartTvChannel}
-          onStopTv={handleStopTvChannel}
+          onStopTv={() => handleStopTvChannel(false)}
           onOpenRadio={() => setShowRadio(true)}
           onClose={() => setShowTvChannel(false)}
         />
@@ -10150,6 +10740,14 @@ export default function App() {
         ref={mediaSinkRef}
         aria-hidden="true"
         className="pointer-events-none fixed -left-[9999px] -top-[9999px] h-4 w-4 overflow-hidden opacity-0"
+      />
+
+      {/* Hidden TV 24/7 playlist video element (stays mounted while modal is closed) */}
+      <video
+        ref={tvPlaylistVideoRef}
+        playsInline
+        crossOrigin="anonymous"
+        className="hidden"
       />
 
       <OfflineIndicator />

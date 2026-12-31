@@ -18,6 +18,7 @@ import { RadioTrack } from '../types/studio';
 interface RadioModalProps {
   roomId: string;
   isOnAir: boolean;
+  wsStatus?: 'connecting' | 'connected' | 'reconnecting' | 'offline';
   audioLevel?: number;
   listenerCount: number;
   stationName: string;
@@ -39,6 +40,7 @@ interface RadioModalProps {
 export const RadioModal: React.FC<RadioModalProps> = ({
   roomId,
   isOnAir,
+  wsStatus = 'offline',
   audioLevel = 0,
   listenerCount,
   stationName,
@@ -173,7 +175,24 @@ export const RadioModal: React.FC<RadioModalProps> = ({
               {isOnAir && (
                 <div className="space-y-1.5 rounded-lg border border-pink-500/25 bg-[#0D1015] p-2.5">
                   <div className="flex items-center justify-between text-[10px]">
-                    <span className="font-semibold text-pink-300">Signal audio transmis</span>
+                    <span className="flex items-center gap-1.5 font-semibold text-pink-300">
+                      <span
+                        className={`h-2 w-2 rounded-full ${
+                          wsStatus === 'connected'
+                            ? 'bg-[#22C55E]'
+                            : wsStatus === 'reconnecting' || wsStatus === 'connecting'
+                              ? 'bg-amber-400 animate-pulse'
+                              : 'bg-[#EF4444]'
+                        }`}
+                      />
+                      {wsStatus === 'connected'
+                        ? 'Flux transmis au serveur'
+                        : wsStatus === 'reconnecting'
+                          ? 'Reconnexion au relais...'
+                          : wsStatus === 'connecting'
+                            ? 'Connexion en cours...'
+                            : 'Signal interrompu'}
+                    </span>
                     <span className="font-mono text-[#CBD5E1]">
                       {Math.round(audioLevel * 100)}%
                     </span>

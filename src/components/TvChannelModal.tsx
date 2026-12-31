@@ -1,28 +1,49 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import {
+  ArrowDown,
+  ArrowUp,
   Check,
   Copy,
   ExternalLink,
+  Film,
+  ListVideo,
+  Monitor,
+  Play,
   Radio,
   Share2,
   Square,
+  Trash2,
   Tv,
+  Upload,
   Users,
   X,
 } from 'lucide-react';
+import { TvBroadcastMode, TvVideoItem } from '../types/studio';
 
 interface TvChannelModalProps {
   roomId: string;
   isOnAir: boolean;
+  wsStatus?: 'connecting' | 'connected' | 'reconnecting' | 'offline';
   audioLevel?: number;
   programCanvasRef?: React.RefObject<HTMLCanvasElement | null>;
+  playlistVideoRef?: React.RefObject<HTMLVideoElement | null>;
   viewerCount: number;
   channelName: string;
   channelSlogan: string;
   nowPlaying: string;
   bitrateKbps: number;
   radioOnAir: boolean;
+  broadcastMode: TvBroadcastMode;
+  videoPlaylist: TvVideoItem[];
+  activeVideoId: string | null;
+  playlistLoop: boolean;
+  onChangeMode: (mode: TvBroadcastMode) => void;
+  onToggleLoop: () => void;
+  onAddVideos: (files: FileList) => void;
+  onRemoveVideo: (id: string) => void;
+  onMoveVideo: (id: string, dir: -1 | 1) => void;
+  onPlayVideoNow: (id: string) => void;
   onUpdateChannel: (patch: {
     channelName?: string;
     channelSlogan?: string;
@@ -36,25 +57,37 @@ interface TvChannelModalProps {
 }
 
 const TV_BITRATE_PRESETS = [
-  { kbps: 100, label: '100 kbps (Très faible)' },
-  { kbps: 350, label: '350 kbps (Mobile 3G)' },
-  { kbps: 800, label: '800 kbps (Éco 480p)' },
-  { kbps: 1500, label: '1.5 Mb/s (HD 720p)' },
-  { kbps: 3500, label: '3.5 Mb/s (Full HD)' },
-  { kbps: 8000, label: '8 Mb/s (Qualité Studio)' },
+  { kbps: 100, label: '100 kbps' },
+  { kbps: 350, label: '350 kbps' },
+  { kbps: 800, label: '800 kbps' },
+  { kbps: 1500, label: '1.5 Mb/s' },
+  { kbps: 3500, label: '3.5 Mb/s' },
+  { kbps: 8000, label: '8 Mb/s' },
 ];
 
 export const TvChannelModal: React.FC<TvChannelModalProps> = ({
   roomId,
   isOnAir,
+  wsStatus = 'offline',
   audioLevel = 0,
   programCanvasRef,
+  playlistVideoRef,
   viewerCount,
   channelName,
   channelSlogan,
   nowPlaying,
   bitrateKbps,
   radioOnAir,
+  broadcastMode,
+  videoPlaylist,
+  activeVideoId,
+  playlistLoop,
+  onChangeMode,
+  onToggleLoop,
+  onAddVideos,
+  onRemoveVideo,
+  onMoveVideo,
+  onPlayVideoNow,
   onUpdateChannel,
   onStartTv,
   onStopTv,
@@ -74,16 +107,27 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
   }, [watchUrl]);
 
   useEffect(() => {
-    const src = programCanvasRef?.current;
     const dst = miniPreviewRef.current;
-    if (!src || !dst) return;
+    if (!dst) return;
     const timer = window.setInterval(() => {
       const ctx = dst.getContext('2d');
-      if (!ctx || !src.width || !src.height) return;
+      if (!ctx) return;
+      if (broadcastMode === 'playlist' && playlistVideoRef?.current && playlistVideoRef.current.readyState >= 2) {
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0, 0, dst.width, dst.height);
+        const v = playlistVideoRef.current;
+        const scale = Math.min(dst.width / (v.videoWidth || 16), dst.height / (v.videoHeight || 9));
+        const dw = (v.videoWidth || 16) * scale;
+        const dh = (v.videoHeight || 9) * scale;
+        ctx.drawImage(v, (dst.width - dw) / 2, (dst.height - dh) / 2, dw, dh);
+        return;
+      }
+      const src = programCanvasRef?.current;
+      if (!src || !src.width || !src.height) return;
       ctx.drawImage(src, 0, 0, dst.width, dst.height);
     }, 150);
     return () => window.clearInterval(timer);
-  }, [programCanvasRef]);
+  }, [broadcastMode, playlistVideoRef, programCanvasRef]);
 
   const handleCopy = () => {
     void navigator.clipboard?.writeText(watchUrl).then(() => {
@@ -94,7 +138,7 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-5 backdrop-blur-sm">
-      <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-[#2C333F] bg-[#11151B] shadow-2xl">
+      <div className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border border-[#2C333F] bg-[#11151B] shadow-2xl">
         <div className="flex items-center justify-between border-b border-[#232830] bg-[#141921] px-5 py-3.5">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#3B82F6]/20 text-[#60A5FA]">
@@ -112,7 +156,7 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                 )}
               </div>
               <p className="text-xs text-[#94A3B8]">
-                Diffusez votre écran Direct (vidéo + son) compatible PC, Android &amp; iPhone
+                Basculez librement entre votre Écran Direct Régie et votre Programme Vidéo 24h/24
               </p>
             </div>
           </div>
@@ -126,8 +170,58 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
           </button>
         </div>
 
-        <div className="grid flex-1 grid-cols-1 gap-4 overflow-y-auto p-4 sm:p-5 md:grid-cols-2">
-          <div className="space-y-4">
+        <div className="grid flex-1 grid-cols-1 gap-4 overflow-y-auto p-4 sm:p-5 lg:grid-cols-12">
+          {/* LEFT: Preview + Source Mode Switch + Controls */}
+          <div className="space-y-4 lg:col-span-6">
+            {/* Source Switcher: Direct Régie vs Programme Vidéo */}
+            <div className="rounded-xl border border-[#262B34] bg-[#161B23] p-3 space-y-2.5">
+              <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wide text-[#94A3B8]">
+                <span>Source envoyée sur la TV en ligne</span>
+                {isOnAir && (
+                  <span className="flex items-center gap-1 text-[10px] font-semibold normal-case text-[#86EFAC]">
+                    <span
+                      className={`h-2 w-2 rounded-full ${
+                        wsStatus === 'connected' ? 'bg-[#22C55E]' : 'bg-amber-400 animate-pulse'
+                      }`}
+                    />
+                    {wsStatus === 'connected' ? 'Connecté' : 'Reconnexion...'}
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => onChangeMode('program')}
+                  className={`flex items-start gap-2 rounded-lg border p-2.5 text-left text-xs transition-colors ${
+                    broadcastMode === 'program'
+                      ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                      : 'border-[#2C333F] bg-[#11151B] text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  <Monitor className="mt-0.5 h-4 w-4 shrink-0 text-[#60A5FA]" />
+                  <div>
+                    <div className="font-bold">Écran Direct (Régie)</div>
+                    <div className="text-[10px] opacity-80">Sortie du logiciel en direct</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeMode('playlist')}
+                  className={`flex items-start gap-2 rounded-lg border p-2.5 text-left text-xs transition-colors ${
+                    broadcastMode === 'playlist'
+                      ? 'border-[#22C55E] bg-[#22C55E]/15 text-white'
+                      : 'border-[#2C333F] bg-[#11151B] text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  <ListVideo className="mt-0.5 h-4 w-4 shrink-0 text-[#4ADE80]" />
+                  <div>
+                    <div className="font-bold">Programme Vidéo</div>
+                    <div className="text-[10px] opacity-80">{videoPlaylist.length} vidéo{videoPlaylist.length > 1 ? 's' : ''} en boucle</div>
+                  </div>
+                </button>
+              </div>
+            </div>
+
             <div className="overflow-hidden rounded-xl border border-[#262B34] bg-black">
               <div className="relative aspect-video w-full bg-black">
                 <canvas
@@ -136,8 +230,14 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                   height={270}
                   className="h-full w-full object-contain"
                 />
-                <span className="absolute left-2 top-2 rounded bg-black/70 px-2 py-0.5 text-[10px] font-bold text-white">
-                  {isOnAir ? '● EN ONDE TV' : 'APERÇU DU DIRECT'}
+                <span className="absolute left-2 top-2 rounded bg-black/75 px-2 py-0.5 text-[10px] font-bold text-white">
+                  {isOnAir
+                    ? broadcastMode === 'program'
+                      ? '● DIRECT RÉGIE'
+                      : '● PROGRAMME VIDÉO'
+                    : broadcastMode === 'program'
+                      ? 'APERÇU ÉCRAN DIRECT'
+                      : 'APERÇU PLAYLIST VIDÉO'}
                 </span>
               </div>
               {isOnAir && (
@@ -157,41 +257,9 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
             <div className="rounded-xl border border-[#262B34] bg-[#161B23] p-4 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold uppercase tracking-wide text-[#94A3B8]">
-                  Identité de la chaîne TV
-                </span>
-                <span className="inline-flex items-center gap-1 rounded bg-[#0D1015] px-2 py-0.5 text-[11px] font-semibold text-[#60A5FA]">
-                  <Users className="h-3 w-3" /> {viewerCount} spectateur{viewerCount > 1 ? 's' : ''}
-                </span>
-              </div>
-              <input
-                type="text"
-                value={channelName}
-                onChange={(e) => onUpdateChannel({ channelName: e.target.value })}
-                placeholder="Nom de votre chaîne TV"
-                className="w-full rounded-lg border border-[#2C333F] bg-[#0D1015] px-3 py-2 text-xs text-white outline-none focus:border-[#3B82F6]"
-              />
-              <input
-                type="text"
-                value={channelSlogan}
-                onChange={(e) => onUpdateChannel({ channelSlogan: e.target.value })}
-                placeholder="Slogan / Description"
-                className="w-full rounded-lg border border-[#2C333F] bg-[#0D1015] px-3 py-2 text-xs text-white outline-none focus:border-[#3B82F6]"
-              />
-              <input
-                type="text"
-                value={nowPlaying}
-                onChange={(e) => onUpdateChannel({ nowPlaying: e.target.value })}
-                placeholder="Programme / Émission en cours"
-                className="w-full rounded-lg border border-[#2C333F] bg-[#0D1015] px-3 py-2 text-xs text-white outline-none focus:border-[#3B82F6]"
-              />
-            </div>
-
-            <div className="rounded-xl border border-[#262B34] bg-[#161B23] p-4 space-y-3">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-bold uppercase tracking-wide text-[#94A3B8]">
                   Qualité &amp; Débit TV
                 </span>
-                <span className="font-mono font-semibold text-[#93C5FD]">
+                <span className="font-mono text-xs font-semibold text-[#93C5FD]">
                   {bitrateKbps >= 1000
                     ? `${(bitrateKbps / 1000).toFixed(1)} Mb/s`
                     : `${bitrateKbps} kbps`}
@@ -222,9 +290,6 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                   </button>
                 ))}
               </div>
-              <p className="text-[10px] text-[#64748B]">
-                Ajustable dès 100 kbps — résolution et fréquence d’images s’adaptent automatiquement à votre débit.
-              </p>
 
               {!isOnAir ? (
                 <button
@@ -233,7 +298,11 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                   className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#2563EB] py-2.5 text-sm font-bold text-white hover:bg-[#1D4ED8]"
                 >
                   <Tv className="h-4 w-4" />
-                  <span>Ouvrir la chaîne TV EN DIRECT 24h/24</span>
+                  <span>
+                    {broadcastMode === 'program'
+                      ? 'Diffuser l’Écran Direct sur la TV'
+                      : 'Lancer le Programme Vidéo 24h/24'}
+                  </span>
                 </button>
               ) : (
                 <button
@@ -248,22 +317,182 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
             </div>
           </div>
 
-          <div className="space-y-4">
-            <div className="rounded-xl border border-[#3B82F6]/30 bg-[#101827] p-4 space-y-3">
-              <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wide text-[#93C5FD]">
-                <Share2 className="h-4 w-4" />
-                <span>Lien public pour vos téléspectateurs</span>
+          {/* RIGHT: Video Program Playlist + Identity + Public Link */}
+          <div className="space-y-4 lg:col-span-6">
+            {/* Programme / Playlist Vidéo 24h/24 */}
+            <div className="rounded-xl border border-[#22C55E]/30 bg-[#0F1713] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Film className="h-4 w-4 text-[#4ADE80]" />
+                  <span className="text-xs font-bold uppercase tracking-wide text-[#86EFAC]">
+                    Programme TV — Vidéos ({videoPlaylist.length})
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onToggleLoop}
+                    className={`rounded border px-2 py-1 text-[10px] font-semibold transition-colors ${
+                      playlistLoop
+                        ? 'border-[#22C55E]/50 bg-[#22C55E]/20 text-[#86EFAC]'
+                        : 'border-[#2C333F] bg-[#141921] text-[#94A3B8]'
+                    }`}
+                  >
+                    Boucle 24h/24 : {playlistLoop ? 'ON' : 'OFF'}
+                  </button>
+                  <label className="flex cursor-pointer items-center gap-1 rounded-lg bg-[#16A34A] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#15803D]">
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Ajouter vidéos</span>
+                    <input
+                      type="file"
+                      accept="video/*"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        if (e.target.files?.length) onAddVideos(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {videoPlaylist.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-[#2C333F] bg-[#0B100E] p-5 text-center text-[11px] text-[#94A3B8]">
+                  Ajoutez vos fichiers vidéo (MP4, WebM, MOV) pour créer votre grille TV 24h/24. Vous pourrez passer à tout moment de vos vidéos à votre Écran Direct Régie.
+                </div>
+              ) : (
+                <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+                  {videoPlaylist.map((item, idx) => {
+                    const isPlaying = item.id === activeVideoId && broadcastMode === 'playlist';
+                    return (
+                      <div
+                        key={item.id}
+                        className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-xs transition-colors ${
+                          isPlaying
+                            ? 'border-[#22C55E]/70 bg-[#22C55E]/15 text-white'
+                            : 'border-[#232830] bg-[#11151B] text-[#CBD5E1]'
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span className="font-mono text-[10px] font-bold text-[#64748B]">
+                            #{idx + 1}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="truncate font-semibold">{item.title}</div>
+                            {isPlaying && (
+                              <div className="text-[10px] text-[#4ADE80]">
+                                {isOnAir ? 'EN DIFFUSION TV' : 'SÉLECTIONNÉE'}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => onPlayVideoNow(item.id)}
+                            className="flex h-6 w-6 items-center justify-center rounded bg-[#22C55E]/20 text-[#86EFAC] hover:bg-[#22C55E]/35"
+                            title="Passer cette vidéo maintenant"
+                          >
+                            <Play className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => onMoveVideo(item.id, -1)}
+                            className="flex h-6 w-6 items-center justify-center rounded bg-[#1A2029] text-[#94A3B8] hover:text-white disabled:opacity-30"
+                            title="Monter"
+                          >
+                            <ArrowUp className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === videoPlaylist.length - 1}
+                            onClick={() => onMoveVideo(item.id, 1)}
+                            className="flex h-6 w-6 items-center justify-center rounded bg-[#1A2029] text-[#94A3B8] hover:text-white disabled:opacity-30"
+                            title="Descendre"
+                          >
+                            <ArrowDown className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onRemoveVideo(item.id)}
+                            className="flex h-6 w-6 items-center justify-center rounded bg-[#1A2029] text-[#94A3B8] hover:text-[#FCA5A5]"
+                            title="Retirer"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Identité */}
+            <div className="rounded-xl border border-[#262B34] bg-[#161B23] p-4 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wide text-[#94A3B8]">
+                  Identité de la chaîne TV
+                </span>
+                <span className="inline-flex items-center gap-1 rounded bg-[#0D1015] px-2 py-0.5 text-[11px] font-semibold text-[#60A5FA]">
+                  <Users className="h-3 w-3" /> {viewerCount} spectateur{viewerCount > 1 ? 's' : ''}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <input
+                  type="text"
+                  value={channelName}
+                  onChange={(e) => onUpdateChannel({ channelName: e.target.value })}
+                  placeholder="Nom de votre chaîne TV"
+                  className="w-full rounded-lg border border-[#2C333F] bg-[#0D1015] px-3 py-1.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+                />
+                <input
+                  type="text"
+                  value={channelSlogan}
+                  onChange={(e) => onUpdateChannel({ channelSlogan: e.target.value })}
+                  placeholder="Slogan / Description"
+                  className="w-full rounded-lg border border-[#2C333F] bg-[#0D1015] px-3 py-1.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+                />
+              </div>
+              <input
+                type="text"
+                value={nowPlaying}
+                onChange={(e) => onUpdateChannel({ nowPlaying: e.target.value })}
+                placeholder="Titre du programme affiché aux spectateurs"
+                className="w-full rounded-lg border border-[#2C333F] bg-[#0D1015] px-3 py-1.5 text-xs text-white outline-none focus:border-[#3B82F6]"
+              />
+            </div>
+
+            {/* Lien public */}
+            <div className="rounded-xl border border-[#3B82F6]/30 bg-[#101827] p-4 space-y-2.5">
+              <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wide text-[#93C5FD]">
+                <span className="flex items-center gap-1.5">
+                  <Share2 className="h-4 w-4" /> Lien public spectateurs
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenRadio();
+                  }}
+                  className="flex items-center gap-1 rounded border border-pink-500/40 bg-pink-500/15 px-2 py-0.5 text-[10px] font-semibold normal-case text-pink-200 hover:bg-pink-500/25"
+                >
+                  <Radio className="h-3 w-3" />
+                  <span>Radio {radioOnAir ? 'ON' : ''}</span>
+                </button>
               </div>
               <div className="flex items-center gap-3">
                 {qrDataUrl && (
                   <img
                     src={qrDataUrl}
                     alt="QR Code Chaîne TV"
-                    className="h-24 w-24 shrink-0 rounded-lg bg-white p-1"
+                    className="h-20 w-20 shrink-0 rounded-lg bg-white p-1"
                   />
                 )}
                 <div className="min-w-0 flex-1 space-y-2">
-                  <div className="truncate rounded border border-[#2C333F] bg-[#0D1015] px-2.5 py-2 font-mono text-[11px] text-[#E2E8F0]">
+                  <div className="truncate rounded border border-[#2C333F] bg-[#0D1015] px-2.5 py-1.5 font-mono text-[11px] text-[#E2E8F0]">
                     {watchUrl}
                   </div>
                   <div className="flex flex-wrap gap-2">
@@ -287,39 +516,6 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                   </div>
                 </div>
               </div>
-              <p className="text-[11px] text-[#94A3B8]">
-                Partagez ce lien sur WhatsApp, Facebook ou votre site : les spectateurs regardent votre chaîne en plein écran sans rien installer.
-              </p>
-            </div>
-
-            <div className="rounded-xl border border-[#262B34] bg-[#161B23] p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide text-[#F9A8D4]">
-                  <Radio className="h-3.5 w-3.5" />
-                  <span>Simulcast Audio + Web Radio 24h/24</span>
-                </span>
-                <span
-                  className={`rounded px-2 py-0.5 text-[10px] font-bold ${
-                    radioOnAir ? 'bg-pink-600/25 text-pink-300' : 'bg-[#0D1015] text-[#64748B]'
-                  }`}
-                >
-                  {radioOnAir ? 'EN ONDE' : 'ARRÊTÉE'}
-                </span>
-              </div>
-              <p className="text-xs text-[#94A3B8]">
-                Votre son du studio (micro, musique, cultes, invités) est automatiquement repris par la TV ET peut aussi passer sur votre Radio 24h/24 simultanément.
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenRadio();
-                }}
-                className="flex w-full items-center justify-center gap-2 rounded-lg border border-pink-500/40 bg-pink-500/15 py-2 text-xs font-semibold text-pink-200 hover:bg-pink-500/25"
-              >
-                <Radio className="h-3.5 w-3.5" />
-                <span>Gérer la Web Radio 24h/24</span>
-              </button>
             </div>
           </div>
         </div>

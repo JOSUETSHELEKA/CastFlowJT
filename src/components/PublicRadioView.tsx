@@ -139,9 +139,37 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
       });
     };
 
+    let pingTimer: number | null = null;
+
+    const pollStatus = async () => {
+      try {
+        const res = await fetch(`/api/radio/status/${encodeURIComponent(roomId)}`);
+        if (!res.ok || disposed) return;
+        const data = (await res.json()) as {
+          onAir?: boolean;
+          stationName?: string;
+          stationSlogan?: string;
+          nowPlaying?: string;
+          sampleRate?: number;
+          listeners?: number;
+        };
+        if (data.stationName) setStationName(data.stationName);
+        if (data.stationSlogan) setSlogan(data.stationSlogan);
+        if (data.nowPlaying) setNowPlaying(data.nowPlaying);
+        if (typeof data.sampleRate === 'number' && data.sampleRate >= 8000) {
+          sampleRateRef.current = data.sampleRate;
+        }
+        if (typeof data.listeners === 'number') setListeners(data.listeners);
+        if (data.onAir) setStatus('live');
+      } catch {
+        // ignore network errors during poll
+      }
+    };
+
     const connect = () => {
       if (disposed) return;
       setStatus('connecting');
+      void pollStatus();
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${window.location.host}/ws/radio`);
       ws.binaryType = 'arraybuffer';
@@ -149,6 +177,12 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
 
       ws.onopen = () => {
         ws.send(JSON.stringify({ type: 'radio:listen', roomId }));
+        if (pingTimer) window.clearInterval(pingTimer);
+        pingTimer = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'radio:ping' }));
+          }
+        }, 12000);
       };
 
       ws.onmessage = (ev) => {
@@ -159,6 +193,7 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
           const payload = raw.subarray(1);
           if (tag === 0x01) {
             schedulePcmChunk(payload);
+            setStatus('live');
           } else if (tag === 0x02) {
             if (!sbRef.current) initWebmFallback();
             const sb = sbRef.current;
@@ -175,11 +210,13 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
             if (playingRef.current && audioElRef.current?.paused) {
               void audioElRef.current.play().catch(() => {});
             }
+            setStatus('live');
           }
           return;
         }
         try {
           const msg = JSON.parse(String(ev.data));
+          if (msg.type === 'radio:pong') return;
           if (msg.type === 'radio:meta') {
             if (msg.stationName) setStationName(msg.stationName);
             if (msg.stationSlogan) setSlogan(msg.stationSlogan);
@@ -196,10 +233,14 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
       };
 
       ws.onclose = () => {
+        if (pingTimer) {
+          window.clearInterval(pingTimer);
+          pingTimer = null;
+        }
         if (disposed) return;
         setStatus('offline');
         setLevel(0);
-        reconnectTimerRef.current = window.setTimeout(connect, 2500);
+        reconnectTimerRef.current = window.setTimeout(connect, 2000);
       };
 
       ws.onerror = () => {
@@ -211,6 +252,7 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
 
     return () => {
       disposed = true;
+      if (pingTimer) window.clearInterval(pingTimer);
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
       wsRef.current?.close();
       if (audioElRef.current) {

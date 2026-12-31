@@ -571,6 +571,16 @@ export interface RadioTrack {
   durationSec?: number;
 }
 
+export type TvBroadcastMode = 'program' | 'playlist';
+
+export interface TvVideoItem {
+  id: string;
+  title: string;
+  url: string;
+  durationSec?: number;
+  category?: string;
+}
+
 export interface ConferenceParticipant {
   id: string;
   name: string;

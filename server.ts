@@ -2010,6 +2010,7 @@ async function startServer() {
   //   0x02 + WebM/Opus payload (legacy/fallback)
   interface RadioRoomState {
     hostWs: WebSocket | null;
+    hostDisconnectTimer: ReturnType<typeof setTimeout> | null;
     listeners: Set<WebSocket>;
     onAir: boolean;
     stationName: string;
@@ -2017,6 +2018,8 @@ async function startServer() {
     nowPlaying: string;
     sampleRate: number;
     audioMode: 'pcm' | 'webm';
+    lastAudioAt: number;
+    lastChunks: Buffer[];
     initChunk: Buffer | null;
   }
   const radioRooms = new Map<string, RadioRoomState>();
@@ -2026,9 +2029,11 @@ async function startServer() {
   });
 
   const broadcastRadioMeta = (room: RadioRoomState) => {
+    const audioActive = room.onAir && Date.now() - room.lastAudioAt < 4000;
     const payload = JSON.stringify({
       type: 'radio:meta',
       onAir: room.onAir,
+      audioActive,
       stationName: room.stationName,
       stationSlogan: room.stationSlogan,
       nowPlaying: room.nowPlaying,
@@ -2043,6 +2048,28 @@ async function startServer() {
       if (client.readyState === WebSocket.OPEN) client.send(payload);
     });
   };
+
+  app.get('/api/radio/status/:roomId', (req, res) => {
+    const rid = req.params.roomId;
+    if (!ROOM_ID_RE.test(rid)) {
+      res.status(400).json({ error: 'Invalid roomId' });
+      return;
+    }
+    const room = radioRooms.get(rid);
+    if (!room) {
+      res.json({ onAir: false, audioActive: false, listeners: 0 });
+      return;
+    }
+    res.json({
+      onAir: room.onAir,
+      audioActive: room.onAir && Date.now() - room.lastAudioAt < 4000,
+      stationName: room.stationName,
+      stationSlogan: room.stationSlogan,
+      nowPlaying: room.nowPlaying,
+      sampleRate: room.sampleRate,
+      listeners: room.listeners.size,
+    });
+  });
 
   radioWss.on('connection', (rawWs: WebSocket) => {
     const ws = rawWs as TaggedSocket;
@@ -2066,8 +2093,11 @@ async function startServer() {
             ? Buffer.concat(data)
             : Buffer.from(data as ArrayBuffer);
         if (buf.length < 2) return;
-        // Cache init chunk only for WebM mode (tag 0x02)
-        if (buf[0] === 0x02 && !room.initChunk) {
+        room.lastAudioAt = Date.now();
+        if (buf[0] === 0x01) {
+          room.lastChunks.push(buf);
+          if (room.lastChunks.length > 8) room.lastChunks.shift();
+        } else if (buf[0] === 0x02 && !room.initChunk) {
           room.initChunk = buf;
         }
         room.listeners.forEach((listener) => {
@@ -2084,6 +2114,12 @@ async function startServer() {
       } catch {
         return;
       }
+      if (msg.type === 'radio:ping') {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'radio:pong', t: Date.now() }));
+        }
+        return;
+      }
       const rid = typeof msg.roomId === 'string' && ROOM_ID_RE.test(msg.roomId) ? msg.roomId : null;
 
       if (msg.type === 'radio:host-start' && rid) {
@@ -2098,20 +2134,29 @@ async function startServer() {
         if (!room) {
           room = {
             hostWs: ws,
+            hostDisconnectTimer: null,
             listeners: new Set(),
             onAir: true,
             stationName: sanitizeText(msg.stationName, 80) || 'JT STUDIO 2026 Radio',
             stationSlogan: sanitizeText(msg.stationSlogan, 120) || '24h/24 en direct',
-            nowPlaying: sanitizeText(msg.nowPlaying, 120) || 'En direct',
+            nowPlaying: sanitizeText(msg.nowPlaying, 120) || 'Programme en direct',
             sampleRate,
             audioMode,
+            lastAudioAt: Date.now(),
+            lastChunks: [],
             initChunk: null,
           };
           radioRooms.set(rid, room);
         } else {
+          if (room.hostDisconnectTimer) {
+            clearTimeout(room.hostDisconnectTimer);
+            room.hostDisconnectTimer = null;
+          }
           room.hostWs = ws;
           room.onAir = true;
           room.initChunk = null;
+          room.lastChunks = [];
+          room.lastAudioAt = Date.now();
           room.sampleRate = sampleRate;
           room.audioMode = audioMode;
           if (msg.stationName) room.stationName = sanitizeText(msg.stationName, 80);
@@ -2129,8 +2174,13 @@ async function startServer() {
       } else if (msg.type === 'radio:host-stop' && roomId) {
         const room = radioRooms.get(roomId);
         if (!room || role !== 'host') return;
+        if (room.hostDisconnectTimer) {
+          clearTimeout(room.hostDisconnectTimer);
+          room.hostDisconnectTimer = null;
+        }
         room.onAir = false;
         room.initChunk = null;
+        room.lastChunks = [];
         broadcastRadioMeta(room);
       } else if (msg.type === 'radio:listen' && rid) {
         role = 'listener';
@@ -2139,21 +2189,30 @@ async function startServer() {
         if (!room) {
           room = {
             hostWs: null,
+            hostDisconnectTimer: null,
             listeners: new Set(),
             onAir: false,
             stationName: 'JT STUDIO 2026 Radio',
             stationSlogan: '24h/24 en direct',
-            nowPlaying: 'En attente du flux...',
+            nowPlaying: 'En attente de la mise en onde...',
             sampleRate: 24000,
             audioMode: 'pcm',
+            lastAudioAt: 0,
+            lastChunks: [],
             initChunk: null,
           };
           radioRooms.set(rid, room);
         }
         room.listeners.add(ws);
         broadcastRadioMeta(room);
-        if (room.onAir && room.audioMode === 'webm' && room.initChunk && ws.readyState === WebSocket.OPEN) {
-          ws.send(room.initChunk, { binary: true });
+        if (room.onAir && ws.readyState === WebSocket.OPEN) {
+          if (room.audioMode === 'pcm' && room.lastChunks.length > 0) {
+            for (const ch of room.lastChunks.slice(-4)) {
+              if (ws.readyState === WebSocket.OPEN) ws.send(ch, { binary: true });
+            }
+          } else if (room.audioMode === 'webm' && room.initChunk) {
+            ws.send(room.initChunk, { binary: true });
+          }
         }
       }
     });
@@ -2164,15 +2223,27 @@ async function startServer() {
       if (!room) return;
       if (role === 'host' && room.hostWs === ws) {
         room.hostWs = null;
-        room.onAir = false;
-        room.initChunk = null;
-        broadcastRadioMeta(room);
+        // 6-second grace period so momentary network blips don't cut off listeners
+        if (room.hostDisconnectTimer) clearTimeout(room.hostDisconnectTimer);
+        const targetRid = roomId;
+        room.hostDisconnectTimer = setTimeout(() => {
+          const r = radioRooms.get(targetRid);
+          if (!r || r.hostWs) return;
+          r.hostDisconnectTimer = null;
+          r.onAir = false;
+          r.initChunk = null;
+          r.lastChunks = [];
+          broadcastRadioMeta(r);
+          if (!r.hostWs && r.listeners.size === 0) {
+            radioRooms.delete(targetRid);
+          }
+        }, 6000);
       } else if (role === 'listener') {
         room.listeners.delete(ws);
         broadcastRadioMeta(room);
-      }
-      if (!room.hostWs && room.listeners.size === 0) {
-        radioRooms.delete(roomId);
+        if (!room.hostWs && !room.hostDisconnectTimer && room.listeners.size === 0) {
+          radioRooms.delete(roomId);
+        }
       }
     });
   });
@@ -2184,11 +2255,14 @@ async function startServer() {
   //   0x03 + WebM/VP8 chunk (optional high-fps stream)
   interface TvRoomState {
     hostWs: WebSocket | null;
+    hostDisconnectTimer: ReturnType<typeof setTimeout> | null;
     viewers: Set<WebSocket>;
     onAir: boolean;
+    broadcastMode: 'program' | 'playlist';
     channelName: string;
     channelSlogan: string;
     nowPlaying: string;
+    programSchedule: string[];
     bitrateKbps: number;
     sampleRate: number;
     lastFrame: Buffer | null;
@@ -2205,9 +2279,11 @@ async function startServer() {
     const payload = JSON.stringify({
       type: 'tv:meta',
       onAir: room.onAir,
+      broadcastMode: room.broadcastMode,
       channelName: room.channelName,
       channelSlogan: room.channelSlogan,
       nowPlaying: room.nowPlaying,
+      programSchedule: room.programSchedule,
       bitrateKbps: room.bitrateKbps,
       sampleRate: room.sampleRate,
       mimeType: room.mimeType,
@@ -2220,6 +2296,28 @@ async function startServer() {
       if (client.readyState === WebSocket.OPEN) client.send(payload);
     });
   };
+
+  app.get('/api/tv/status/:roomId', (req, res) => {
+    const rid = req.params.roomId;
+    if (!ROOM_ID_RE.test(rid)) {
+      res.status(400).json({ error: 'Invalid roomId' });
+      return;
+    }
+    const room = tvRooms.get(rid);
+    if (!room) {
+      res.json({ onAir: false, viewers: 0, programSchedule: [] });
+      return;
+    }
+    res.json({
+      onAir: room.onAir,
+      broadcastMode: room.broadcastMode,
+      channelName: room.channelName,
+      channelSlogan: room.channelSlogan,
+      nowPlaying: room.nowPlaying,
+      programSchedule: room.programSchedule,
+      viewers: room.viewers.size,
+    });
+  });
 
   tvWss.on('connection', (rawWs: WebSocket) => {
     const ws = rawWs as TaggedSocket;
@@ -2264,7 +2362,20 @@ async function startServer() {
       } catch {
         return;
       }
+      if (msg.type === 'tv:ping') {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'tv:pong', t: Date.now() }));
+        }
+        return;
+      }
       const rid = typeof msg.roomId === 'string' && ROOM_ID_RE.test(msg.roomId) ? msg.roomId : null;
+      const sanitizeSchedule = (val: unknown): string[] => {
+        if (!Array.isArray(val)) return [];
+        return val
+          .slice(0, 30)
+          .map((item) => sanitizeText(item, 80))
+          .filter(Boolean);
+      };
 
       if (msg.type === 'tv:host-start' && rid) {
         role = 'host';
@@ -2281,15 +2392,21 @@ async function startServer() {
           typeof msg.mimeType === 'string' && msg.mimeType.startsWith('video/webm')
             ? sanitizeText(msg.mimeType, 80)
             : 'video/webm;codecs=vp8,opus';
+        const broadcastMode: 'program' | 'playlist' =
+          msg.broadcastMode === 'playlist' ? 'playlist' : 'program';
+        const programSchedule = sanitizeSchedule(msg.programSchedule);
         let room = tvRooms.get(rid);
         if (!room) {
           room = {
             hostWs: ws,
+            hostDisconnectTimer: null,
             viewers: new Set(),
             onAir: true,
+            broadcastMode,
             channelName: sanitizeText(msg.channelName, 80) || 'JT STUDIO 2026 TV',
             channelSlogan: sanitizeText(msg.channelSlogan, 120) || 'Votre chaîne en direct 24h/24',
             nowPlaying: sanitizeText(msg.nowPlaying, 120) || 'Émission en direct',
+            programSchedule,
             bitrateKbps: bitrate,
             sampleRate,
             lastFrame: null,
@@ -2298,8 +2415,14 @@ async function startServer() {
           };
           tvRooms.set(rid, room);
         } else {
+          if (room.hostDisconnectTimer) {
+            clearTimeout(room.hostDisconnectTimer);
+            room.hostDisconnectTimer = null;
+          }
           room.hostWs = ws;
           room.onAir = true;
+          room.broadcastMode = broadcastMode;
+          room.programSchedule = programSchedule;
           room.lastFrame = null;
           room.initChunk = null;
           room.bitrateKbps = bitrate;
@@ -2316,6 +2439,12 @@ async function startServer() {
         if (msg.channelName) room.channelName = sanitizeText(msg.channelName, 80);
         if (msg.channelSlogan) room.channelSlogan = sanitizeText(msg.channelSlogan, 120);
         if (msg.nowPlaying) room.nowPlaying = sanitizeText(msg.nowPlaying, 120);
+        if (msg.broadcastMode === 'program' || msg.broadcastMode === 'playlist') {
+          room.broadcastMode = msg.broadcastMode;
+        }
+        if (Array.isArray(msg.programSchedule)) {
+          room.programSchedule = sanitizeSchedule(msg.programSchedule);
+        }
         if (typeof msg.bitrateKbps === 'number' && Number.isFinite(msg.bitrateKbps)) {
           room.bitrateKbps = Math.max(100, Math.min(100000, Math.round(msg.bitrateKbps)));
         }
@@ -2323,6 +2452,10 @@ async function startServer() {
       } else if (msg.type === 'tv:host-stop' && roomId) {
         const room = tvRooms.get(roomId);
         if (!room || role !== 'host') return;
+        if (room.hostDisconnectTimer) {
+          clearTimeout(room.hostDisconnectTimer);
+          room.hostDisconnectTimer = null;
+        }
         room.onAir = false;
         room.lastFrame = null;
         room.initChunk = null;
@@ -2334,11 +2467,14 @@ async function startServer() {
         if (!room) {
           room = {
             hostWs: null,
+            hostDisconnectTimer: null,
             viewers: new Set(),
             onAir: false,
+            broadcastMode: 'program',
             channelName: 'JT STUDIO 2026 TV',
             channelSlogan: 'Votre chaîne en direct 24h/24',
             nowPlaying: 'En attente du direct...',
+            programSchedule: [],
             bitrateKbps: 1500,
             sampleRate: 24000,
             lastFrame: null,
@@ -2364,16 +2500,26 @@ async function startServer() {
       if (!room) return;
       if (role === 'host' && room.hostWs === ws) {
         room.hostWs = null;
-        room.onAir = false;
-        room.lastFrame = null;
-        room.initChunk = null;
-        broadcastTvMeta(room);
+        if (room.hostDisconnectTimer) clearTimeout(room.hostDisconnectTimer);
+        const targetRid = roomId;
+        room.hostDisconnectTimer = setTimeout(() => {
+          const r = tvRooms.get(targetRid);
+          if (!r || r.hostWs) return;
+          r.hostDisconnectTimer = null;
+          r.onAir = false;
+          r.lastFrame = null;
+          r.initChunk = null;
+          broadcastTvMeta(r);
+          if (!r.hostWs && r.viewers.size === 0) {
+            tvRooms.delete(targetRid);
+          }
+        }, 6000);
       } else if (role === 'viewer') {
         room.viewers.delete(ws);
         broadcastTvMeta(room);
-      }
-      if (!room.hostWs && room.viewers.size === 0) {
-        tvRooms.delete(roomId);
+        if (!room.hostWs && !room.hostDisconnectTimer && room.viewers.size === 0) {
+          tvRooms.delete(roomId);
+        }
       }
     });
   });

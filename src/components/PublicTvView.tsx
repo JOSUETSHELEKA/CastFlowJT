@@ -29,6 +29,8 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
   const [hasFrame, setHasFrame] = useState(false);
   const [audioUnlocked, setAudioUnlocked] = useState(false);
   const [fpsDisplay, setFpsDisplay] = useState(0);
+  const [broadcastMode, setBroadcastMode] = useState<'program' | 'playlist'>('program');
+  const [programSchedule, setProgramSchedule] = useState<string[]>([]);
 
   const playerWrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -135,15 +137,51 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
       nextPlayTimeRef.current += audioBuffer.duration;
     };
 
+    let pingTimer: number | null = null;
+
+    const pollStatus = async () => {
+      try {
+        const res = await fetch(`/api/tv/status/${encodeURIComponent(roomId)}`);
+        if (!res.ok || disposed) return;
+        const data = (await res.json()) as {
+          onAir?: boolean;
+          broadcastMode?: 'program' | 'playlist';
+          channelName?: string;
+          channelSlogan?: string;
+          nowPlaying?: string;
+          programSchedule?: string[];
+          viewers?: number;
+        };
+        if (data.channelName) setChannelName(data.channelName);
+        if (data.channelSlogan) setSlogan(data.channelSlogan);
+        if (data.nowPlaying) setNowPlaying(data.nowPlaying);
+        if (data.broadcastMode === 'program' || data.broadcastMode === 'playlist') {
+          setBroadcastMode(data.broadcastMode);
+        }
+        if (Array.isArray(data.programSchedule)) setProgramSchedule(data.programSchedule);
+        if (typeof data.viewers === 'number') setViewers(data.viewers);
+        if (data.onAir) setStatus('live');
+      } catch {
+        // ignore
+      }
+    };
+
     const connect = () => {
       if (disposed) return;
       setStatus('connecting');
+      void pollStatus();
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${proto}//${window.location.host}/ws/tv`);
       ws.binaryType = 'arraybuffer';
 
       ws.onopen = () => {
         ws?.send(JSON.stringify({ type: 'tv:watch', roomId }));
+        if (pingTimer) window.clearInterval(pingTimer);
+        pingTimer = window.setInterval(() => {
+          if (ws?.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'tv:ping' }));
+          }
+        }, 12000);
       };
 
       ws.onmessage = (ev) => {
@@ -156,15 +194,21 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
             schedulePcm(payload);
           } else if (tag === 0x02) {
             drawJpegFrame(payload);
+            setStatus('live');
           }
           return;
         }
         try {
           const msg = JSON.parse(String(ev.data));
+          if (msg.type === 'tv:pong') return;
           if (msg.type === 'tv:meta') {
             if (msg.channelName) setChannelName(msg.channelName);
             if (msg.channelSlogan) setSlogan(msg.channelSlogan);
             if (msg.nowPlaying) setNowPlaying(msg.nowPlaying);
+            if (msg.broadcastMode === 'program' || msg.broadcastMode === 'playlist') {
+              setBroadcastMode(msg.broadcastMode);
+            }
+            if (Array.isArray(msg.programSchedule)) setProgramSchedule(msg.programSchedule);
             if (typeof msg.sampleRate === 'number' && msg.sampleRate >= 8000) {
               sampleRateRef.current = msg.sampleRate;
             }
@@ -178,9 +222,13 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
       };
 
       ws.onclose = () => {
+        if (pingTimer) {
+          window.clearInterval(pingTimer);
+          pingTimer = null;
+        }
         if (disposed) return;
         setStatus('offline');
-        reconnectTimer = window.setTimeout(connect, 2500);
+        reconnectTimer = window.setTimeout(connect, 2000);
       };
 
       ws.onerror = () => {
@@ -192,6 +240,7 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
 
     return () => {
       disposed = true;
+      if (pingTimer) window.clearInterval(pingTimer);
       window.clearInterval(fpsTimer);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
@@ -350,7 +399,7 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-[#0D1118] px-4 py-2.5">
             <div className="min-w-0 flex-1">
               <div className="text-[10px] uppercase tracking-wider text-[#60A5FA]">
-                En cours de diffusion
+                {broadcastMode === 'playlist' ? 'Programme TV en cours' : 'En direct du studio'}
               </div>
               <div className="truncate text-xs sm:text-sm font-semibold text-white">
                 {nowPlaying}
@@ -404,6 +453,30 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
             </div>
           </div>
         </div>
+
+        {/* Viewer-only Programme Schedule Strip */}
+        {programSchedule.length > 0 && (
+          <div className="mt-4 w-full max-w-5xl rounded-xl border border-white/10 bg-[#0F131A]/90 px-4 py-3">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-[#60A5FA] mb-2">
+              Programme de la chaîne
+            </div>
+            <div className="flex gap-2 overflow-x-auto pb-1">
+              {programSchedule.map((title, idx) => (
+                <div
+                  key={`${idx}-${title}`}
+                  className={`shrink-0 rounded-lg border px-3 py-1.5 text-xs ${
+                    title === nowPlaying
+                      ? 'border-[#3B82F6]/70 bg-[#3B82F6]/20 font-semibold text-white'
+                      : 'border-white/10 bg-white/5 text-[#CBD5E1]'
+                  }`}
+                >
+                  <span className="mr-1.5 font-mono text-[10px] text-[#60A5FA]">#{idx + 1}</span>
+                  {title}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </main>
     </div>
   );
