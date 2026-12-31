@@ -342,29 +342,70 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div>
-                  <div className="mb-1.5 flex items-center justify-between text-xs">
+                  <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
                     <span className="font-medium text-[#CBD5E1]">
                       Débit vidéo du direct
                     </span>
-                    <span className="font-mono tabular-nums text-[#E2E8F0]">
-                      {settings.videoBitrateKbps} kbps ({(settings.videoBitrateKbps / 1000).toFixed(1)} Mb/s)
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        min={100}
+                        max={100000}
+                        step={50}
+                        value={settings.videoBitrateKbps}
+                        onChange={(e) => {
+                          const raw = Number(e.target.value);
+                          if (Number.isFinite(raw)) {
+                            onUpdate({ videoBitrateKbps: Math.max(100, Math.min(100000, Math.round(raw))) });
+                          }
+                        }}
+                        className="w-20 rounded border border-[#2C333F] bg-[#0D0F12] px-2 py-0.5 text-right font-mono text-[11px] text-white outline-none focus:border-[#3B82F6]"
+                        aria-label="Débit vidéo en kbps"
+                      />
+                      <span className="font-mono tabular-nums text-[#94A3B8]">
+                        kbps ({(settings.videoBitrateKbps / 1000).toFixed(settings.videoBitrateKbps < 1000 ? 2 : 1)} Mb/s)
+                      </span>
+                    </div>
                   </div>
                   <input
                     type="range"
-                    min={1500}
-                    max={16000}
-                    step={250}
-                    value={settings.videoBitrateKbps}
+                    min={100}
+                    max={100000}
+                    step={100}
+                    value={Math.max(100, Math.min(100000, settings.videoBitrateKbps))}
                     onChange={(e) =>
                       onUpdate({ videoBitrateKbps: Number(e.target.value) })
                     }
                     className="studio-slider studio-slider-accent w-full"
                   />
+                  <div className="mt-1.5 flex flex-wrap gap-1">
+                    {[
+                      { kbps: 100, label: '100 kbps' },
+                      { kbps: 500, label: '500 kbps' },
+                      { kbps: 1500, label: '1.5 Mb/s' },
+                      { kbps: 4500, label: '4.5 Mb/s' },
+                      { kbps: 16000, label: '16 Mb/s' },
+                      { kbps: 50000, label: '50 Mb/s' },
+                      { kbps: 100000, label: '100 Mb/s' },
+                    ].map((preset) => (
+                      <button
+                        key={preset.kbps}
+                        type="button"
+                        onClick={() => onUpdate({ videoBitrateKbps: preset.kbps })}
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                          settings.videoBitrateKbps === preset.kbps
+                            ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                            : 'border-[#262B34] bg-[#14181F] text-[#94A3B8] hover:text-white'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
                   <div className="mt-1 flex justify-between font-mono text-[10px] text-[#64748B]">
-                    <span>1.5 Mb/s (Mobile)</span>
-                    <span>4.5 Mb/s (Facebook/FHD)</span>
-                    <span>16 Mb/s (4K)</span>
+                    <span>100 kbps (Connexion très faible)</span>
+                    <span>4.5 Mb/s (FHD)</span>
+                    <span>100 Mb/s (Ultra)</span>
                   </div>
                 </div>
 
@@ -599,23 +640,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     ) : (
                       <div>
-                        <div className="mb-1 flex justify-between text-xs">
+                        <div className="mb-1 flex items-center justify-between gap-2 text-xs">
                           <span className="text-[#CBD5E1]">Débit vidéo cible</span>
-                          <span className="font-mono text-white">
-                            {settings.videoBitrateKbps} kbps (~{estimatedMbPerMin(settings.videoBitrateKbps)} Mo/min)
-                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="number"
+                              min={100}
+                              max={100000}
+                              step={50}
+                              value={settings.videoBitrateKbps}
+                              onChange={(e) => {
+                                const raw = Number(e.target.value);
+                                if (Number.isFinite(raw)) {
+                                  onUpdate({ videoBitrateKbps: Math.max(100, Math.min(100000, Math.round(raw))) });
+                                }
+                              }}
+                              className="w-20 rounded border border-[#2C333F] bg-[#0D0F12] px-2 py-0.5 text-right font-mono text-[11px] text-white outline-none focus:border-[#3B82F6]"
+                              aria-label="Débit vidéo cible en kbps"
+                            />
+                            <span className="font-mono text-[#94A3B8]">
+                              kbps (~{estimatedMbPerMin(settings.videoBitrateKbps)} Mo/min)
+                            </span>
+                          </div>
                         </div>
                         <input
                           type="range"
-                          min={1000}
-                          max={16000}
-                          step={250}
-                          value={settings.videoBitrateKbps}
+                          min={100}
+                          max={100000}
+                          step={100}
+                          value={Math.max(100, Math.min(100000, settings.videoBitrateKbps))}
                           onChange={(e) =>
                             onUpdate({ videoBitrateKbps: Number(e.target.value) })
                           }
                           className="studio-slider studio-slider-accent w-full"
                         />
+                        <div className="mt-1 flex justify-between font-mono text-[10px] text-[#64748B]">
+                          <span>100 kbps (Faible)</span>
+                          <span>4.5 Mb/s (Recommandé)</span>
+                          <span>100 Mb/s (Max)</span>
+                        </div>
                       </div>
                     )}
 
@@ -737,10 +800,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                       <input
                         type="range"
-                        min={1500}
-                        max={20000}
-                        step={500}
-                        value={settings.recordingBitrateKbps || 8000}
+                        min={100}
+                        max={100000}
+                        step={100}
+                        value={Math.max(100, Math.min(100000, settings.recordingBitrateKbps || 8000))}
                         onChange={(e) =>
                           onUpdate({
                             recordingQuality: 'high',

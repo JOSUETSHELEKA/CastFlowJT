@@ -42,7 +42,7 @@ import {
   parseLocalBibleJson,
   saveCustomBibleVersions,
 } from '../data/bibleVersions';
-import { Hymn, HymnSlide } from '../data/hymns';
+import { HYMN_COLLECTIONS, Hymn, HymnCollection, HymnSlide } from '../data/hymns';
 import {
   ScriptureLayoutMode,
   ScriptureOverlayState,
@@ -229,10 +229,19 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
 
   // Hymns state
   const [hymnSearch, setHymnSearch] = useState('');
+  const [hymnCollection, setHymnCollection] = useState<HymnCollection>('Tous');
   const [hymnNotice, setHymnNotice] = useState<string | null>(null);
   const hymnFileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedHymnId, setSelectedHymnId] = useState<string>(hymns[0]?.id || '');
   const [selectedSlideIdx, setSelectedSlideIdx] = useState<number>(0);
+
+  // Manual box position & resize for Bible/Hymn projection
+  const initialRect = liveScripture?.customRect || previewScripture?.customRect;
+  const [useCustomRect, setUseCustomRect] = useState<boolean>(Boolean(initialRect));
+  const [rectX, setRectX] = useState<number>(initialRect?.x ?? 0.06);
+  const [rectY, setRectY] = useState<number>(initialRect?.y ?? 0.62);
+  const [rectW, setRectW] = useState<number>(initialRect?.width ?? 0.88);
+  const [rectH, setRectH] = useState<number>(initialRect?.height ?? 0.30);
   const [editingHymn, setEditingHymn] = useState<{
     id?: string;
     number: string;
@@ -572,6 +581,9 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
       highlightColor,
       items,
       activeIndex: activeIdx,
+      customRect: useCustomRect
+        ? { x: rectX, y: rectY, width: rectW, height: rectH }
+        : undefined,
       bibleMeta: {
         translationSlug: activeVersion.apiSlug || 'ls1910',
         translationName: activeVersion.name,
@@ -598,18 +610,29 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     accentColor,
     highlightText,
     highlightColor,
+    useCustomRect,
+    rectX,
+    rectY,
+    rectW,
+    rectH,
   ]);
 
   const filteredHymns = useMemo(() => {
     const q = hymnSearch.trim().toLowerCase();
-    if (!q) return hymns;
-    return hymns.filter(
-      (h) =>
+    return hymns.filter((h) => {
+      if (hymnCollection !== 'Tous') {
+        const col = h.collection || (h.custom ? 'Personnel' : 'Classiques');
+        if (col !== hymnCollection) return false;
+      }
+      if (!q) return true;
+      return (
         String(h.number).includes(q) ||
         h.title.toLowerCase().includes(q) ||
+        (h.collection || '').toLowerCase().includes(q) ||
         h.slides.some((s) => s.lines.toLowerCase().includes(q))
-    );
-  }, [hymns, hymnSearch]);
+      );
+    });
+  }, [hymns, hymnSearch, hymnCollection]);
 
   const activeHymn =
     hymns.find((h) => h.id === selectedHymnId) || filteredHymns[0] || null;
@@ -643,6 +666,9 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
       highlightColor,
       items,
       activeIndex: clampedSlideIdx,
+      customRect: useCustomRect
+        ? { x: rectX, y: rectY, width: rectW, height: rectH }
+        : undefined,
       hymnId: activeHymn.id,
     };
   }, [
@@ -656,6 +682,11 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     accentColor,
     highlightText,
     highlightColor,
+    useCustomRect,
+    rectX,
+    rectY,
+    rectW,
+    rectH,
   ]);
 
   const stagedOverlay = tab === 'bible' ? stagedBibleOverlay : stagedHymnOverlay;
@@ -677,6 +708,11 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     accentColor,
     highlightText,
     highlightColor,
+    useCustomRect,
+    rectX,
+    rectY,
+    rectW,
+    rectH,
   ]);
 
   const handleQuickRefSubmit = (e: React.FormEvent) => {
@@ -1431,6 +1467,23 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                           <span>Nouveau</span>
                         </button>
                       </div>
+                      {/* Collection tabs: Chants de Victoire, Nyimbo za Mungu, Nyimbo za Wokovu */}
+                      <div className="flex items-center gap-1.5 overflow-x-auto pt-0.5">
+                        {HYMN_COLLECTIONS.map((col) => (
+                          <button
+                            key={col}
+                            type="button"
+                            onClick={() => setHymnCollection(col)}
+                            className={`rounded-md px-2.5 py-1 text-[11px] font-medium whitespace-nowrap shrink-0 transition-colors ${
+                              hymnCollection === col
+                                ? 'bg-[#3B82F6] text-white'
+                                : 'bg-[#0D0F12] text-[#94A3B8] border border-[#232830] hover:text-white'
+                            }`}
+                          >
+                            {col}
+                          </button>
+                        ))}
+                      </div>
                       {hymnNotice && (
                         <div className="flex items-center justify-between rounded border border-[#3B82F6]/30 bg-[#131C2B] px-2.5 py-1 text-[11px] text-[#93C5FD]">
                           <span>{hymnNotice}</span>
@@ -1790,8 +1843,8 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                   </label>
                   <input
                     type="range"
-                    min={28}
-                    max={64}
+                    min={18}
+                    max={88}
                     value={fontSize}
                     onChange={(e) => setFontSize(Number(e.target.value))}
                     className="studio-slider w-full"
@@ -1803,7 +1856,7 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                   </label>
                   <input
                     type="range"
-                    min={0.4}
+                    min={0.35}
                     max={1}
                     step={0.05}
                     value={bgOpacity}
@@ -1811,6 +1864,67 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                     className="studio-slider w-full"
                   />
                 </div>
+              </div>
+
+              {/* Manual resize & positioning */}
+              <div className="rounded-lg border border-[#232830] bg-[#0F131A] p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-1.5 text-[11px] font-semibold text-[#E2E8F0] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={useCustomRect}
+                      onChange={(e) => setUseCustomRect(e.target.checked)}
+                      className="rounded border-[#2C333F] accent-[#3B82F6]"
+                    />
+                    <span>Taille &amp; position manuelles</span>
+                  </label>
+                  {useCustomRect && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRectX(0.06);
+                        setRectY(0.62);
+                        setRectW(0.88);
+                        setRectH(0.30);
+                      }}
+                      className="text-[10px] text-[#60A5FA] hover:underline"
+                    >
+                      Réinitialiser
+                    </button>
+                  )}
+                </div>
+                {useCustomRect && (
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[10px] text-[#94A3B8]">
+                    <div>
+                      <div className="flex justify-between">
+                        <span>Position X</span>
+                        <span className="font-mono text-white">{Math.round(rectX * 100)}%</span>
+                      </div>
+                      <input type="range" min={0} max={0.85} step={0.01} value={rectX} onChange={(e) => setRectX(Number(e.target.value))} className="studio-slider w-full" />
+                    </div>
+                    <div>
+                      <div className="flex justify-between">
+                        <span>Position Y</span>
+                        <span className="font-mono text-white">{Math.round(rectY * 100)}%</span>
+                      </div>
+                      <input type="range" min={0} max={0.88} step={0.01} value={rectY} onChange={(e) => setRectY(Number(e.target.value))} className="studio-slider w-full" />
+                    </div>
+                    <div>
+                      <div className="flex justify-between">
+                        <span>Largeur</span>
+                        <span className="font-mono text-white">{Math.round(rectW * 100)}%</span>
+                      </div>
+                      <input type="range" min={0.15} max={1} step={0.01} value={rectW} onChange={(e) => setRectW(Number(e.target.value))} className="studio-slider w-full" />
+                    </div>
+                    <div>
+                      <div className="flex justify-between">
+                        <span>Hauteur</span>
+                        <span className="font-mono text-white">{Math.round(rectH * 100)}%</span>
+                      </div>
+                      <input type="range" min={0.1} max={1} step={0.01} value={rectH} onChange={(e) => setRectH(Number(e.target.value))} className="studio-slider w-full" />
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 

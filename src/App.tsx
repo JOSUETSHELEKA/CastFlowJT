@@ -100,6 +100,7 @@ import { SourceModal } from './components/SourceModal';
 import { ConferenceModal } from './components/ConferenceModal';
 import { PreLiveMonitorModal } from './components/PreLiveMonitorModal';
 import { RadioModal } from './components/RadioModal';
+import { TvChannelModal } from './components/TvChannelModal';
 import { ScheduleModal } from './components/ScheduleModal';
 import { TemplatesModal } from './components/TemplatesModal';
 import { VideoStudioModal } from './components/VideoStudioModal';
@@ -442,6 +443,7 @@ export default function App() {
   const [showSchedule, setShowSchedule] = useState(false);
   const [scheduleInitialTab, setScheduleInitialTab] = useState<'program' | 'verses'>('program');
   const [showRadio, setShowRadio] = useState(false);
+  const [showTvChannel, setShowTvChannel] = useState(false);
   const [showConference, setShowConference] = useState(false);
   const [showQuickLyricsBar, setShowQuickLyricsBar] = useState(false);
   const [quickLyricsDraft, setQuickLyricsDraft] = useState('');
@@ -621,6 +623,21 @@ export default function App() {
   const autoDjAudioRef = useRef<HTMLAudioElement | null>(null);
   const autoDjCtxRef = useRef<AudioContext | null>(null);
   const autoDjTrackIdxRef = useRef<number>(0);
+  const [tvOnAir, setTvOnAir] = useState(false);
+  const [tvViewers, setTvViewers] = useState(0);
+  const [tvChannelName, setTvChannelName] = useState(
+    () => localStorage.getItem('jtstudio-tv-name') || 'JT STUDIO 2026 TV'
+  );
+  const [tvChannelSlogan, setTvChannelSlogan] = useState(
+    () => localStorage.getItem('jtstudio-tv-slogan') || 'Votre chaîne en direct 24h/24'
+  );
+  const [tvNowPlaying, setTvNowPlaying] = useState('Émission en direct');
+  const [tvBitrateKbps, setTvBitrateKbps] = useState<number>(() => {
+    const saved = Number(localStorage.getItem('jtstudio-tv-bitrate'));
+    return Number.isFinite(saved) && saved >= 100 ? saved : 1500;
+  });
+  const tvWsRef = useRef<WebSocket | null>(null);
+  const tvRecorderRef = useRef<MediaRecorder | null>(null);
   const [showLicense, setShowLicense] = useState(false);
   const [chatConnected, setChatConnected] = useState(false);
   const [chatMessages, setChatMessages] = useState<LiveChatMessage[]>([]);
@@ -1971,7 +1988,7 @@ export default function App() {
     if (radioWsRef.current) {
       try {
         if (radioWsRef.current.readyState === WebSocket.OPEN) {
-          radioWsRef.current.send(JSON.stringify({ type: 'radio:stop' }));
+          radioWsRef.current.send(JSON.stringify({ type: 'radio:host-stop' }));
         }
         radioWsRef.current.close();
       } catch {
@@ -1988,10 +2005,12 @@ export default function App() {
       handleStopRadio();
       let stream: MediaStream | null = null;
       if (source === 'studio') {
-        audioEngineRef.current?.resume();
-        stream = audioEngineRef.current?.getMasterAudioStream() ?? null;
+        stream =
+          audioEngineRef.current?.ensureMasterAudioStream() ??
+          audioEngineRef.current?.getMasterAudioStream() ??
+          null;
         if (!stream || stream.getAudioTracks().length === 0) {
-          showToast('Aucune piste audio active — activez un micro ou passez en mode Auto-DJ.', 'error');
+          showToast('Audio du studio indisponible — vérifiez les permissions audio.', 'error');
           return;
         }
       } else {
@@ -2020,11 +2039,10 @@ export default function App() {
           if (radioWsRef.current?.readyState === WebSocket.OPEN) {
             radioWsRef.current.send(
               JSON.stringify({
-                type: 'radio:meta',
-                title: radioStationName,
-                slogan: radioStationSlogan,
+                type: 'radio:host-meta',
+                stationName: radioStationName,
+                stationSlogan: radioStationSlogan,
                 nowPlaying: track.title,
-                live: true,
               })
             );
           }
@@ -2042,10 +2060,10 @@ export default function App() {
       ws.onopen = () => {
         ws.send(
           JSON.stringify({
-            type: 'radio:host',
+            type: 'radio:host-start',
             roomId: duplexRoomId,
-            title: radioStationName,
-            slogan: radioStationSlogan,
+            stationName: radioStationName,
+            stationSlogan: radioStationSlogan,
             nowPlaying: radioNowPlaying,
           })
         );
@@ -2067,7 +2085,7 @@ export default function App() {
           showToast(
             source === 'autodj'
               ? 'Radio Auto-DJ 24h/24 en ligne !'
-              : 'Radio 24h/24 en direct depuis le studio !',
+              : 'Radio 24h/24 en direct (audio du studio transmis) !',
             'success'
           );
         } catch {
@@ -2080,7 +2098,7 @@ export default function App() {
         if (typeof ev.data !== 'string') return;
         try {
           const msg = JSON.parse(ev.data) as { type?: string; listeners?: number };
-          if (msg.type === 'radio:listeners' && typeof msg.listeners === 'number') {
+          if (msg.type === 'radio:meta' && typeof msg.listeners === 'number') {
             setRadioListeners(msg.listeners);
           }
         } catch {
@@ -2137,19 +2155,179 @@ export default function App() {
       if (radioWsRef.current?.readyState === WebSocket.OPEN) {
         radioWsRef.current.send(
           JSON.stringify({
-            type: 'radio:meta',
-            title: patch.stationName ?? radioStationName,
-            slogan: patch.stationSlogan ?? radioStationSlogan,
+            type: 'radio:host-meta',
+            stationName: patch.stationName ?? radioStationName,
+            stationSlogan: patch.stationSlogan ?? radioStationSlogan,
             nowPlaying: patch.nowPlaying ?? radioNowPlaying,
-            live: radioOnAir,
           })
         );
       }
     },
-    [radioNowPlaying, radioOnAir, radioStationName, radioStationSlogan]
+    [radioNowPlaying, radioStationName, radioStationSlogan]
   );
 
-  // Cleanup radio on unmount
+  // JT STUDIO 2026 — 24/7 Online TV Channel broadcaster via /ws/tv
+  const handleStopTvChannel = useCallback(() => {
+    try {
+      tvRecorderRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    tvRecorderRef.current = null;
+    if (tvWsRef.current) {
+      try {
+        if (tvWsRef.current.readyState === WebSocket.OPEN) {
+          tvWsRef.current.send(JSON.stringify({ type: 'tv:host-stop' }));
+        }
+        tvWsRef.current.close();
+      } catch {
+        // ignore
+      }
+      tvWsRef.current = null;
+    }
+    setTvOnAir(false);
+    showToast('Chaîne TV 24h/24 arrêtée', 'info');
+  }, [showToast]);
+
+  const handleStartTvChannel = useCallback(() => {
+    handleStopTvChannel();
+    const canvas = programCanvasRef.current;
+    if (!canvas) {
+      showToast('Écran Direct introuvable.', 'error');
+      return;
+    }
+    const fps = Math.max(15, Math.min(30, settings.fps || 30));
+    const videoStream = canvas.captureStream(fps);
+    const audioStream = audioEngineRef.current?.ensureMasterAudioStream();
+    const combinedTracks = [...videoStream.getVideoTracks()];
+    const hasAudio = Boolean(audioStream && audioStream.getAudioTracks().length > 0);
+    if (audioStream && hasAudio) {
+      combinedTracks.push(...audioStream.getAudioTracks());
+    }
+    const combined = new MediaStream(combinedTracks);
+
+    const mimeCandidates = hasAudio
+      ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm']
+      : ['video/webm;codecs=vp8', 'video/webm'];
+    const mimeType =
+      mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws/tv`);
+    ws.binaryType = 'arraybuffer';
+    tvWsRef.current = ws;
+
+    ws.onopen = () => {
+      ws.send(
+        JSON.stringify({
+          type: 'tv:host-start',
+          roomId: duplexRoomId,
+          channelName: tvChannelName,
+          channelSlogan: tvChannelSlogan,
+          nowPlaying: tvNowPlaying,
+          bitrateKbps: tvBitrateKbps,
+          mimeType,
+        })
+      );
+      try {
+        const rec = new MediaRecorder(combined, {
+          mimeType,
+          videoBitsPerSecond: Math.max(100, tvBitrateKbps) * 1000,
+          audioBitsPerSecond: hasAudio ? 96000 : undefined,
+        });
+        tvRecorderRef.current = rec;
+        rec.ondataavailable = (ev) => {
+          if (ev.data.size > 0 && ws.readyState === WebSocket.OPEN) {
+            void ev.data.arrayBuffer().then((buf) => {
+              if (ws.readyState === WebSocket.OPEN) ws.send(buf);
+            });
+          }
+        };
+        rec.start(1000);
+        setTvOnAir(true);
+        showToast('Chaîne TV 24h/24 EN DIRECT !', 'success');
+      } catch {
+        showToast('Encodeur vidéo TV indisponible sur ce navigateur.', 'error');
+        handleStopTvChannel();
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      if (typeof ev.data !== 'string') return;
+      try {
+        const msg = JSON.parse(ev.data) as { type?: string; viewers?: number };
+        if (msg.type === 'tv:meta' && typeof msg.viewers === 'number') {
+          setTvViewers(msg.viewers);
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    ws.onerror = () => {
+      showToast('Connexion au serveur TV impossible.', 'error');
+      setTvOnAir(false);
+    };
+  }, [
+    duplexRoomId,
+    handleStopTvChannel,
+    settings.fps,
+    showToast,
+    tvBitrateKbps,
+    tvChannelName,
+    tvChannelSlogan,
+    tvNowPlaying,
+  ]);
+
+  const handleUpdateTvChannel = useCallback(
+    (patch: {
+      channelName?: string;
+      channelSlogan?: string;
+      nowPlaying?: string;
+      bitrateKbps?: number;
+    }) => {
+      if (patch.channelName !== undefined) {
+        setTvChannelName(patch.channelName);
+        try {
+          localStorage.setItem('jtstudio-tv-name', patch.channelName);
+        } catch {
+          // ignore
+        }
+      }
+      if (patch.channelSlogan !== undefined) {
+        setTvChannelSlogan(patch.channelSlogan);
+        try {
+          localStorage.setItem('jtstudio-tv-slogan', patch.channelSlogan);
+        } catch {
+          // ignore
+        }
+      }
+      if (patch.nowPlaying !== undefined) setTvNowPlaying(patch.nowPlaying);
+      if (patch.bitrateKbps !== undefined) {
+        const clamped = Math.max(100, Math.min(100000, Math.round(patch.bitrateKbps)));
+        setTvBitrateKbps(clamped);
+        try {
+          localStorage.setItem('jtstudio-tv-bitrate', String(clamped));
+        } catch {
+          // ignore
+        }
+      }
+      if (tvWsRef.current?.readyState === WebSocket.OPEN) {
+        tvWsRef.current.send(
+          JSON.stringify({
+            type: 'tv:host-meta',
+            channelName: patch.channelName ?? tvChannelName,
+            channelSlogan: patch.channelSlogan ?? tvChannelSlogan,
+            nowPlaying: patch.nowPlaying ?? tvNowPlaying,
+            bitrateKbps: patch.bitrateKbps ?? tvBitrateKbps,
+          })
+        );
+      }
+    },
+    [tvBitrateKbps, tvChannelName, tvChannelSlogan, tvNowPlaying]
+  );
+
+  // Cleanup radio & TV on unmount
   useEffect(() => {
     return () => {
       try {
@@ -2163,6 +2341,12 @@ export default function App() {
       } catch {
         // ignore
       }
+      try {
+        tvRecorderRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      tvWsRef.current?.close();
     };
   }, []);
 
@@ -5983,6 +6167,7 @@ export default function App() {
         showPreLiveMonitor ||
         showSchedule ||
         showRadio ||
+        showTvChannel ||
         showConference ||
         showLicense ||
         !!contextMenu ||
@@ -7980,6 +8165,10 @@ export default function App() {
           action: () => setShowRadio(true),
         },
         {
+          label: `Chaîne TV 24h/24${tvOnAir ? ' (EN DIRECT)' : ''}`,
+          action: () => setShowTvChannel(true),
+        },
+        {
           label: 'Visioconférence (jusqu’à 100)',
           action: () => setShowConference(true),
         },
@@ -8944,6 +9133,20 @@ export default function App() {
 
           <button
             type="button"
+            onClick={() => setShowTvChannel(true)}
+            className={`flex min-h-[36px] lg:min-h-[28px] items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+              tvOnAir
+                ? 'border-[#3B82F6]/80 bg-[#2563EB]/25 text-[#93C5FD]'
+                : 'border-[#262B34] bg-[#181C22] text-[#CBD5E1] hover:text-white'
+            }`}
+            title="Chaîne TV en ligne 24h/24"
+          >
+            <Tv className={`h-3.5 w-3.5 ${tvOnAir ? 'animate-pulse text-[#60A5FA]' : ''}`} />
+            <span className="hidden xl:inline">{tvOnAir ? 'TV ON' : 'TV 24/7'}</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowConference(true)}
             className="flex min-h-[36px] lg:min-h-[28px] items-center gap-1.5 rounded-md border border-[#262B34] bg-[#181C22] px-2.5 text-xs font-medium text-[#CBD5E1] hover:border-[#3B82F6]/60 hover:text-white whitespace-nowrap shrink-0"
             title="Visioconférence jusqu’à 100 personnes avec projection d’écran"
@@ -9671,6 +9874,24 @@ export default function App() {
           onStartRadio={handleStartRadio}
           onStopRadio={handleStopRadio}
           onClose={() => setShowRadio(false)}
+        />
+      )}
+
+      {showTvChannel && (
+        <TvChannelModal
+          roomId={duplexRoomId}
+          isOnAir={tvOnAir}
+          viewerCount={tvViewers}
+          channelName={tvChannelName}
+          channelSlogan={tvChannelSlogan}
+          nowPlaying={tvNowPlaying}
+          bitrateKbps={tvBitrateKbps}
+          radioOnAir={radioOnAir}
+          onUpdateChannel={handleUpdateTvChannel}
+          onStartTv={handleStartTvChannel}
+          onStopTv={handleStopTvChannel}
+          onOpenRadio={() => setShowRadio(true)}
+          onClose={() => setShowTvChannel(false)}
         />
       )}
 

@@ -169,6 +169,77 @@ const OFFLINE_STARTER_CHAPTERS: Record<string, OfflineBibleChapter> = {
       { verse: 6, text: 'Surely goodness and mercy shall follow me all the days of my life: and I will dwell in the house of the LORD for ever.' },
     ],
   },
+  'martin:43:3': {
+    translation: 'David Martin (1744)',
+    bookNr: 43,
+    bookName: 'Jean',
+    chapter: 3,
+    verses: [
+      { verse: 16, text: 'Car Dieu a tellement aimé le monde, qu’il a donné son Fils unique, afin que quiconque croit en lui ne périsse point, mais qu’il ait la vie éternelle.' },
+      { verse: 17, text: 'Car Dieu n’a point envoyé son Fils au monde pour condamner le monde, mais afin que le monde soit sauvé par lui.' },
+    ],
+  },
+  'ostervald:43:3': {
+    translation: 'Ostervald (1996)',
+    bookNr: 43,
+    bookName: 'Jean',
+    chapter: 3,
+    verses: [
+      { verse: 16, text: 'Car Dieu a tant aimé le monde, qu’il a donné son Fils unique, afin que quiconque croit en lui ne périsse point, mais qu’il ait la vie éternelle.' },
+      { verse: 17, text: 'Car Dieu n’a point envoyé son Fils dans le monde pour condamner le monde, mais afin que le monde soit sauvé par lui.' },
+    ],
+  },
+  'darby:43:3': {
+    translation: 'J.N. Darby (Français)',
+    bookNr: 43,
+    bookName: 'Jean',
+    chapter: 3,
+    verses: [
+      { verse: 16, text: 'Car Dieu a tant aimé le monde, qu’il a donné son Fils unique, afin que quiconque croit en lui ne périsse pas, mais qu’il ait la vie éternelle.' },
+      { verse: 17, text: 'Car Dieu n’a pas envoyé son Fils dans le monde afin qu’il juge le monde, mais afin que le monde soit sauvé par lui.' },
+    ],
+  },
+  'swahili:43:3': {
+    translation: 'Swahili Union Version (Biblia)',
+    bookNr: 43,
+    bookName: 'Yohana',
+    chapter: 3,
+    verses: [
+      { verse: 16, text: 'Kwa maana jinsi hii Mungu aliupenda ulimwengu, hata akamtoa Mwanawe pekee, ili kila mtu amwaminiye asipotee, bali awe na uzima wa milele.' },
+      { verse: 17, text: 'Maana Mungu hakumtuma Mwana ulimwenguni ili auhukumu ulimwengu, bali ulimwengu uokolewe katika yeye.' },
+    ],
+  },
+  'swahili:19:23': {
+    translation: 'Swahili Union Version (Biblia)',
+    bookNr: 19,
+    bookName: 'Zaburi',
+    chapter: 23,
+    verses: [
+      { verse: 1, text: 'Bwana ndiye mchungaji wangu, sitapungukiwa na kitu.' },
+      { verse: 2, text: 'Katika malisho ya majani mabichi hunilaza, kando ya maji ya utulivu huniongoza.' },
+      { verse: 3, text: 'Hunihuisha nafsi yangu; na kuniongoza katika njia za haki kwa ajili ya jina lake.' },
+      { verse: 4, text: 'Naam, nijapopita kati ya bonde la uvuli wa mauti, sitaogopa mabaya; kwa maana wewe upo pamoja nami.' },
+      { verse: 6, text: 'Hakika wema na fadhili zitanifuata siku zote za maisha yangu; nami nitakaa nyumbani mwa Bwana milele.' },
+    ],
+  },
+  'rv1909:43:3': {
+    translation: 'Reina-Valera (1909)',
+    bookNr: 43,
+    bookName: 'Juan',
+    chapter: 3,
+    verses: [
+      { verse: 16, text: 'Porque de tal manera amó Dios al mundo, que ha dado á su Hijo unigénito, para que todo aquel que en él cree, no se pierda, mas tenga vida eterna.' },
+    ],
+  },
+  'almeida:43:3': {
+    translation: 'Almeida Atualizada',
+    bookNr: 43,
+    bookName: 'João',
+    chapter: 3,
+    verses: [
+      { verse: 16, text: 'Porque Deus amou o mundo de tal maneira que deu o seu Filho unigênito, para que todo aquele que nele crê não pereça, mas tenha a vida eterna.' },
+    ],
+  },
 };
 
 export function getStarterChapter(

@@ -314,8 +314,18 @@ function resolveRelPath(baseDir: string, target: string): string {
  */
 export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
   const zip = await JSZip.loadAsync(file);
+
+  // Build a case-insensitive lookup map for zip entries (some PPTX tools use uppercase/backslashes)
+  const fileMap = new Map<string, JSZip.JSZipObject>();
+  for (const key of Object.keys(zip.files)) {
+    const norm = key.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+    fileMap.set(norm, zip.files[key]);
+  }
+  const getEntry = (p: string): JSZip.JSZipObject | undefined =>
+    zip.file(p) || fileMap.get(p.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase());
+
   const slidePaths = Object.keys(zip.files)
-    .filter((p) => /^ppt\/slides\/slide\d+\.xml$/i.test(p))
+    .filter((p) => /^ppt\/slides\/slide\d+\.xml$/i.test(p.replace(/\\/g, '/')))
     .sort((a, b) => {
       const na = parseInt(a.match(/slide(\d+)\.xml$/i)?.[1] || '0', 10);
       const nb = parseInt(b.match(/slide(\d+)\.xml$/i)?.[1] || '0', 10);
@@ -327,16 +337,10 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
   }
 
   const parser = new DOMParser();
-  const slides: PresentationSlide[] = [];
 
-  for (let i = 0; i < slidePaths.length; i++) {
-    const slidePath = slidePaths[i];
-    const xmlStr = await zip.file(slidePath)!.async('string');
-    const doc = parser.parseFromString(xmlStr, 'application/xml');
-
-    // Collect paragraphs (<a:p>) and join their text runs (<a:t>)
-    const paragraphs: string[] = [];
-    const pNodes = Array.from(doc.getElementsByTagNameNS('*', 'p'));
+  const extractParagraphs = (xmlDoc: Document): string[] => {
+    const out: string[] = [];
+    const pNodes = Array.from(xmlDoc.getElementsByTagNameNS('*', 'p'));
     for (const pNode of pNodes) {
       const tNodes = Array.from(pNode.getElementsByTagNameNS('*', 't'));
       const line = tNodes
@@ -344,24 +348,87 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
         .join('')
         .replace(/\s+/g, ' ')
         .trim();
-      if (line) paragraphs.push(line);
+      if (line) out.push(line);
     }
+    if (out.length === 0) {
+      // Fallback: collect raw <a:t> or <t> runs if paragraphs weren't matched
+      const tNodes = Array.from(xmlDoc.getElementsByTagNameNS('*', 't'));
+      const raw = tNodes
+        .map((t) => (t.textContent || '').trim())
+        .filter(Boolean);
+      if (raw.length > 0) out.push(...raw);
+    }
+    return out;
+  };
 
-    const title = paragraphs[0] || `Diapositive ${i + 1}`;
-    const bullets = paragraphs.slice(1, 10);
+  const slides: PresentationSlide[] = [];
 
-    // Try finding an embedded image referenced by this slide's .rels file
+  for (let i = 0; i < slidePaths.length; i++) {
+    const slidePath = slidePaths[i].replace(/\\/g, '/');
+    const xmlStr = await getEntry(slidePath)!.async('string');
+    const doc = parser.parseFromString(xmlStr, 'application/xml');
+
+    const paragraphs = extractParagraphs(doc);
+
+    // Check slide .rels for images, SmartArt diagrams, and speaker notes
     let imageUrl: string | undefined;
-    const relPath = slidePath.replace(
-      'ppt/slides/',
-      'ppt/slides/_rels/'
-    ) + '.rels';
-    const relFile = zip.file(relPath);
+    const relPath =
+      slidePath.replace(/ppt\/slides\//i, 'ppt/slides/_rels/') + '.rels';
+    const relFile = getEntry(relPath);
     if (relFile) {
       try {
         const relXml = await relFile.async('string');
         const relDoc = parser.parseFromString(relXml, 'application/xml');
-        const rels = Array.from(relDoc.getElementsByTagName('Relationship'));
+        const nsRels = Array.from(relDoc.getElementsByTagNameNS('*', 'Relationship'));
+        const rels =
+          nsRels.length > 0
+            ? nsRels
+            : Array.from(relDoc.getElementsByTagName('Relationship'));
+
+        // Extract SmartArt diagram text if linked from this slide
+        const diagramTargets = rels
+          .filter((r) => {
+            const tp = (r.getAttribute('Type') || '').toLowerCase();
+            return tp.includes('/diagramdata') || tp.includes('/chart');
+          })
+          .map((r) => r.getAttribute('Target') || '')
+          .filter(Boolean);
+        for (const dt of diagramTargets) {
+          const fullDiag = resolveRelPath('ppt/slides', dt);
+          const diagZip = getEntry(fullDiag);
+          if (!diagZip) continue;
+          const diagDoc = parser.parseFromString(
+            await diagZip.async('string'),
+            'application/xml'
+          );
+          for (const line of extractParagraphs(diagDoc)) {
+            if (!paragraphs.includes(line)) paragraphs.push(line);
+          }
+        }
+
+        // Fallback to speaker notes if slide body has no text
+        if (paragraphs.length === 0) {
+          const noteTargets = rels
+            .filter((r) => (r.getAttribute('Type') || '').toLowerCase().includes('/notesslide'))
+            .map((r) => r.getAttribute('Target') || '')
+            .filter(Boolean);
+          for (const nt of noteTargets) {
+            const fullNote = resolveRelPath('ppt/slides', nt);
+            const noteZip = getEntry(fullNote);
+            if (!noteZip) continue;
+            const noteDoc = parser.parseFromString(
+              await noteZip.async('string'),
+              'application/xml'
+            );
+            for (const line of extractParagraphs(noteDoc)) {
+              if (!/^\d+$/.test(line) && !paragraphs.includes(line)) {
+                paragraphs.push(line);
+              }
+            }
+          }
+        }
+
+        // Embedded raster images (ignore EMF/WMF which browsers cannot draw in <img>)
         const imgTargets = rels
           .filter((r) =>
             (r.getAttribute('Type') || '').toLowerCase().includes('/image')
@@ -373,7 +440,7 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
         let bestPath = '';
         for (const target of imgTargets) {
           const fullPath = resolveRelPath('ppt/slides', target);
-          const mediaZip = zip.file(fullPath);
+          const mediaZip = getEntry(fullPath);
           if (!mediaZip) continue;
           const bytes = await mediaZip.async('uint8array');
           if (bytes.byteLength > bestSize) {
@@ -382,13 +449,16 @@ export async function parsePptxFile(file: File): Promise<PresentationSlide[]> {
           }
         }
         if (bestPath) {
-          const base64 = await zip.file(bestPath)!.async('base64');
+          const base64 = await getEntry(bestPath)!.async('base64');
           imageUrl = `data:${guessImageMime(bestPath)};base64,${base64}`;
         }
       } catch {
         // ignore broken rels entry
       }
     }
+
+    const title = paragraphs[0] || `Diapositive ${i + 1}`;
+    const bullets = paragraphs.slice(1, 14);
 
     slides.push({
       id: `slide-${Date.now()}-${i}`,
@@ -772,7 +842,7 @@ export async function parseOfficeFile(file: File): Promise<PresentationSlide[]> 
   }
   if (ext === 'ppt' || ext === 'doc' || ext === 'xls') {
     throw new Error(
-      `Format ancien (.${ext}) non pris en charge directement : enregistrez-le au format moderne (.pptx, .docx ou .xlsx) ou en PDF pour l’afficher instantanément dans CastFlowJT.`
+      `Format ancien (.${ext}) non pris en charge directement : enregistrez-le au format moderne (.pptx, .docx ou .xlsx) ou en PDF pour l’afficher instantanément dans JT STUDIO 2026.`
     );
   }
   return imagesToSlides([file]);

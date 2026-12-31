@@ -7,15 +7,19 @@ import {
   Columns2,
   Crop,
   Lock,
+  Maximize2,
+  Minimize2,
   Music,
   Pause,
   Play,
   Presentation,
+  RotateCcw,
   Rows2,
   Scissors,
   SlidersHorizontal,
   Unlock,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import {
   DEFAULT_PERFORMANCE_LIMITS,
@@ -174,6 +178,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const [scrPlaying, setScrPlaying] = useState(false);
   const [scrIntervalSec, setScrIntervalSec] = useState(6);
   const [scrShowStrip, setScrShowStrip] = useState(false);
+  const [focusedMonitor, setFocusedMonitor] = useState<'none' | 'preview' | 'program'>('none');
   const scrListRef = useRef<HTMLDivElement | null>(null);
   const lastScrWheelAtRef = useRef<number>(0);
   const effectiveLayoutPref = monitorLayoutMode ?? localLayout;
@@ -1161,23 +1166,77 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               onKeyDown={handlePreviewKeyDown}
               onWheel={handlePreviewWheel}
               className={`relative flex min-h-0 min-w-0 flex-col items-center justify-center outline-none ${
-                studioLayout === 'stacked'
-                  ? 'w-full flex-1'
-                  : isPortrait
-                    ? 'h-full flex-1 max-w-[440px]'
-                    : isSquare
-                      ? 'h-full flex-1 max-w-[680px]'
-                      : 'h-full flex-1 max-w-[1120px]'
+                focusedMonitor === 'program'
+                  ? 'hidden'
+                  : focusedMonitor === 'preview'
+                    ? 'h-full w-full flex-1'
+                    : studioLayout === 'stacked'
+                      ? 'w-full flex-1'
+                      : isPortrait
+                        ? 'h-full flex-1 max-w-[440px]'
+                        : isSquare
+                          ? 'h-full flex-1 max-w-[680px]'
+                          : 'h-full flex-1 max-w-[1120px]'
               }`}
             >
-              <div className="mb-1 flex w-full shrink-0 items-center justify-between gap-2 px-0.5 text-[10px] sm:text-[11px]">
+              <div className="mb-1 flex w-full shrink-0 flex-wrap items-center justify-between gap-1.5 px-0.5 text-[10px] sm:text-[11px]">
                 <span className="flex items-center gap-1 truncate font-medium text-[#4ADE80]">
                   {previewScene.locked && (
                     <Lock className="h-3 w-3 shrink-0 text-amber-400" />
                   )}
                   <span className="truncate">Aperçu · {previewScene.name}</span>
                 </span>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {selectedSourceObj &&
+                    !selectedSourceObj.locked &&
+                    (selectedSourceObj.type === 'image' ||
+                      selectedSourceObj.type === 'camera' ||
+                      selectedSourceObj.type === 'video' ||
+                      selectedSourceObj.type === 'presentation' ||
+                      selectedSourceObj.type === 'screen' ||
+                      selectedSourceObj.type === 'phoneCam' ||
+                      selectedSourceObj.type === 'guest') && (
+                      <div
+                        className="flex items-center gap-1 rounded border border-[#2C333F] bg-[#13161B] px-1.5 py-0.5"
+                        title="Zoomer l’image ou la source sélectionnée depuis la régie"
+                      >
+                        <ZoomIn className="h-3 w-3 text-[#60A5FA]" />
+                        <input
+                          type="range"
+                          min={1}
+                          max={4}
+                          step={0.05}
+                          value={selectedSourceObj.cameraZoom ?? 1}
+                          onChange={(e) =>
+                            onUpdateSource(selectedSourceObj.id, {
+                              cameraZoom: Number(e.target.value),
+                            })
+                          }
+                          className="studio-slider w-14 sm:w-20"
+                          aria-label="Zoom de la source"
+                        />
+                        <span className="w-7 font-mono text-[9px] tabular-nums text-[#E2E8F0]">
+                          {(selectedSourceObj.cameraZoom ?? 1).toFixed(1)}×
+                        </span>
+                        {((selectedSourceObj.cameraZoom ?? 1) > 1.01 ||
+                          selectedSourceObj.crop) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onUpdateSource(selectedSourceObj.id, {
+                                cameraZoom: 1,
+                                crop: undefined,
+                              })
+                            }
+                            className="text-[#94A3B8] hover:text-white"
+                            title="Réinitialiser zoom et recadrage"
+                            aria-label="Réinitialiser zoom et recadrage"
+                          >
+                            <RotateCcw className="h-2.5 w-2.5" />
+                          </button>
+                        )}
+                      </div>
+                    )}
                   {selectedSourceObj && !selectedSourceObj.locked && onToggleCropMode && (
                     <button
                       type="button"
@@ -1193,6 +1252,27 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                       <span>{cropMode ? 'Rognage actif' : 'Rogner'}</span>
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFocusedMonitor((m) => (m === 'preview' ? 'none' : 'preview'))
+                    }
+                    className="flex items-center gap-1 rounded border border-[#2C333F] bg-[#1A1E24] px-1.5 py-0.5 text-[10px] font-medium text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white"
+                    title={
+                      focusedMonitor === 'preview'
+                        ? 'Revenir à la vue double écran'
+                        : 'Agrandir l’écran Aperçu'
+                    }
+                  >
+                    {focusedMonitor === 'preview' ? (
+                      <Minimize2 className="h-3 w-3" />
+                    ) : (
+                      <Maximize2 className="h-3 w-3" />
+                    )}
+                    <span className="hidden md:inline">
+                      {focusedMonitor === 'preview' ? 'Réduire' : 'Agrandir'}
+                    </span>
+                  </button>
                   <span className="hidden sm:inline font-mono tabular-nums text-[#64748B] shrink-0">
                     {dims.width}×{dims.height}
                   </span>
@@ -1526,13 +1606,17 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             {/* PROGRAM (EN DIRECT) — Single mounted canvas */}
             <div
               className={`relative flex min-h-0 min-w-0 flex-col items-center justify-center ${
-                studioLayout === 'stacked'
-                  ? 'w-full flex-1'
-                  : isPortrait
-                    ? 'h-full flex-1 max-w-[440px]'
-                    : isSquare
-                      ? 'h-full flex-1 max-w-[680px]'
-                      : 'h-full flex-1 max-w-[1120px]'
+                focusedMonitor === 'preview'
+                  ? 'sr-only pointer-events-none'
+                  : focusedMonitor === 'program'
+                    ? 'h-full w-full flex-1'
+                    : studioLayout === 'stacked'
+                      ? 'w-full flex-1'
+                      : isPortrait
+                        ? 'h-full flex-1 max-w-[440px]'
+                        : isSquare
+                          ? 'h-full flex-1 max-w-[680px]'
+                          : 'h-full flex-1 max-w-[1120px]'
               }`}
             >
               <div className="mb-1 flex w-full items-center justify-between gap-2 px-0.5 text-[10px] sm:text-[11px]">
@@ -1543,9 +1627,32 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 >
                   Direct · {programScene.name}
                 </span>
-                <span className="hidden sm:inline font-mono tabular-nums text-[#64748B] shrink-0">
-                  {isLive ? 'EN DIRECT' : isRecording ? 'REC' : 'Prêt'}
-                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFocusedMonitor((m) => (m === 'program' ? 'none' : 'program'))
+                    }
+                    className="flex items-center gap-1 rounded border border-[#2C333F] bg-[#1A1E24] px-1.5 py-0.5 text-[10px] font-medium text-[#CBD5E1] hover:border-[#E53935] hover:text-white"
+                    title={
+                      focusedMonitor === 'program'
+                        ? 'Revenir à la vue double écran'
+                        : 'Agrandir l’écran qui passe en ligne'
+                    }
+                  >
+                    {focusedMonitor === 'program' ? (
+                      <Minimize2 className="h-3 w-3" />
+                    ) : (
+                      <Maximize2 className="h-3 w-3" />
+                    )}
+                    <span className="hidden md:inline">
+                      {focusedMonitor === 'program' ? 'Réduire' : 'Agrandir'}
+                    </span>
+                  </button>
+                  <span className="hidden sm:inline font-mono tabular-nums text-[#64748B] shrink-0">
+                    {isLive ? 'EN DIRECT' : isRecording ? 'REC' : 'Prêt'}
+                  </span>
+                </div>
               </div>
               <div
                 className={`relative overflow-hidden rounded-md border-2 bg-black shadow-xl ${aspectClass} ${

@@ -82,6 +82,46 @@ export const DEFAULT_BIBLE_VERSIONS: BibleVersionDefinition[] = [
     source: 'api',
     apiSlug: 'almeida',
   },
+  {
+    id: 'swahili',
+    shortLabel: 'Swahili',
+    name: 'Swahili Union Version (Biblia)',
+    language: 'Kiswahili',
+    source: 'api',
+    apiSlug: 'swahili',
+  },
+  {
+    id: 'asv',
+    shortLabel: 'ASV',
+    name: 'American Standard Version',
+    language: 'English',
+    source: 'api',
+    apiSlug: 'asv',
+  },
+  {
+    id: 'luther1912',
+    shortLabel: 'Luther 1912',
+    name: 'Lutherbibel (1912)',
+    language: 'Deutsch',
+    source: 'api',
+    apiSlug: 'luther1912',
+  },
+  {
+    id: 'riveduta',
+    shortLabel: 'Riveduta',
+    name: 'Riveduta (1927)',
+    language: 'Italiano',
+    source: 'api',
+    apiSlug: 'riveduta',
+  },
+  {
+    id: 'synodal',
+    shortLabel: 'Synodal',
+    name: 'Russian Synodal',
+    language: 'Русский',
+    source: 'api',
+    apiSlug: 'synodal',
+  },
 ];
 
 export function loadCustomBibleVersions(): BibleVersionDefinition[] {

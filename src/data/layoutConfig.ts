@@ -3,6 +3,7 @@ export type DockPanelId = 'scenes' | 'sources' | 'audio' | 'controls';
 export type LayoutPresetId =
   | 'auto'
   | 'default'
+  | 'worship'
   | 'compact'
   | 'cinema'
   | 'audio'
@@ -135,6 +136,30 @@ export const LAYOUT_PRESETS: Array<{
         controls: true,
       },
       panelWeights: { scenes: 2, sources: 3, audio: 4, controls: 3 },
+    },
+  },
+  {
+    id: 'worship',
+    label: 'Culte & Bible',
+    description: 'Grands écrans + Sources, Scènes et Audio bien espacés pour projection live.',
+    patch: {
+      preset: 'worship',
+      autoAdapt: false,
+      uiDensity: 'comfortable',
+      dockPosition: 'bottom',
+      dockHeightPx: 276,
+      showDock: true,
+      showBroadcastDeck: true,
+      showToolbar: true,
+      monitorLayout: 'side',
+      panelOrder: ['scenes', 'sources', 'audio', 'controls'],
+      visiblePanels: {
+        scenes: true,
+        sources: true,
+        audio: true,
+        controls: true,
+      },
+      panelWeights: { scenes: 2.3, sources: 3.4, audio: 3.5, controls: 2.8 },
     },
   },
   {

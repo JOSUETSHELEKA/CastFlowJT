@@ -1,4 +1,4 @@
-import { getLocalMedia } from '../utils/mediaStore';
+import { getLocalMedia, getPresentationSlides } from '../utils/mediaStore';
 import {
   ChromaKeySettings,
   Scene,
@@ -694,7 +694,7 @@ function drawSource(
           media.imageCache.set(resolvedUrl, img);
         }
         if (img.complete && img.naturalWidth > 0) {
-          drawMediaCover(drawCtx, img, drawX, drawY, drawW, drawH, src.fitMode || 'cover', 1, src.crop);
+          drawMediaCover(drawCtx, img, drawX, drawY, drawW, drawH, src.fitMode || 'cover', src.cameraZoom ?? 1, src.crop);
         } else if (!keyTarget) {
           ctx.fillStyle = '#13161B';
           ctx.fillRect(x, y, w, h);
@@ -722,7 +722,7 @@ function drawSource(
           drawW,
           drawH,
           src.fitMode || 'contain',
-          1,
+          src.cameraZoom ?? 1,
           src.crop
         );
       } else {
@@ -747,7 +747,12 @@ function drawSource(
     }
 
     case 'presentation': {
-      const slides = src.slides || [];
+      const slides =
+        src.slides && src.slides.length > 0
+          ? src.slides
+          : src.mediaId
+            ? getPresentationSlides(src.mediaId) || []
+            : [];
       const idx = Math.max(
         0,
         Math.min(slides.length - 1, src.activeSlideIndex ?? 0)
@@ -761,12 +766,63 @@ function drawSource(
           w,
           h,
           src.name || 'Présentation',
-          'Importez un fichier .pptx ou des images'
+          'Importez un fichier .pptx, .pdf ou des images'
         );
         break;
       }
 
-      if (slide.imageUrl) {
+      const drawTextCardContent = (scrimAlpha: number) => {
+        if (scrimAlpha > 0) {
+          ctx.fillStyle = `rgba(9, 13, 22, ${scrimAlpha})`;
+          ctx.fillRect(x, y, w, h);
+        }
+        // Accent top bar
+        ctx.fillStyle = src.accentColor || '#3B82F6';
+        ctx.fillRect(x, y, w, Math.max(4, h * 0.012));
+
+        const padX = w * 0.075;
+        const maxTextW = Math.max(100, w - padX * 2);
+        const titleSize = Math.max(20, Math.min(52, h * 0.08));
+        ctx.fillStyle = '#F8FAFC';
+        ctx.font = `700 ${titleSize}px "Manrope", "Plus Jakarta Sans", sans-serif`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.shadowColor = 'rgba(0,0,0,0.55)';
+        ctx.shadowBlur = 8;
+        const nextY = drawTopWrappedText(
+          ctx,
+          slide.title,
+          x + padX,
+          y + h * 0.12,
+          maxTextW,
+          titleSize * 1.24,
+          'left'
+        );
+
+        const bulletSize = Math.max(14, Math.min(32, h * 0.048));
+        ctx.fillStyle = '#E2E8F0';
+        ctx.font = `500 ${bulletSize}px "Plus Jakarta Sans", sans-serif`;
+        let cursorY = Math.max(nextY + h * 0.045, y + h * 0.30);
+        for (const bullet of slide.bullets) {
+          if (cursorY > y + h * 0.89) break;
+          cursorY =
+            drawTopWrappedText(
+              ctx,
+              `• ${bullet}`,
+              x + padX,
+              cursorY,
+              maxTextW,
+              bulletSize * 1.36,
+              'left'
+            ) +
+            bulletSize * 0.35;
+        }
+        ctx.shadowBlur = 0;
+      };
+
+      const hasValidImageUrl = Boolean(slide.imageUrl);
+      let imgLoaded = false;
+      if (hasValidImageUrl && slide.imageUrl) {
         let img = media.imageCache.get(slide.imageUrl);
         if (!img) {
           img = new Image();
@@ -777,72 +833,47 @@ function drawSource(
         ctx.fillStyle = slide.bgColor || '#0B0F17';
         ctx.fillRect(x, y, w, h);
         if (img.complete && img.naturalWidth > 0) {
-          drawMediaCover(ctx, img, x, y, w, h, src.fitMode || 'contain', 1, src.crop);
+          imgLoaded = true;
+          drawMediaCover(
+            ctx,
+            img,
+            x,
+            y,
+            w,
+            h,
+            src.fitMode || 'contain',
+            src.cameraZoom ?? 1,
+            src.crop
+          );
         }
-        // Subtle overlay caption if slide also has meaningful extracted text
-        const hasTextOverlay =
-          slide.bullets.length > 0 && slide.title.length > 0;
-        if (hasTextOverlay) {
-          const bandH = Math.max(46, h * 0.22);
+      }
+
+      if (imgLoaded) {
+        // Always show extracted text content cleanly if this slide has bullets/body text
+        if (slide.bullets.length > 0) {
+          drawTextCardContent(0.58);
+        } else if (slide.title && !/^Diapositive\s+\d+$/i.test(slide.title) && !/—\s*Page\s+\d+\/\d+/i.test(slide.title)) {
+          const bandH = Math.max(46, h * 0.18);
           const grad = ctx.createLinearGradient(0, y + h - bandH, 0, y + h);
           grad.addColorStop(0, 'rgba(9, 11, 14, 0)');
-          grad.addColorStop(1, 'rgba(9, 11, 14, 0.88)');
+          grad.addColorStop(1, 'rgba(9, 11, 14, 0.85)');
           ctx.fillStyle = grad;
           ctx.fillRect(x, y + h - bandH, w, bandH);
-          const titleSz = Math.max(16, Math.min(34, h * 0.052));
+          const titleSz = Math.max(16, Math.min(34, h * 0.05));
           ctx.fillStyle = '#FFFFFF';
           ctx.font = `700 ${titleSz}px "Manrope", "Plus Jakarta Sans", sans-serif`;
           ctx.textAlign = 'left';
           ctx.textBaseline = 'bottom';
-          ctx.fillText(slide.title, x + w * 0.05, y + h - h * 0.045, w * 0.9);
+          ctx.fillText(slide.title, x + w * 0.05, y + h - h * 0.04, w * 0.9);
         }
       } else {
-        // Styled broadcast slide card for text-based PowerPoint slides
+        // No image yet or image failed — render rich gradient broadcast slide card with ALL content!
         const grad = ctx.createLinearGradient(x, y, x + w, y + h);
         grad.addColorStop(0, '#0F172A');
         grad.addColorStop(1, '#1E293B');
         ctx.fillStyle = grad;
         ctx.fillRect(x, y, w, h);
-
-        // Accent top bar
-        ctx.fillStyle = src.accentColor || '#3B82F6';
-        ctx.fillRect(x, y, w, Math.max(4, h * 0.012));
-
-        const padX = w * 0.08;
-        const maxTextW = w - padX * 2;
-        const titleSize = Math.max(20, Math.min(54, h * 0.085));
-        ctx.fillStyle = '#F8FAFC';
-        ctx.font = `700 ${titleSize}px "Manrope", "Plus Jakarta Sans", sans-serif`;
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'top';
-        const nextY = drawTopWrappedText(
-          ctx,
-          slide.title,
-          x + padX,
-          y + h * 0.14,
-          maxTextW,
-          titleSize * 1.25,
-          'left'
-        );
-
-        const bulletSize = Math.max(14, Math.min(34, h * 0.05));
-        ctx.fillStyle = '#CBD5E1';
-        ctx.font = `400 ${bulletSize}px "Plus Jakarta Sans", sans-serif`;
-        let cursorY = Math.max(nextY + h * 0.05, y + h * 0.34);
-        for (const bullet of slide.bullets) {
-          if (cursorY > y + h * 0.88) break;
-          cursorY =
-            drawTopWrappedText(
-              ctx,
-              `• ${bullet}`,
-              x + padX,
-              cursorY,
-              maxTextW,
-              bulletSize * 1.38,
-              'left'
-            ) +
-            bulletSize * 0.4;
-        }
+        drawTextCardContent(0);
       }
 
       // Slide counter pill
@@ -1916,6 +1947,63 @@ export function drawScriptureOverlay(
   const hlIntervals = getHighlightIntervals(body, overlay.highlightText);
 
   ctx.save();
+
+  // Manual drag & resize override for Bible & Hymn overlays
+  if (overlay.customRect) {
+    const r = overlay.customRect;
+    const rx = Math.max(0, Math.min(0.95, r.x)) * cw;
+    const ry = Math.max(0, Math.min(0.95, r.y)) * ch;
+    const rw = Math.max(0.12, Math.min(1, r.width)) * cw;
+    const rh = Math.max(0.08, Math.min(1, r.height)) * ch;
+    const rad = Math.max(10, Math.min(20, Math.min(rw, rh) * 0.06));
+    drawRoundedRectPath(ctx, rx, ry, rw, rh, rad);
+    ctx.fillStyle = hexToRgba('#090D16', alpha);
+    ctx.fill();
+    ctx.lineWidth = Math.max(2, Math.round(ch * 0.003));
+    ctx.strokeStyle = hexToRgba(accent, 0.9);
+    ctx.stroke();
+
+    // Accent bar left
+    ctx.fillStyle = accent;
+    ctx.fillRect(rx, ry + rad * 0.6, Math.max(5, rw * 0.012), Math.max(12, rh - rad * 1.2));
+
+    const pad = Math.max(14, Math.min(34, rw * 0.04));
+    const maxW = Math.max(60, rw - pad * 2);
+    const titleSz = Math.max(13, Math.min(34, Math.min(rw, rh) * 0.14 * Math.min(1.2, baseScale)));
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = `700 ${titleSz}px "Manrope", sans-serif`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(overlay.title, rx + pad, ry + pad * 0.72, maxW);
+
+    let textStartY = ry + pad * 0.72 + titleSz * 1.28;
+    if (overlay.subtitle) {
+      const subSz = Math.max(10, Math.round(titleSz * 0.62));
+      ctx.font = `500 ${subSz}px "Plus Jakarta Sans", sans-serif`;
+      ctx.fillStyle = '#94A3B8';
+      ctx.fillText(overlay.subtitle, rx + pad, ry + pad * 0.72 + titleSz * 1.15, maxW);
+      textStartY = ry + pad * 0.72 + titleSz * 1.15 + subSz * 1.45;
+    }
+
+    const availH = Math.max(24, ry + rh - pad * 0.7 - textStartY);
+    let bSize = Math.max(12, Math.min(48, rh * 0.18 * baseScale));
+    ctx.font = `600 ${bSize}px ${family}`;
+    let lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
+    while (lines.length * bSize * 1.32 > availH && bSize > 11) {
+      bSize -= 1.5;
+      ctx.font = `600 ${bSize}px ${family}`;
+      lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
+    }
+    const lineH = bSize * 1.32;
+    let ly = textStartY;
+    for (const line of lines) {
+      if (ly + bSize > ry + rh - pad * 0.4) break;
+      drawScriptureLineWithHighlight(ctx, line, rx + pad, ly, 'left', bSize, hlIntervals, hlColor);
+      ly += lineH;
+    }
+    ctx.restore();
+    return;
+  }
 
   if (overlay.layout === 'fullscreen') {
     const grad = ctx.createLinearGradient(0, 0, cw, ch);

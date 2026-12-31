@@ -341,6 +341,18 @@ export class StudioAudioEngine {
     return this.masterDest ? this.masterDest.stream : null;
   }
 
+  public ensureMasterAudioStream(): MediaStream | null {
+    try {
+      const ctx = this.ensureContext();
+      if (ctx.state === 'suspended') {
+        void ctx.resume();
+      }
+      return this.masterDest ? this.masterDest.stream : null;
+    } catch {
+      return null;
+    }
+  }
+
   public async setOutputDevice(deviceId: string): Promise<boolean> {
     const ctx = this.ensureContext() as AudioContext & {
       setSinkId?: (id: string) => Promise<void>;

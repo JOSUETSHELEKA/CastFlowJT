@@ -8,6 +8,7 @@ import { PhoneCameraView } from './components/PhoneCameraView.tsx';
 import { ProjectorView } from './components/ProjectorView.tsx';
 import { PublicChatView } from './components/PublicChatView.tsx';
 import { PublicRadioView } from './components/PublicRadioView.tsx';
+import { PublicTvView } from './components/PublicTvView.tsx';
 import { FollowedChannel } from './types/studio.ts';
 import './index.css';
 
@@ -121,6 +122,9 @@ function Root() {
   const [radioRoomId, setRadioRoomId] = useState<string | null>(() =>
     readRoomParam('radio')
   );
+  const [tvRoomId, setTvRoomId] = useState<string | null>(() =>
+    readRoomParam('tv')
+  );
   const [confRoomId, setConfRoomId] = useState<string | null>(() =>
     readRoomParam('conf')
   );
@@ -139,10 +143,26 @@ function Root() {
       document.title = 'JT STUDIO 2026 — Chat en direct';
     } else if (radioRoomId) {
       document.title = 'JT STUDIO 2026 — Radio 24h/24';
+    } else if (tvRoomId) {
+      document.title = 'JT STUDIO 2026 — TV en direct 24h/24';
     } else if (confRoomId) {
       document.title = 'JT STUDIO 2026 — Visioconférence (100 places)';
     }
-  }, [camRoomId, guestRoomId, projectorRoomId, chatRoomId, radioRoomId, confRoomId]);
+  }, [camRoomId, guestRoomId, projectorRoomId, chatRoomId, radioRoomId, tvRoomId, confRoomId]);
+
+  if (tvRoomId) {
+    return (
+      <PublicTvView
+        roomId={tvRoomId}
+        onExit={() => {
+          const url = new URL(window.location.href);
+          url.searchParams.delete('tv');
+          window.history.replaceState({}, '', url.toString());
+          setTvRoomId(null);
+        }}
+      />
+    );
+  }
 
   if (radioRoomId) {
     return (

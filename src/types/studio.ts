@@ -496,6 +496,8 @@ export interface ScriptureOverlayState {
   /** Optional list of verses/strophes enabling direct scrolling from the preview monitor */
   items?: Array<{ label: string; subtitle?: string; body: string }>;
   activeIndex?: number;
+  /** Optional manual normalized bounding box (0..1) when resized/moved by operator */
+  customRect?: { x: number; y: number; width: number; height: number };
   /** Optional metadata for switching chapters or hymns directly from Preview */
   bibleMeta?: {
     translationSlug: string;

@@ -2155,6 +2155,178 @@ async function startServer() {
     });
   });
 
+  // === 24/7 Online TV Channel WebSocket Relay (/ws/tv) ===
+  interface TvRoomState {
+    hostWs: WebSocket | null;
+    viewers: Set<WebSocket>;
+    onAir: boolean;
+    channelName: string;
+    channelSlogan: string;
+    nowPlaying: string;
+    bitrateKbps: number;
+    initChunk: Buffer | null;
+    mimeType: string;
+  }
+  const tvRooms = new Map<string, TvRoomState>();
+  const tvWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 2 * 1024 * 1024,
+  });
+
+  const broadcastTvMeta = (room: TvRoomState) => {
+    const payload = JSON.stringify({
+      type: 'tv:meta',
+      onAir: room.onAir,
+      channelName: room.channelName,
+      channelSlogan: room.channelSlogan,
+      nowPlaying: room.nowPlaying,
+      bitrateKbps: room.bitrateKbps,
+      mimeType: room.mimeType,
+      viewers: room.viewers.size,
+    });
+    if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+      room.hostWs.send(payload);
+    }
+    room.viewers.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) client.send(payload);
+    });
+  };
+
+  tvWss.on('connection', (rawWs: WebSocket) => {
+    const ws = rawWs as TaggedSocket;
+    ws.isAlive = true;
+    let role: 'host' | 'viewer' | null = null;
+    let roomId: string | null = null;
+
+    ws.on('pong', () => {
+      ws.isAlive = true;
+    });
+
+    ws.on('message', (data, isBinary) => {
+      ws.isAlive = true;
+      if (isBinary) {
+        if (role !== 'host' || !roomId) return;
+        const room = tvRooms.get(roomId);
+        if (!room || !room.onAir) return;
+        const buf = Buffer.isBuffer(data)
+          ? data
+          : Array.isArray(data)
+            ? Buffer.concat(data)
+            : Buffer.from(data as ArrayBuffer);
+        if (!room.initChunk) room.initChunk = buf;
+        room.viewers.forEach((viewer) => {
+          if (viewer.readyState === WebSocket.OPEN && viewer.bufferedAmount < 2 * 1024 * 1024) {
+            viewer.send(buf, { binary: true });
+          }
+        });
+        return;
+      }
+
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(data.toString()) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const rid = typeof msg.roomId === 'string' && ROOM_ID_RE.test(msg.roomId) ? msg.roomId : null;
+
+      if (msg.type === 'tv:host-start' && rid) {
+        role = 'host';
+        roomId = rid;
+        const bitrate =
+          typeof msg.bitrateKbps === 'number' && Number.isFinite(msg.bitrateKbps)
+            ? Math.max(100, Math.min(100000, Math.round(msg.bitrateKbps)))
+            : 1500;
+        const mimeType =
+          typeof msg.mimeType === 'string' && msg.mimeType.startsWith('video/webm')
+            ? sanitizeText(msg.mimeType, 80)
+            : 'video/webm;codecs=vp8,opus';
+        let room = tvRooms.get(rid);
+        if (!room) {
+          room = {
+            hostWs: ws,
+            viewers: new Set(),
+            onAir: true,
+            channelName: sanitizeText(msg.channelName, 80) || 'JT STUDIO 2026 TV',
+            channelSlogan: sanitizeText(msg.channelSlogan, 120) || 'Votre chaîne en direct 24h/24',
+            nowPlaying: sanitizeText(msg.nowPlaying, 120) || 'Émission en direct',
+            bitrateKbps: bitrate,
+            initChunk: null,
+            mimeType,
+          };
+          tvRooms.set(rid, room);
+        } else {
+          room.hostWs = ws;
+          room.onAir = true;
+          room.initChunk = null;
+          room.bitrateKbps = bitrate;
+          room.mimeType = mimeType;
+          if (msg.channelName) room.channelName = sanitizeText(msg.channelName, 80);
+          if (msg.channelSlogan) room.channelSlogan = sanitizeText(msg.channelSlogan, 120);
+          if (msg.nowPlaying) room.nowPlaying = sanitizeText(msg.nowPlaying, 120);
+        }
+        broadcastTvMeta(room);
+      } else if (msg.type === 'tv:host-meta' && roomId) {
+        const room = tvRooms.get(roomId);
+        if (!room || role !== 'host') return;
+        if (msg.channelName) room.channelName = sanitizeText(msg.channelName, 80);
+        if (msg.channelSlogan) room.channelSlogan = sanitizeText(msg.channelSlogan, 120);
+        if (msg.nowPlaying) room.nowPlaying = sanitizeText(msg.nowPlaying, 120);
+        if (typeof msg.bitrateKbps === 'number' && Number.isFinite(msg.bitrateKbps)) {
+          room.bitrateKbps = Math.max(100, Math.min(100000, Math.round(msg.bitrateKbps)));
+        }
+        broadcastTvMeta(room);
+      } else if (msg.type === 'tv:host-stop' && roomId) {
+        const room = tvRooms.get(roomId);
+        if (!room || role !== 'host') return;
+        room.onAir = false;
+        room.initChunk = null;
+        broadcastTvMeta(room);
+      } else if (msg.type === 'tv:watch' && rid) {
+        role = 'viewer';
+        roomId = rid;
+        let room = tvRooms.get(rid);
+        if (!room) {
+          room = {
+            hostWs: null,
+            viewers: new Set(),
+            onAir: false,
+            channelName: 'JT STUDIO 2026 TV',
+            channelSlogan: 'Votre chaîne en direct 24h/24',
+            nowPlaying: 'En attente du direct...',
+            bitrateKbps: 1500,
+            initChunk: null,
+            mimeType: 'video/webm;codecs=vp8,opus',
+          };
+          tvRooms.set(rid, room);
+        }
+        room.viewers.add(ws);
+        broadcastTvMeta(room);
+        if (room.onAir && room.initChunk && ws.readyState === WebSocket.OPEN) {
+          ws.send(room.initChunk, { binary: true });
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      if (!roomId) return;
+      const room = tvRooms.get(roomId);
+      if (!room) return;
+      if (role === 'host' && room.hostWs === ws) {
+        room.hostWs = null;
+        room.onAir = false;
+        room.initChunk = null;
+        broadcastTvMeta(room);
+      } else if (role === 'viewer') {
+        room.viewers.delete(ws);
+        broadcastTvMeta(room);
+      }
+      if (!room.hostWs && room.viewers.size === 0) {
+        tvRooms.delete(roomId);
+      }
+    });
+  });
+
   // === 100-Participant Videoconference WebSocket Room (/ws/conference) ===
   const MAX_CONF_PARTICIPANTS = 100;
   interface ConfParticipantState {
@@ -2359,6 +2531,12 @@ async function startServer() {
     if (urlPath === '/ws/radio') {
       radioWss.handleUpgrade(request, socket, head, (ws) => {
         radioWss.emit('connection', ws, request);
+      });
+      return;
+    }
+    if (urlPath === '/ws/tv') {
+      tvWss.handleUpgrade(request, socket, head, (ws) => {
+        tvWss.emit('connection', ws, request);
       });
       return;
     }

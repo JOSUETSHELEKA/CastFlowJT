@@ -5,6 +5,7 @@ import {
   Play,
   Search,
   Sparkles,
+  Star,
   X,
 } from 'lucide-react';
 import {
@@ -30,6 +31,31 @@ function getFontFamilyCss(family: string): string {
   return '"Manrope", sans-serif';
 }
 
+const FAVORITES_KEY = 'jtstudio-template-favorites-v1';
+
+function loadFavoriteIds(): string[] {
+  try {
+    const raw = localStorage.getItem(FAVORITES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function getAnimClass(animation: string, isTicker: boolean, animate: boolean): string {
+  if (!animate) return '';
+  if (isTicker) return 'tpl-anim-ticker';
+  if (animation === 'slideLeft' || animation === 'slideRight') return 'tpl-anim-slide-left';
+  if (animation === 'slideUp' || animation === 'slideDown') return 'tpl-anim-slide-up';
+  if (animation === 'fade') return 'tpl-anim-fade';
+  if (animation === 'pop' || animation === 'zoom') return 'tpl-anim-pop';
+  if (animation === 'pulse') return 'animate-pulse';
+  if (animation === 'none') return '';
+  return 'tpl-anim-slide-up';
+}
+
 function renderTemplateStage(
   tpl: TextTemplate,
   size: 'card' | 'large',
@@ -39,12 +65,7 @@ function renderTemplateStage(
   const isLarge = size === 'large';
   const isTicker = d.styleVariant === 'ticker';
   const isLowerThird = tpl.sourceType === 'lowerThird';
-  const animClass =
-    animate && d.animation === 'pulse'
-      ? 'animate-pulse'
-      : animate && d.animation === 'pop'
-        ? 'animate-bounce'
-        : '';
+  const animClass = getAnimClass(d.animation, isTicker, animate);
 
   const bgAlphaHex = Math.round(Math.max(0, Math.min(1, d.bgOpacity)) * 255)
     .toString(16)
@@ -148,17 +169,31 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
   onInsert,
   onClose,
 }) => {
-  const [category, setCategory] =
-    useState<(typeof CATEGORIES)[number]>('Tous');
+  const [category, setCategory] = useState<string>('Tous');
   const [search, setSearch] = useState('');
   const [animatePreviews, setAnimatePreviews] = useState(true);
   const [zoomTemplate, setZoomTemplate] = useState<TextTemplate | null>(null);
-  const [visibleCount, setVisibleCount] = useState(36);
+  const [visibleCount, setVisibleCount] = useState(24);
+  const [favorites, setFavorites] = useState<string[]>(() => loadFavoriteIds());
+
+  const toggleFavorite = (id: string, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    setFavorites((prev) => {
+      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id];
+      try {
+        localStorage.setItem(FAVORITES_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return TEXT_TEMPLATES.filter((t) => {
-      if (category !== 'Tous' && t.category !== category) return false;
+      if (category === 'Favoris' && !favorites.includes(t.id)) return false;
+      if (category !== 'Tous' && category !== 'Favoris' && t.category !== category) return false;
       if (!q) return true;
       return (
         t.name.toLowerCase().includes(q) ||
@@ -166,7 +201,7 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
         t.defaults.text.toLowerCase().includes(q)
       );
     });
-  }, [category, search]);
+  }, [category, search, favorites]);
 
   const displayed = useMemo(
     () => filtered.slice(0, visibleCount),
@@ -247,7 +282,23 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
                   Une fois inséré, vous pouvez librement modifier le texte, les couleurs, la police et redimensionner l’élément à la souris.
                 </p>
               </div>
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => toggleFavorite(zoomTemplate.id)}
+                  className={`flex min-h-[42px] items-center gap-1.5 rounded-lg border px-3.5 text-xs font-medium transition-colors ${
+                    favorites.includes(zoomTemplate.id)
+                      ? 'border-amber-400/70 bg-amber-500/20 text-amber-300'
+                      : 'border-[#2C333F] bg-[#13161B] text-[#E2E8F0] hover:bg-[#232830]'
+                  }`}
+                >
+                  <Star
+                    className={`h-4 w-4 ${favorites.includes(zoomTemplate.id) ? 'fill-amber-400 text-amber-400' : ''}`}
+                  />
+                  <span>
+                    {favorites.includes(zoomTemplate.id) ? 'Favori' : 'Ajouter aux favoris'}
+                  </span>
+                </button>
                 <button
                   type="button"
                   onClick={() => handleUse(zoomTemplate, true)}
@@ -270,13 +321,28 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
             {/* Filter + search bar */}
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#232830] bg-[#161A20] px-5 py-3 shrink-0">
               <div className="flex items-center gap-1.5 overflow-x-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCategory('Favoris');
+                    setVisibleCount(24);
+                  }}
+                  className={`flex min-h-[34px] items-center gap-1 rounded-md px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    category === 'Favoris'
+                      ? 'bg-amber-500 text-black'
+                      : 'bg-[#1A1E24] text-amber-300 border border-amber-500/30 hover:bg-amber-500/15'
+                  }`}
+                >
+                  <Star className={`h-3.5 w-3.5 ${category === 'Favoris' ? 'fill-black' : 'fill-amber-400'}`} />
+                  <span>Favoris ({favorites.length})</span>
+                </button>
                 {CATEGORIES.map((cat) => (
                   <button
                     key={cat}
                     type="button"
                     onClick={() => {
                       setCategory(cat);
-                      setVisibleCount(36);
+                      setVisibleCount(24);
                     }}
                     className={`min-h-[34px] rounded-md px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       category === cat
@@ -318,18 +384,19 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
               </div>
             </div>
 
-            {/* Spacious 16:9 visual gallery */}
-            <div className="grid flex-1 grid-cols-1 gap-4 overflow-y-auto p-5 md:grid-cols-2 xl:grid-cols-3">
+            {/* Large 16:9 animated visual gallery */}
+            <div className="grid flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 lg:grid-cols-2">
               {displayed.map((tpl) => {
                 const animLabel =
                   ANIMATION_OPTIONS.find((a) => a.id === tpl.defaults.animation)
                     ?.label || 'Statique';
+                const isFav = favorites.includes(tpl.id);
                 return (
                   <div
                     key={tpl.id}
                     className="group flex flex-col overflow-hidden rounded-xl border border-[#262B34] bg-[#181C22] transition-colors hover:border-[#3B82F6]/60"
                   >
-                    {/* Large clickable 16:9 visual preview */}
+                    {/* Large clickable 16:9 visual animated preview */}
                     <div
                       onClick={() => setZoomTemplate(tpl)}
                       role="button"
@@ -343,6 +410,19 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
                       title="Cliquer pour voir ce modèle en plein écran"
                     >
                       {renderTemplateStage(tpl, 'card', animatePreviews)}
+                      <button
+                        type="button"
+                        onClick={(e) => toggleFavorite(tpl.id, e)}
+                        className={`absolute left-2.5 top-2.5 flex h-8 w-8 items-center justify-center rounded-md border backdrop-blur transition-colors ${
+                          isFav
+                            ? 'border-amber-400 bg-amber-500/30 text-amber-300'
+                            : 'border-white/15 bg-black/65 text-white/75 hover:text-amber-300'
+                        }`}
+                        title={isFav ? 'Retirer des favoris' : 'Mettre en favori'}
+                        aria-label={isFav ? 'Retirer des favoris' : 'Mettre en favori'}
+                      >
+                        <Star className={`h-4 w-4 ${isFav ? 'fill-amber-400 text-amber-400' : ''}`} />
+                      </button>
                       <div className="absolute right-2.5 top-2.5 flex items-center gap-1 rounded-md bg-black/70 px-2 py-1 text-[10px] font-medium text-white opacity-90 backdrop-blur transition-opacity group-hover:bg-[#3B82F6]">
                         <Maximize2 className="h-3 w-3" />
                         <span>Voir en grand</span>
