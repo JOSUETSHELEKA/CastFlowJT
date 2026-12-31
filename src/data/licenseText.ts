@@ -11,11 +11,11 @@ export interface LicenseSection {
 export const LICENSE_SECTIONS: LicenseSection[] = [
   {
     title: '1. Octroi de licence',
-    body: 'Sous réserve du respect du présent contrat, l’Éditeur accorde à l’utilisateur une licence non exclusive, non transférable et révocable permettant d’installer et d’utiliser CastFlowJT sur Windows, Android, iOS et Web à des fins personnelles, associatives, éducatives ou professionnelles de diffusion audio/vidéo en direct.',
+    body: 'Sous réserve du respect du présent contrat, l’Éditeur accorde à l’utilisateur une licence non exclusive, non transférable et révocable permettant d’installer et d’utiliser JT STUDIO 2026 sur Windows, Android, iOS et Web à des fins personnelles, associatives, éducatives ou professionnelles de diffusion audio/vidéo en direct.',
   },
   {
     title: '2. Propriété intellectuelle',
-    body: 'Le logiciel CastFlowJT, son interface, son code source, ses icônes et sa documentation restent la propriété exclusive de l’Éditeur. Aucun droit de propriété intellectuelle n’est transféré à l’utilisateur.',
+    body: 'Le logiciel JT STUDIO 2026, son interface, son code source, ses icônes et sa documentation restent la propriété exclusive de l’Éditeur. Aucun droit de propriété intellectuelle n’est transféré à l’utilisateur.',
   },
   {
     title: '3. Restrictions d’utilisation',
@@ -23,7 +23,7 @@ export const LICENSE_SECTIONS: LicenseSection[] = [
   },
   {
     title: '4. Responsabilité des contenus diffusés',
-    body: 'L’utilisateur est seul responsable des vidéos, musiques (MP3), images, diapositives PowerPoint, textes et flux diffusés ou enregistrés via CastFlowJT. Il garantit disposer des droits d’auteur, droits voisins et autorisations de droit à l’image nécessaires.',
+    body: 'L’utilisateur est seul responsable des vidéos, musiques (MP3), images, diapositives PowerPoint, textes et flux diffusés ou enregistrés via JT STUDIO 2026. Il garantit disposer des droits d’auteur, droits voisins et autorisations de droit à l’image nécessaires.',
   },
   {
     title: '5. Caméras mobiles & confidentialité',
@@ -35,7 +35,7 @@ export const LICENSE_SECTIONS: LicenseSection[] = [
   },
   {
     title: '7. Absence de garantie',
-    body: 'CastFlowJT est fourni « en l’état », sans garantie expresse ou implicite d’absence d’interruption ou de perte de données. L’Éditeur ne peut être tenu responsable des dommages indirects liés à l’usage du logiciel.',
+    body: 'JT STUDIO 2026 est fourni « en l’état », sans garantie expresse ou implicite d’absence d’interruption ou de perte de données. L’Éditeur ne peut être tenu responsable des dommages indirects liés à l’usage du logiciel.',
   },
   {
     title: '8. Résiliation',

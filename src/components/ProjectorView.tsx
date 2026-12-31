@@ -179,7 +179,7 @@ export const ProjectorView: React.FC<ProjectorViewProps> = ({
           </h1>
           <p className="max-w-sm text-sm text-[#94A3B8]">
             {status === 'stopped'
-              ? 'Lancez « Démarrer la projection » depuis le bouton Projecteur de CastFlowJT.'
+              ? 'Lancez « Démarrer la projection » depuis le bouton Projecteur de JT STUDIO 2026.'
               : `Affichage isolé · ${meta.label || 'Sortie vidéo'}`}
           </p>
         </div>

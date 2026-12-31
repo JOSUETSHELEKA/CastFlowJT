@@ -99,7 +99,7 @@ export const MultiviewWall: React.FC<MultiviewWallProps> = ({
           <div className="min-w-0">
             <h1 className="font-[Manrope] text-sm font-bold text-white truncate">
               {standalone
-                ? 'CastFlowJT — Écran de suivi des chaînes'
+                ? 'JT STUDIO 2026 — Écran de suivi des chaînes'
                 : `Suivi des chaînes (${channels.length})`}
             </h1>
           </div>

@@ -1,6 +1,6 @@
 {
-  "name": "CastFlowJT",
-  "description": "Studio de diffusion en direct multiplateforme compatible ordinateur, Android et iOS, avec capture d'écran et caméra, scènes personnalisables et filtres audio en temps réel.",
+  "name": "JT STUDIO 2026",
+  "description": "JT STUDIO 2026 : studio de diffusion en direct multiplateforme, radio 24h/24, programmation antenne 7 jours, Bible et cantiques hors ligne, duplex 10+ et visioconférence 100 participants.",
   "requestFramePermissions": ["camera", "microphone", "display-capture"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

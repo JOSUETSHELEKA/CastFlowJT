@@ -62,6 +62,11 @@ import {
   Undo2,
   Unlock,
   Users,
+  Calendar,
+  FileText,
+  Headphones,
+  Palette,
+  Video,
   Volume2,
   VolumeX,
   X,
@@ -92,9 +97,15 @@ import { ProjectorConfig, ProjectorModal } from './components/ProjectorModal';
 import { SettingsModal } from './components/SettingsModal';
 import { ShortcutsTransitionsModal } from './components/ShortcutsTransitionsModal';
 import { SourceModal } from './components/SourceModal';
+import { ConferenceModal } from './components/ConferenceModal';
+import { PreLiveMonitorModal } from './components/PreLiveMonitorModal';
+import { RadioModal } from './components/RadioModal';
+import { ScheduleModal } from './components/ScheduleModal';
 import { TemplatesModal } from './components/TemplatesModal';
 import { VideoStudioModal } from './components/VideoStudioModal';
 import { VirtualSetsModal } from './components/VirtualSetsModal';
+import { WorshipPresetsModal } from './components/WorshipPresetsModal';
+import { WorshipPreset } from './data/worshipPresets';
 import { ParsedBibleRef } from './data/bibleBooks';
 import { saveCustomBibleVersions } from './data/bibleVersions';
 import {
@@ -178,8 +189,11 @@ import {
   LiveChatPlatform,
   PerformanceLimits,
   PerformanceStats,
+  RadioTrack,
   Scene,
   SceneSource,
+  ScheduledBroadcastItem,
+  ScheduledDailyVerse,
   ScriptureOverlayState,
   SourceFitMode,
   SourceGroup,
@@ -192,6 +206,7 @@ import {
   TransitionEasing,
   TransitionPreset,
   TransitionType,
+  ViewerTickerState,
 } from './types/studio';
 import {
   formatMediaTime,
@@ -421,6 +436,16 @@ export default function App() {
   const [showProjector, setShowProjector] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showVideoStudio, setShowVideoStudio] = useState(false);
+  const [showWorshipPresets, setShowWorshipPresets] = useState(false);
+  const [activeWorshipPresetId, setActiveWorshipPresetId] = useState<string | undefined>(undefined);
+  const [showPreLiveMonitor, setShowPreLiveMonitor] = useState(false);
+  const [showSchedule, setShowSchedule] = useState(false);
+  const [scheduleInitialTab, setScheduleInitialTab] = useState<'program' | 'verses'>('program');
+  const [showRadio, setShowRadio] = useState(false);
+  const [showConference, setShowConference] = useState(false);
+  const [showQuickLyricsBar, setShowQuickLyricsBar] = useState(false);
+  const [quickLyricsDraft, setQuickLyricsDraft] = useState('');
+  const [quickLyricsIndex, setQuickLyricsIndex] = useState(0);
   const [videoStudioRecId, setVideoStudioRecId] = useState<string | null>(null);
   const [recentRecordings, setRecentRecordings] = useState<StudioRecordingItem[]>([]);
   const [liveChatInitialTab, setLiveChatInitialTab] = useState<'live' | 'whatsapp'>('live');
@@ -544,8 +569,58 @@ export default function App() {
     })
   );
   const [projectName, setProjectName] = useState(
-    () => localStorage.getItem('castflow-project-name') || 'Mon projet CastFlowJT'
+    () => localStorage.getItem('castflow-project-name') || 'Mon projet JT STUDIO 2026'
   );
+  // JT STUDIO 2026 — Schedule, Daily Verses, Viewer Ticker & 24/7 Web Radio
+  const [scheduleItems, setScheduleItems] = useState<ScheduledBroadcastItem[]>(() => {
+    try {
+      const raw = localStorage.getItem('jtstudio-schedule-items');
+      return raw ? (JSON.parse(raw) as ScheduledBroadcastItem[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [dailyVerses, setDailyVerses] = useState<ScheduledDailyVerse[]>(() => {
+    try {
+      const raw = localStorage.getItem('jtstudio-daily-verses');
+      return raw ? (JSON.parse(raw) as ScheduledDailyVerse[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [scheduleAutomationEnabled, setScheduleAutomationEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('jtstudio-schedule-auto') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const lastTriggeredScheduleRef = useRef<string>('');
+  const lastTriggeredVerseRef = useRef<string>('');
+  const [viewerTicker, setViewerTicker] = useState<ViewerTickerState>({
+    enabled: false,
+    items: [],
+    speed: 95,
+    bgColor: '#0F172A',
+    accentColor: '#3B82F6',
+    position: 'bottom',
+    label: 'EN DIRECT · COMMENTAIRES',
+  });
+  const [radioOnAir, setRadioOnAir] = useState(false);
+  const [radioListeners, setRadioListeners] = useState(0);
+  const [radioStationName, setRadioStationName] = useState(
+    () => localStorage.getItem('jtstudio-radio-name') || 'JT STUDIO 2026 Radio'
+  );
+  const [radioStationSlogan, setRadioStationSlogan] = useState(
+    () => localStorage.getItem('jtstudio-radio-slogan') || 'Louange, Parole & Direct 24h/24'
+  );
+  const [radioNowPlaying, setRadioNowPlaying] = useState('Programme en direct');
+  const [radioTracks, setRadioTracks] = useState<RadioTrack[]>([]);
+  const radioWsRef = useRef<WebSocket | null>(null);
+  const radioRecorderRef = useRef<MediaRecorder | null>(null);
+  const autoDjAudioRef = useRef<HTMLAudioElement | null>(null);
+  const autoDjCtxRef = useRef<AudioContext | null>(null);
+  const autoDjTrackIdxRef = useRef<number>(0);
   const [showLicense, setShowLicense] = useState(false);
   const [chatConnected, setChatConnected] = useState(false);
   const [chatMessages, setChatMessages] = useState<LiveChatMessage[]>([]);
@@ -1699,6 +1774,442 @@ export default function App() {
     setLiveScripture({ ...previewScripture });
     showToast(`En direct : ${previewScripture.title}`, 'success');
   }, [previewScripture, showToast]);
+
+  // JT STUDIO 2026 — Persistence for schedule & daily verses
+  const handleSaveScheduleItems = useCallback((items: ScheduledBroadcastItem[]) => {
+    setScheduleItems(items);
+    try {
+      localStorage.setItem('jtstudio-schedule-items', JSON.stringify(items));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleSaveDailyVerses = useCallback((items: ScheduledDailyVerse[]) => {
+    setDailyVerses(items);
+    try {
+      localStorage.setItem('jtstudio-daily-verses', JSON.stringify(items));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleToggleScheduleAutomation = useCallback(() => {
+    setScheduleAutomationEnabled((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('jtstudio-schedule-auto', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      showToast(
+        next ? 'Automatisation 24h/24 activée' : 'Automatisation 24h/24 désactivée',
+        next ? 'success' : 'info'
+      );
+      return next;
+    });
+  }, [showToast]);
+
+  const handleStageDailyVerse = useCallback(
+    (verse: ScheduledDailyVerse, goLive = false) => {
+      const overlay: ScriptureOverlayState = {
+        mode: 'bible',
+        title: verse.reference,
+        subtitle: verse.version || 'Verset du jour',
+        body: verse.text,
+        layout: verse.layout || 'worshipGradient',
+        fontFamily: 'Manrope',
+        fontSize: 42,
+        bgOpacity: 0.88,
+        accentColor: '#3B82F6',
+      };
+      setPreviewScripture(overlay);
+      if (goLive) {
+        setLiveScripture(overlay);
+        showToast(`Verset du jour en direct : ${verse.reference}`, 'success');
+      } else {
+        showToast(`Verset prêt en aperçu : ${verse.reference}`, 'info');
+      }
+    },
+    [showToast]
+  );
+
+  // Automatic 24/7 broadcast program & daily verse trigger
+  useEffect(() => {
+    if (!scheduleAutomationEnabled) return;
+    const timer = window.setInterval(() => {
+      const now = new Date();
+      const day = now.getDay();
+      const hh = String(now.getHours()).padStart(2, '0');
+      const mm = String(now.getMinutes()).padStart(2, '0');
+      const hhmm = `${hh}:${mm}`;
+      const dateStr = now.toISOString().slice(0, 10);
+
+      // 1) Programmed broadcast slots
+      const slot = scheduleItems.find(
+        (it) => it.enabled && it.dayOfWeek === day && it.startTime === hhmm
+      );
+      if (slot) {
+        const key = `${dateStr}-${day}-${hhmm}-${slot.id}`;
+        if (lastTriggeredScheduleRef.current !== key) {
+          lastTriggeredScheduleRef.current = key;
+          if (slot.sceneId) {
+            setPreviewSceneId(slot.sceneId);
+            showToast(`Programmation : « ${slot.title} » chargé en aperçu`, 'info');
+          }
+        }
+      }
+
+      // 2) Daily Bible verses with auto-display
+      const verse = dailyVerses.find(
+        (v) => v.autoDisplay && v.date === dateStr && v.time === hhmm
+      );
+      if (verse) {
+        const vKey = `${dateStr}-${hhmm}-${verse.id}`;
+        if (lastTriggeredVerseRef.current !== vKey) {
+          lastTriggeredVerseRef.current = vKey;
+          handleStageDailyVerse(verse, true);
+        }
+      }
+    }, 20000);
+    return () => window.clearInterval(timer);
+  }, [scheduleAutomationEnabled, scheduleItems, dailyVerses, handleStageDailyVerse, showToast]);
+
+  // JT STUDIO 2026 — 10 Church Audio & Video Presets
+  const handleApplyWorshipPreset = useCallback(
+    (preset: WorshipPreset) => {
+      setActiveWorshipPresetId(preset.id);
+      if (preset.audioFilters) {
+        setAudioChannels((prev) =>
+          prev.map((ch) => {
+            if (ch.id !== 'mic') return ch;
+            const mergedFilters = { ...ch.filters, ...preset.audioFilters };
+            audioEngineRef.current?.applyFilters('mic', mergedFilters);
+            return { ...ch, filters: mergedFilters };
+          })
+        );
+      }
+      if (preset.videoAdjust) {
+        const adj = preset.videoAdjust;
+        setScenes((prev) =>
+          prev.map((sc) =>
+            sc.id !== previewSceneId
+              ? sc
+              : {
+                  ...sc,
+                  sources: sc.sources.map((src) =>
+                    src.type === 'camera' || src.type === 'phoneCam' || src.type === 'guest'
+                      ? { ...src, ...adj }
+                      : src
+                  ),
+                }
+          )
+        );
+      }
+      showToast(`Préréglage appliqué : ${preset.name}`, 'success');
+    },
+    [previewSceneId, showToast]
+  );
+
+  // JT STUDIO 2026 — Viewer Comments Scrolling Ticker
+  const handleToggleTicker = useCallback(() => {
+    setViewerTicker((prev) => {
+      const next = !prev.enabled;
+      if (next && prev.items.length === 0 && chatMessages.length > 0) {
+        const recent = chatMessages.slice(-6).map((m) => ({
+          id: m.id,
+          author: m.author,
+          text: m.text,
+          platform: m.platform,
+        }));
+        showToast('Bande défilante activée avec les commentaires récents', 'success');
+        return { ...prev, enabled: true, items: recent };
+      }
+      showToast(next ? 'Bande défilante activée' : 'Bande défilante masquée', next ? 'success' : 'info');
+      return { ...prev, enabled: next };
+    });
+  }, [chatMessages, showToast]);
+
+  const handleToggleMessageInTicker = useCallback(
+    (msg: LiveChatMessage) => {
+      setViewerTicker((prev) => {
+        const exists = prev.items.some((it) => it.id === msg.id);
+        const items = exists
+          ? prev.items.filter((it) => it.id !== msg.id)
+          : [
+              ...prev.items,
+              { id: msg.id, author: msg.author, text: msg.text, platform: msg.platform },
+            ];
+        return {
+          ...prev,
+          enabled: exists ? prev.enabled : true,
+          items,
+        };
+      });
+    },
+    []
+  );
+
+  // JT STUDIO 2026 — 24/7 Web Radio broadcaster via /ws/radio
+  const handleStopRadio = useCallback(() => {
+    try {
+      radioRecorderRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    radioRecorderRef.current = null;
+    if (autoDjAudioRef.current) {
+      autoDjAudioRef.current.pause();
+      autoDjAudioRef.current.src = '';
+    }
+    try {
+      void autoDjCtxRef.current?.close();
+    } catch {
+      // ignore
+    }
+    autoDjCtxRef.current = null;
+    if (radioWsRef.current) {
+      try {
+        if (radioWsRef.current.readyState === WebSocket.OPEN) {
+          radioWsRef.current.send(JSON.stringify({ type: 'radio:stop' }));
+        }
+        radioWsRef.current.close();
+      } catch {
+        // ignore
+      }
+      radioWsRef.current = null;
+    }
+    setRadioOnAir(false);
+    showToast('Radio 24h/24 arrêtée', 'info');
+  }, [showToast]);
+
+  const handleStartRadio = useCallback(
+    (source: 'studio' | 'autodj') => {
+      handleStopRadio();
+      let stream: MediaStream | null = null;
+      if (source === 'studio') {
+        audioEngineRef.current?.resume();
+        stream = audioEngineRef.current?.getMasterAudioStream() ?? null;
+        if (!stream || stream.getAudioTracks().length === 0) {
+          showToast('Aucune piste audio active — activez un micro ou passez en mode Auto-DJ.', 'error');
+          return;
+        }
+      } else {
+        if (radioTracks.length === 0) {
+          showToast('Ajoutez au moins un fichier MP3/WAV dans la playlist Auto-DJ.', 'error');
+          return;
+        }
+        const audioEl = new Audio();
+        audioEl.crossOrigin = 'anonymous';
+        autoDjAudioRef.current = audioEl;
+        const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const ctx = new Ctx();
+        autoDjCtxRef.current = ctx;
+        const node = ctx.createMediaElementSource(audioEl);
+        const dest = ctx.createMediaStreamDestination();
+        node.connect(dest);
+        node.connect(ctx.destination);
+        const playIdx = (idx: number) => {
+          if (!radioTracks.length) return;
+          const safe = ((idx % radioTracks.length) + radioTracks.length) % radioTracks.length;
+          autoDjTrackIdxRef.current = safe;
+          const track = radioTracks[safe];
+          audioEl.src = track.url;
+          setRadioNowPlaying(track.title);
+          void audioEl.play().catch(() => {});
+          if (radioWsRef.current?.readyState === WebSocket.OPEN) {
+            radioWsRef.current.send(
+              JSON.stringify({
+                type: 'radio:meta',
+                title: radioStationName,
+                slogan: radioStationSlogan,
+                nowPlaying: track.title,
+                live: true,
+              })
+            );
+          }
+        };
+        audioEl.onended = () => playIdx(autoDjTrackIdxRef.current + 1);
+        playIdx(0);
+        stream = dest.stream;
+      }
+
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws/radio`);
+      ws.binaryType = 'arraybuffer';
+      radioWsRef.current = ws;
+
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            type: 'radio:host',
+            roomId: duplexRoomId,
+            title: radioStationName,
+            slogan: radioStationSlogan,
+            nowPlaying: radioNowPlaying,
+          })
+        );
+        const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : 'audio/webm';
+        try {
+          const rec = new MediaRecorder(stream!, { mimeType: mime, audioBitsPerSecond: 128000 });
+          radioRecorderRef.current = rec;
+          rec.ondataavailable = (ev) => {
+            if (ev.data.size > 0 && ws.readyState === WebSocket.OPEN) {
+              void ev.data.arrayBuffer().then((buf) => {
+                if (ws.readyState === WebSocket.OPEN) ws.send(buf);
+              });
+            }
+          };
+          rec.start(1000);
+          setRadioOnAir(true);
+          showToast(
+            source === 'autodj'
+              ? 'Radio Auto-DJ 24h/24 en ligne !'
+              : 'Radio 24h/24 en direct depuis le studio !',
+            'success'
+          );
+        } catch {
+          showToast('Encodeur audio indisponible sur ce navigateur.', 'error');
+          handleStopRadio();
+        }
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data !== 'string') return;
+        try {
+          const msg = JSON.parse(ev.data) as { type?: string; listeners?: number };
+          if (msg.type === 'radio:listeners' && typeof msg.listeners === 'number') {
+            setRadioListeners(msg.listeners);
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      ws.onerror = () => {
+        showToast('Connexion au serveur radio impossible.', 'error');
+        setRadioOnAir(false);
+      };
+    },
+    [duplexRoomId, handleStopRadio, radioNowPlaying, radioStationName, radioStationSlogan, radioTracks, showToast]
+  );
+
+  const handleAddRadioTracks = useCallback((files: FileList) => {
+    const added: RadioTrack[] = Array.from(files).map((file, i) => ({
+      id: `rt-${Date.now()}-${i}`,
+      title: file.name.replace(/\.[^/.]+$/, ''),
+      artist: 'JT STUDIO 2026',
+      url: URL.createObjectURL(file),
+    }));
+    setRadioTracks((prev) => [...prev, ...added]);
+    if (added[0]) setRadioNowPlaying(added[0].title);
+  }, []);
+
+  const handleRemoveRadioTrack = useCallback((id: string) => {
+    setRadioTracks((prev) => {
+      const target = prev.find((t) => t.id === id);
+      if (target) URL.revokeObjectURL(target.url);
+      return prev.filter((t) => t.id !== id);
+    });
+  }, []);
+
+  const handleUpdateRadioStation = useCallback(
+    (patch: { stationName?: string; stationSlogan?: string; nowPlaying?: string }) => {
+      if (patch.stationName !== undefined) {
+        setRadioStationName(patch.stationName);
+        try {
+          localStorage.setItem('jtstudio-radio-name', patch.stationName);
+        } catch {
+          // ignore
+        }
+      }
+      if (patch.stationSlogan !== undefined) {
+        setRadioStationSlogan(patch.stationSlogan);
+        try {
+          localStorage.setItem('jtstudio-radio-slogan', patch.stationSlogan);
+        } catch {
+          // ignore
+        }
+      }
+      if (patch.nowPlaying !== undefined) setRadioNowPlaying(patch.nowPlaying);
+      if (radioWsRef.current?.readyState === WebSocket.OPEN) {
+        radioWsRef.current.send(
+          JSON.stringify({
+            type: 'radio:meta',
+            title: patch.stationName ?? radioStationName,
+            slogan: patch.stationSlogan ?? radioStationSlogan,
+            nowPlaying: patch.nowPlaying ?? radioNowPlaying,
+            live: radioOnAir,
+          })
+        );
+      }
+    },
+    [radioNowPlaying, radioOnAir, radioStationName, radioStationSlogan]
+  );
+
+  // Cleanup radio on unmount
+  useEffect(() => {
+    return () => {
+      try {
+        radioRecorderRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      radioWsRef.current?.close();
+      try {
+        void autoDjCtxRef.current?.close();
+      } catch {
+        // ignore
+      }
+    };
+  }, []);
+
+  // JT STUDIO 2026 — Quick Direct Lyrics Bar (bottom of screen)
+  const quickLyricsLines = quickLyricsDraft
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const handleProjectQuickLyrics = useCallback(
+    (toLive: boolean, forcedIndex?: number) => {
+      if (quickLyricsLines.length === 0) {
+        showToast('Saisissez au moins une ligne de paroles.', 'info');
+        return;
+      }
+      const idx = Math.max(
+        0,
+        Math.min(quickLyricsLines.length - 1, forcedIndex ?? quickLyricsIndex)
+      );
+      setQuickLyricsIndex(idx);
+      const overlay: ScriptureOverlayState = {
+        mode: 'hymn',
+        title: 'Paroles en direct',
+        subtitle: `Ligne ${idx + 1}/${quickLyricsLines.length}`,
+        body: quickLyricsLines[idx],
+        layout: 'bottomBar',
+        fontFamily: 'Manrope',
+        fontSize: 40,
+        bgOpacity: 0.88,
+        accentColor: '#3B82F6',
+        items: quickLyricsLines.map((line, i) => ({
+          label: `Ligne ${i + 1}`,
+          subtitle: `Ligne ${i + 1}/${quickLyricsLines.length}`,
+          body: line,
+        })),
+        activeIndex: idx,
+      };
+      setPreviewScripture(overlay);
+      if (toLive) {
+        setLiveScripture(overlay);
+        showToast(`Paroles en direct (${idx + 1}/${quickLyricsLines.length})`, 'success');
+      } else {
+        showToast(`Paroles en aperçu (${idx + 1}/${quickLyricsLines.length})`, 'info');
+      }
+    },
+    [quickLyricsIndex, quickLyricsLines, showToast]
+  );
 
   const handleChangeScriptureChapter = useCallback(
     async (delta: number) => {
@@ -5468,6 +5979,11 @@ export default function App() {
         showProjector ||
         showShortcuts ||
         showVideoStudio ||
+        showWorshipPresets ||
+        showPreLiveMonitor ||
+        showSchedule ||
+        showRadio ||
+        showConference ||
         showLicense ||
         !!contextMenu ||
         !!localFullscreenTarget ||
@@ -7438,6 +7954,40 @@ export default function App() {
           action: () => setShowVideoStudio(true),
         },
         {
+          label: '10 Préréglages Culte (Son/Vidéo)',
+          action: () => setShowWorshipPresets(true),
+        },
+        {
+          label: 'Retour Vidéo & Audio (Test)',
+          action: () => setShowPreLiveMonitor(true),
+        },
+        {
+          label: `Programmation 24h/24 (7 jours)${scheduleAutomationEnabled ? ' · AUTO' : ''}`,
+          action: () => {
+            setScheduleInitialTab('program');
+            setShowSchedule(true);
+          },
+        },
+        {
+          label: 'Versets bibliques du jour',
+          action: () => {
+            setScheduleInitialTab('verses');
+            setShowSchedule(true);
+          },
+        },
+        {
+          label: `Radio 24h/24${radioOnAir ? ' (EN ONDE)' : ''}`,
+          action: () => setShowRadio(true),
+        },
+        {
+          label: 'Visioconférence (jusqu’à 100)',
+          action: () => setShowConference(true),
+        },
+        {
+          label: 'Paroles rapides en bas',
+          action: () => setShowQuickLyricsBar((v) => !v),
+        },
+        {
           label: 'Capture de jeu (60 fps)',
           action: () =>
             setSourceModalState({ mode: 'create', defaultType: 'gameCapture' }),
@@ -7552,6 +8102,7 @@ export default function App() {
         previewActivatedAtRef={previewActivatedAtRef}
         liveScripture={liveScripture}
         previewScripture={previewScripture}
+        viewerTicker={viewerTicker}
         hymns={hymns}
         onSelectScriptureIndex={handleSelectScriptureIndex}
         onChangeScriptureChapter={(delta) =>
@@ -7716,7 +8267,7 @@ export default function App() {
           href="/"
           className="font-[Manrope] text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0"
         >
-          CastFlowJT
+          JT STUDIO 2026
         </a>
 
         <nav className="hidden lg:flex items-center gap-4 xl:gap-5 text-xs font-medium text-[#94A3B8] min-w-0">
@@ -8021,6 +8572,146 @@ export default function App() {
         renderMainViewport()
       )}
 
+      {/* BOTTOM SCREEN THUMBNAIL STRIP — Click any screen to send straight to Aperçu */}
+      <div className="flex shrink-0 items-center gap-2 overflow-x-auto border-t border-[#232830] bg-[#0F1216] px-2.5 py-1.5 sm:px-4">
+        <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-[#64748B] hidden sm:inline">
+          Écrans
+        </span>
+        <div className="flex flex-1 items-center gap-1.5 overflow-x-auto">
+          {scenes.map((sc) => {
+            const isPrev = sc.id === previewSceneId;
+            const isProg = sc.id === programScene.id;
+            const bgSrc = sc.sources.find(
+              (s) => s.visible && (s.type === 'image' || s.type === 'video' || s.type === 'color')
+            );
+            return (
+              <button
+                key={sc.id}
+                type="button"
+                onClick={() => handleSelectScene(sc.id)}
+                className={`group relative flex h-11 w-24 shrink-0 flex-col justify-end overflow-hidden rounded-md border text-left transition-all ${
+                  isProg
+                    ? 'border-[#E53935] ring-1 ring-[#E53935]/60'
+                    : isPrev
+                      ? 'border-[#3B82F6] ring-1 ring-[#3B82F6]/60'
+                      : 'border-[#262B34] hover:border-[#60A5FA]/70'
+                }`}
+                style={{
+                  background: bgSrc?.imageUrl
+                    ? `url(${bgSrc.imageUrl}) center/cover no-repeat`
+                    : bgSrc?.color || 'linear-gradient(135deg,#1E293B,#0F172A)',
+                }}
+                title={`Envoyer « ${sc.name} » en aperçu`}
+              >
+                <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/25 to-transparent" />
+                {(isProg || isPrev) && (
+                  <span
+                    className={`absolute left-1 top-1 rounded px-1 py-0.5 text-[8px] font-bold leading-none text-white ${
+                      isProg ? 'bg-[#E53935]' : 'bg-[#3B82F6]'
+                    }`}
+                  >
+                    {isProg ? 'DIRECT' : 'APERÇU'}
+                  </span>
+                )}
+                <span className="relative z-10 truncate px-1.5 pb-1 text-[10px] font-semibold text-white">
+                  {sc.name}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowQuickLyricsBar((v) => !v)}
+          className={`flex h-9 shrink-0 items-center gap-1 rounded-md border px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+            showQuickLyricsBar
+              ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-[#93C5FD]'
+              : 'border-[#262B34] bg-[#181C22] text-[#CBD5E1] hover:text-white'
+          }`}
+          title="Saisir directement les paroles en bas de l’écran"
+        >
+          <FileText className="h-3.5 w-3.5" />
+          <span className="hidden sm:inline">Paroles</span>
+        </button>
+      </div>
+
+      {/* QUICK DIRECT LYRICS BAR — Type/paste lyrics and project straight to bottom of screen */}
+      {showQuickLyricsBar && (
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-[#232830] bg-[#131720] px-3 py-2 sm:px-4">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#93C5FD] shrink-0">
+            <Music className="h-3.5 w-3.5" />
+            <span>Paroles directes</span>
+          </div>
+          <textarea
+            value={quickLyricsDraft}
+            onChange={(e) => {
+              setQuickLyricsDraft(e.target.value);
+              setQuickLyricsIndex(0);
+            }}
+            rows={1}
+            placeholder="Collez ou saisissez vos paroles (une ligne = un affichage en bas)…"
+            className="min-w-[200px] flex-1 resize-y rounded-md border border-[#2C333F] bg-[#0D0F12] px-2.5 py-1.5 text-xs text-white placeholder:text-[#64748B] outline-none focus:border-[#3B82F6]"
+          />
+          {quickLyricsLines.length > 0 && (
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleProjectQuickLyrics(true, quickLyricsIndex - 1)}
+                disabled={quickLyricsIndex <= 0}
+                className="flex h-8 w-8 items-center justify-center rounded border border-[#2C333F] bg-[#181C22] text-white disabled:opacity-40 hover:bg-[#232830]"
+                aria-label="Ligne précédente"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <span className="min-w-[44px] text-center font-mono text-[11px] text-[#CBD5E1]">
+                {quickLyricsIndex + 1}/{quickLyricsLines.length}
+              </span>
+              <button
+                type="button"
+                onClick={() => handleProjectQuickLyrics(true, quickLyricsIndex + 1)}
+                disabled={quickLyricsIndex >= quickLyricsLines.length - 1}
+                className="flex h-8 w-8 items-center justify-center rounded border border-[#2C333F] bg-[#181C22] text-white disabled:opacity-40 hover:bg-[#232830]"
+                aria-label="Ligne suivante"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => handleProjectQuickLyrics(false)}
+            className="h-8 rounded-md border border-[#3B82F6]/60 bg-[#3B82F6]/15 px-3 text-[11px] font-semibold text-[#93C5FD] hover:bg-[#3B82F6]/25 whitespace-nowrap"
+          >
+            Aperçu bas
+          </button>
+          <button
+            type="button"
+            onClick={() => handleProjectQuickLyrics(true)}
+            className="h-8 rounded-md bg-[#E53935] px-3 text-[11px] font-semibold text-white hover:bg-[#DC2626] whitespace-nowrap"
+          >
+            Projeter Direct
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setLiveScripture(null);
+              setPreviewScripture(null);
+            }}
+            className="h-8 rounded-md border border-[#2C333F] bg-[#1A1E24] px-2.5 text-[11px] text-[#94A3B8] hover:text-white whitespace-nowrap"
+          >
+            Masquer
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowQuickLyricsBar(false)}
+            className="flex h-8 w-8 items-center justify-center rounded-md text-[#94A3B8] hover:bg-[#232830] hover:text-white"
+            aria-label="Fermer les paroles directes"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
       {/* DEDICATED 4-BUTTON BROADCAST DECK (toggleable via Disposition) */}
       {layoutConfig.showBroadcastDeck && (
       <div className="grid shrink-0 grid-cols-4 gap-1.5 border-t border-[#232830] bg-[#13161B] px-2.5 py-2 sm:px-4 lg:flex lg:items-center lg:justify-center lg:gap-2.5">
@@ -8198,6 +8889,67 @@ export default function App() {
           >
             <BookOpen className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Bible</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowWorshipPresets(true)}
+            className="flex min-h-[36px] lg:min-h-[28px] items-center gap-1.5 rounded-md border border-[#262B34] bg-[#181C22] px-2.5 text-xs font-medium text-amber-300 hover:border-amber-400/60 hover:text-white whitespace-nowrap shrink-0"
+            title="10 préréglages audio et vidéo pour les cultes"
+          >
+            <Palette className="h-3.5 w-3.5" />
+            <span className="hidden xl:inline">Préréglages</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowPreLiveMonitor(true)}
+            className="flex min-h-[36px] lg:min-h-[28px] items-center gap-1.5 rounded-md border border-[#262B34] bg-[#181C22] px-2.5 text-xs font-medium text-[#CBD5E1] hover:border-[#3B82F6]/60 hover:text-white whitespace-nowrap shrink-0"
+            title="Auditionner l’image et le son avant le direct ou l’enregistrement"
+          >
+            <Headphones className="h-3.5 w-3.5 text-[#60A5FA]" />
+            <span className="hidden xl:inline">Retour Test</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setScheduleInitialTab('program');
+              setShowSchedule(true);
+            }}
+            className={`flex min-h-[36px] lg:min-h-[28px] items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+              scheduleAutomationEnabled
+                ? 'border-[#22C55E]/60 bg-[#16A34A]/20 text-[#86EFAC]'
+                : 'border-[#262B34] bg-[#181C22] text-[#CBD5E1] hover:text-white'
+            }`}
+            title="Programmation 24h/24 sur 7 jours et versets bibliques du jour"
+          >
+            <Calendar className="h-3.5 w-3.5" />
+            <span className="hidden xl:inline">Prog. 24/7</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowRadio(true)}
+            className={`flex min-h-[36px] lg:min-h-[28px] items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium whitespace-nowrap shrink-0 ${
+              radioOnAir
+                ? 'border-[#EC4899]/70 bg-[#EC4899]/20 text-[#F9A8D4]'
+                : 'border-[#262B34] bg-[#181C22] text-[#CBD5E1] hover:text-white'
+            }`}
+            title="Radio web en ligne 24h/24"
+          >
+            <Radio className={`h-3.5 w-3.5 ${radioOnAir ? 'animate-pulse text-[#EC4899]' : ''}`} />
+            <span className="hidden xl:inline">{radioOnAir ? 'Radio ON' : 'Radio'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowConference(true)}
+            className="flex min-h-[36px] lg:min-h-[28px] items-center gap-1.5 rounded-md border border-[#262B34] bg-[#181C22] px-2.5 text-xs font-medium text-[#CBD5E1] hover:border-[#3B82F6]/60 hover:text-white whitespace-nowrap shrink-0"
+            title="Visioconférence jusqu’à 100 personnes avec projection d’écran"
+          >
+            <Video className="h-3.5 w-3.5 text-[#818CF8]" />
+            <span className="hidden xl:inline">Visio 100</span>
           </button>
 
           <button
@@ -8669,6 +9421,10 @@ export default function App() {
           onMarkAllRead={() =>
             setChatMessages((prev) => prev.map((m) => ({ ...m, read: true })))
           }
+          tickerEnabled={viewerTicker.enabled}
+          tickerItemIds={new Set(viewerTicker.items.map((it) => it.id))}
+          onToggleTicker={handleToggleTicker}
+          onToggleMessageInTicker={handleToggleMessageInTicker}
           onClose={() => setShowLiveChat(false)}
         />
       )}
@@ -8699,7 +9455,7 @@ export default function App() {
       {showLicense && (
         <LicenseModal
           onAccepted={() =>
-            showToast('Licence d’utilisation CastFlowJT acceptée', 'success')
+            showToast('Licence d’utilisation JT STUDIO 2026 acceptée', 'success')
           }
           onClose={() => setShowLicense(false)}
         />
@@ -8851,6 +9607,77 @@ export default function App() {
           onCreateVirtualScene={handleCreateVirtualScene}
           onApplyBackgroundToPreview={handleApplyBackgroundToPreview}
           onClose={() => setShowVirtualSets(false)}
+        />
+      )}
+
+      {showWorshipPresets && (
+        <WorshipPresetsModal
+          activePresetId={activeWorshipPresetId}
+          onApplyPreset={handleApplyWorshipPreset}
+          onClose={() => setShowWorshipPresets(false)}
+        />
+      )}
+
+      {showPreLiveMonitor && (
+        <PreLiveMonitorModal
+          programCanvasRef={programCanvasRef}
+          audioEngine={audioEngineRef.current!}
+          cameraActive={cameraActive}
+          micActive={micActive}
+          isOnline={typeof navigator !== 'undefined' ? navigator.onLine : true}
+          onStartLive={() => {
+            setShowPreLiveMonitor(false);
+            handleStartAllDestinations();
+          }}
+          onStartRecord={() => {
+            setShowPreLiveMonitor(false);
+            if (!isRecording) handleToggleRecording();
+          }}
+          onClose={() => setShowPreLiveMonitor(false)}
+        />
+      )}
+
+      {showSchedule && (
+        <ScheduleModal
+          scenes={scenes}
+          scheduleItems={scheduleItems}
+          onSaveSchedule={handleSaveScheduleItems}
+          dailyVerses={dailyVerses}
+          onSaveDailyVerses={handleSaveDailyVerses}
+          automationEnabled={scheduleAutomationEnabled}
+          onToggleAutomation={handleToggleScheduleAutomation}
+          onStageDailyVerse={handleStageDailyVerse}
+          onTriggerScene={(sceneId) => {
+            handleSelectScene(sceneId);
+            setShowSchedule(false);
+          }}
+          initialTab={scheduleInitialTab}
+          onClose={() => setShowSchedule(false)}
+        />
+      )}
+
+      {showRadio && (
+        <RadioModal
+          roomId={duplexRoomId}
+          isOnAir={radioOnAir}
+          listenerCount={radioListeners}
+          stationName={radioStationName}
+          stationSlogan={radioStationSlogan}
+          nowPlaying={radioNowPlaying}
+          tracks={radioTracks}
+          onUpdateStation={handleUpdateRadioStation}
+          onAddTracks={handleAddRadioTracks}
+          onRemoveTrack={handleRemoveRadioTrack}
+          onStartRadio={handleStartRadio}
+          onStopRadio={handleStopRadio}
+          onClose={() => setShowRadio(false)}
+        />
+      )}
+
+      {showConference && (
+        <ConferenceModal
+          roomId={duplexRoomId}
+          onClose={() => setShowConference(false)}
         />
       )}
 

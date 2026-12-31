@@ -280,10 +280,10 @@ export const CameraHubModal: React.FC<CameraHubModalProps> = ({
             <Smartphone className="h-4 w-4 text-[#22C55E]" />
             <div>
               <h2 className="font-[Manrope] text-base font-semibold text-white">
-                Caméras mobiles sans fil ({cameras.length})
+                Caméras mobiles &amp; flux PC / HDMI ({cameras.length})
               </h2>
               <p className="text-[11px] text-[#94A3B8]">
-                Batterie en direct · Zoom à distance depuis la régie · Intercom privé hors antenne.
+                Téléphones sans fil, autre ordinateur ou carte de capture HDMI · Zoom distant · Intercom régie.
               </p>
             </div>
           </div>

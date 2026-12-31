@@ -470,7 +470,7 @@ export const DuplexGuestView: React.FC<DuplexGuestViewProps> = ({
       {/* Compact top bar */}
       <header className="pt-safe flex h-12 shrink-0 items-center justify-between border-b border-[#232830] bg-[#13161B] px-4">
         <span className="font-[Manrope] text-base font-bold text-white">
-          CastFlowJT
+          JT STUDIO 2026
         </span>
 
         {phase === 'connected' ? (

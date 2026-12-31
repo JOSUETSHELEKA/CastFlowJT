@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import {
   ANIMATION_OPTIONS,
+  TEMPLATE_CATEGORIES,
   TEXT_TEMPLATES,
   TextTemplate,
   buildSourceFromTemplate,
@@ -20,7 +21,7 @@ interface TemplatesModalProps {
   onClose: () => void;
 }
 
-const CATEGORIES = ['Tous', 'Bandeau', 'Titre', 'Alerte', 'Défilant'] as const;
+const CATEGORIES = TEMPLATE_CATEGORIES;
 
 function getFontFamilyCss(family: string): string {
   if (family === 'JetBrains Mono') return '"JetBrains Mono", monospace';
@@ -152,6 +153,7 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
   const [search, setSearch] = useState('');
   const [animatePreviews, setAnimatePreviews] = useState(true);
   const [zoomTemplate, setZoomTemplate] = useState<TextTemplate | null>(null);
+  const [visibleCount, setVisibleCount] = useState(36);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -165,6 +167,11 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
       );
     });
   }, [category, search]);
+
+  const displayed = useMemo(
+    () => filtered.slice(0, visibleCount),
+    [filtered, visibleCount]
+  );
 
   const handleUse = (tpl: TextTemplate, editAfter: boolean) => {
     onInsert(buildSourceFromTemplate(tpl), editAfter);
@@ -192,12 +199,12 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
               <h2 className="font-[Manrope] text-base sm:text-lg font-semibold text-white truncate">
                 {zoomTemplate
                   ? `Aperçu en grand — ${zoomTemplate.name}`
-                  : 'Modèles de textes et bandeaux animés'}
+                  : `Modèles de titres & intros (${filtered.length} / ${TEXT_TEMPLATES.length})`}
               </h2>
               <p className="text-xs text-[#94A3B8] truncate">
                 {zoomTemplate
                   ? zoomTemplate.description
-                  : 'Visualisez chaque modèle en grand format 16:9 avant de l’ajouter à votre scène'}
+                  : 'Plus de 250 modèles modifiables en format 16:9 — cliquez pour prévisualiser ou ajouter'}
               </p>
             </div>
           </div>
@@ -267,7 +274,10 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
                   <button
                     key={cat}
                     type="button"
-                    onClick={() => setCategory(cat)}
+                    onClick={() => {
+                      setCategory(cat);
+                      setVisibleCount(36);
+                    }}
                     className={`min-h-[34px] rounded-md px-3.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       category === cat
                         ? 'bg-[#3B82F6] text-white'
@@ -285,7 +295,10 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
                   <input
                     type="text"
                     value={search}
-                    onChange={(e) => setSearch(e.target.value)}
+                    onChange={(e) => {
+                      setSearch(e.target.value);
+                      setVisibleCount(36);
+                    }}
                     placeholder="Rechercher un modèle..."
                     className="h-9 w-full rounded-md border border-[#2C333F] bg-[#0D0F12] pl-8 pr-3 text-xs text-white placeholder:text-[#64748B] outline-none focus:border-[#3B82F6]"
                   />
@@ -307,7 +320,7 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
 
             {/* Spacious 16:9 visual gallery */}
             <div className="grid flex-1 grid-cols-1 gap-4 overflow-y-auto p-5 md:grid-cols-2 xl:grid-cols-3">
-              {filtered.map((tpl) => {
+              {displayed.map((tpl) => {
                 const animLabel =
                   ANIMATION_OPTIONS.find((a) => a.id === tpl.defaults.animation)
                     ?.label || 'Statique';
@@ -372,6 +385,18 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
                   </div>
                 );
               })}
+
+              {displayed.length < filtered.length && (
+                <div className="col-span-full flex justify-center pt-2 pb-4">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleCount((n) => n + 36)}
+                    className="rounded-lg border border-[#3B82F6]/50 bg-[#181C22] px-6 py-2.5 text-xs font-semibold text-[#93C5FD] hover:bg-[#3B82F6] hover:text-white transition-colors"
+                  >
+                    Charger plus ({filtered.length - displayed.length} modèles restants)
+                  </button>
+                </div>
+              )}
 
               {filtered.length === 0 && (
                 <div className="col-span-full flex flex-col items-center justify-center py-16 text-sm text-[#94A3B8]">

@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
+import { ConferenceRoomView } from './components/ConferenceRoomView.tsx';
 import { DuplexGuestView } from './components/DuplexGuestView.tsx';
 import { MultiviewWall } from './components/MultiviewWall.tsx';
 import { PhoneCameraView } from './components/PhoneCameraView.tsx';
 import { ProjectorView } from './components/ProjectorView.tsx';
 import { PublicChatView } from './components/PublicChatView.tsx';
+import { PublicRadioView } from './components/PublicRadioView.tsx';
 import { FollowedChannel } from './types/studio.ts';
 import './index.css';
 
@@ -116,21 +118,59 @@ function Root() {
   const [chatRoomId, setChatRoomId] = useState<string | null>(() =>
     readRoomParam('chat')
   );
+  const [radioRoomId, setRadioRoomId] = useState<string | null>(() =>
+    readRoomParam('radio')
+  );
+  const [confRoomId, setConfRoomId] = useState<string | null>(() =>
+    readRoomParam('conf')
+  );
   const [isMultiview] = useState<boolean>(() => {
     return new URLSearchParams(window.location.search).get('multiview') === '1';
   });
 
   useEffect(() => {
     if (camRoomId) {
-      document.title = 'CastFlowJT Cam — Caméra mobile';
+      document.title = 'JT STUDIO 2026 Cam — Caméra mobile / PC';
     } else if (guestRoomId) {
-      document.title = 'CastFlowJT Duplex — Invité';
+      document.title = 'JT STUDIO 2026 Duplex — Invité';
     } else if (projectorRoomId) {
-      document.title = 'CastFlowJT Projecteur — Écran externe';
+      document.title = 'JT STUDIO 2026 Projecteur — Écran externe';
     } else if (chatRoomId) {
-      document.title = 'CastFlowJT Chat en direct';
+      document.title = 'JT STUDIO 2026 — Chat en direct';
+    } else if (radioRoomId) {
+      document.title = 'JT STUDIO 2026 — Radio 24h/24';
+    } else if (confRoomId) {
+      document.title = 'JT STUDIO 2026 — Visioconférence (100 places)';
     }
-  }, [camRoomId, guestRoomId, projectorRoomId, chatRoomId]);
+  }, [camRoomId, guestRoomId, projectorRoomId, chatRoomId, radioRoomId, confRoomId]);
+
+  if (radioRoomId) {
+    return (
+      <PublicRadioView
+        roomId={radioRoomId}
+        onExit={() => {
+          const url = new URL(window.location.href);
+          url.searchParams.delete('radio');
+          window.history.replaceState({}, '', url.toString());
+          setRadioRoomId(null);
+        }}
+      />
+    );
+  }
+
+  if (confRoomId) {
+    return (
+      <ConferenceRoomView
+        roomId={confRoomId}
+        onExit={() => {
+          const url = new URL(window.location.href);
+          url.searchParams.delete('conf');
+          window.history.replaceState({}, '', url.toString());
+          setConfRoomId(null);
+        }}
+      />
+    );
+  }
 
   if (chatRoomId) {
     return (
@@ -147,17 +187,14 @@ function Root() {
   }
 
   if (camRoomId) {
-    // Strictly isolated phone camera view: NEVER fall back to the full studio <App />
     return <PhoneCameraView roomId={camRoomId} />;
   }
 
   if (guestRoomId) {
-    // Strictly isolated duplex guest view: NEVER fall back to the full studio <App />
     return <DuplexGuestView roomId={guestRoomId} />;
   }
 
   if (projectorRoomId) {
-    // Strictly isolated projector view: NEVER fall back to the full studio <App />
     return <ProjectorView roomId={projectorRoomId} viewTarget={projectorView} />;
   }
 

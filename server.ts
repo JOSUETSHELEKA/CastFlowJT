@@ -1108,9 +1108,12 @@ async function startServer() {
     'youtube',
     'facebook',
     'tiktok',
+    'instagram',
+    'whatsapp',
     'twitch',
     'kick',
     'x',
+    'radio',
     'manual',
   ]);
   const chatWss = new WebSocketServer({
@@ -2001,6 +2004,338 @@ async function startServer() {
     ws.on('error', onDisconnect);
   });
 
+  // === 24/7 Web Radio WebSocket Relay (/ws/radio) ===
+  interface RadioRoomState {
+    hostWs: WebSocket | null;
+    listeners: Set<WebSocket>;
+    onAir: boolean;
+    stationName: string;
+    stationSlogan: string;
+    nowPlaying: string;
+    initChunk: Buffer | null;
+  }
+  const radioRooms = new Map<string, RadioRoomState>();
+  const radioWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 256 * 1024,
+  });
+
+  const broadcastRadioMeta = (room: RadioRoomState) => {
+    const payload = JSON.stringify({
+      type: 'radio:meta',
+      onAir: room.onAir,
+      stationName: room.stationName,
+      stationSlogan: room.stationSlogan,
+      nowPlaying: room.nowPlaying,
+      listeners: room.listeners.size,
+    });
+    if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+      room.hostWs.send(payload);
+    }
+    room.listeners.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) client.send(payload);
+    });
+  };
+
+  radioWss.on('connection', (rawWs: WebSocket) => {
+    const ws = rawWs as TaggedSocket;
+    ws.isAlive = true;
+    let role: 'host' | 'listener' | null = null;
+    let roomId: string | null = null;
+
+    ws.on('pong', () => {
+      ws.isAlive = true;
+    });
+
+    ws.on('message', (data, isBinary) => {
+      ws.isAlive = true;
+      if (isBinary) {
+        if (role !== 'host' || !roomId) return;
+        const room = radioRooms.get(roomId);
+        if (!room || !room.onAir) return;
+        const buf = Buffer.isBuffer(data)
+          ? data
+          : Array.isArray(data)
+            ? Buffer.concat(data)
+            : Buffer.from(data as ArrayBuffer);
+        if (!room.initChunk) room.initChunk = buf;
+        room.listeners.forEach((listener) => {
+          if (listener.readyState === WebSocket.OPEN && listener.bufferedAmount < 512 * 1024) {
+            listener.send(buf, { binary: true });
+          }
+        });
+        return;
+      }
+
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(data.toString()) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const rid = typeof msg.roomId === 'string' && ROOM_ID_RE.test(msg.roomId) ? msg.roomId : null;
+
+      if (msg.type === 'radio:host-start' && rid) {
+        role = 'host';
+        roomId = rid;
+        let room = radioRooms.get(rid);
+        if (!room) {
+          room = {
+            hostWs: ws,
+            listeners: new Set(),
+            onAir: true,
+            stationName: sanitizeText(msg.stationName, 80) || 'JT STUDIO 2026 Radio',
+            stationSlogan: sanitizeText(msg.stationSlogan, 120) || '24h/24 en direct',
+            nowPlaying: sanitizeText(msg.nowPlaying, 120) || 'En direct',
+            initChunk: null,
+          };
+          radioRooms.set(rid, room);
+        } else {
+          room.hostWs = ws;
+          room.onAir = true;
+          room.initChunk = null;
+          if (msg.stationName) room.stationName = sanitizeText(msg.stationName, 80);
+          if (msg.stationSlogan) room.stationSlogan = sanitizeText(msg.stationSlogan, 120);
+          if (msg.nowPlaying) room.nowPlaying = sanitizeText(msg.nowPlaying, 120);
+        }
+        broadcastRadioMeta(room);
+      } else if (msg.type === 'radio:host-meta' && roomId) {
+        const room = radioRooms.get(roomId);
+        if (!room) return;
+        if (msg.stationName) room.stationName = sanitizeText(msg.stationName, 80);
+        if (msg.stationSlogan) room.stationSlogan = sanitizeText(msg.stationSlogan, 120);
+        if (msg.nowPlaying) room.nowPlaying = sanitizeText(msg.nowPlaying, 120);
+        broadcastRadioMeta(room);
+      } else if (msg.type === 'radio:host-stop' && roomId) {
+        const room = radioRooms.get(roomId);
+        if (!room) return;
+        room.onAir = false;
+        room.initChunk = null;
+        broadcastRadioMeta(room);
+      } else if (msg.type === 'radio:listen' && rid) {
+        role = 'listener';
+        roomId = rid;
+        let room = radioRooms.get(rid);
+        if (!room) {
+          room = {
+            hostWs: null,
+            listeners: new Set(),
+            onAir: false,
+            stationName: 'JT STUDIO 2026 Radio',
+            stationSlogan: '24h/24 en direct',
+            nowPlaying: 'En attente du flux...',
+            initChunk: null,
+          };
+          radioRooms.set(rid, room);
+        }
+        room.listeners.add(ws);
+        broadcastRadioMeta(room);
+        if (room.onAir && room.initChunk && ws.readyState === WebSocket.OPEN) {
+          ws.send(room.initChunk, { binary: true });
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      if (!roomId) return;
+      const room = radioRooms.get(roomId);
+      if (!room) return;
+      if (role === 'host' && room.hostWs === ws) {
+        room.hostWs = null;
+        room.onAir = false;
+        room.initChunk = null;
+        broadcastRadioMeta(room);
+      } else if (role === 'listener') {
+        room.listeners.delete(ws);
+        broadcastRadioMeta(room);
+      }
+      if (!room.hostWs && room.listeners.size === 0) {
+        radioRooms.delete(roomId);
+      }
+    });
+  });
+
+  // === 100-Participant Videoconference WebSocket Room (/ws/conference) ===
+  const MAX_CONF_PARTICIPANTS = 100;
+  interface ConfParticipantState {
+    id: string;
+    name: string;
+    role: 'host' | 'speaker' | 'participant';
+    muted: boolean;
+    camOff: boolean;
+    screenSharing: boolean;
+    handRaised: boolean;
+    joinedAt: number;
+    ws: WebSocket;
+  }
+  interface ConfChatMessage {
+    id: string;
+    author: string;
+    text: string;
+    at: number;
+  }
+  interface ConfRoomState {
+    participants: Map<string, ConfParticipantState>;
+    chat: ConfChatMessage[];
+    locked: boolean;
+  }
+  const confRooms = new Map<string, ConfRoomState>();
+  const confWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 128 * 1024,
+  });
+
+  const broadcastConfList = (room: ConfRoomState) => {
+    const list = Array.from(room.participants.values()).map((p) => ({
+      id: p.id,
+      name: p.name,
+      role: p.role,
+      muted: p.muted,
+      camOff: p.camOff,
+      screenSharing: p.screenSharing,
+      handRaised: p.handRaised,
+      joinedAt: p.joinedAt,
+    }));
+    const msg = JSON.stringify({
+      type: 'conf:state',
+      locked: room.locked,
+      participants: list,
+      maxParticipants: MAX_CONF_PARTICIPANTS,
+    });
+    room.participants.forEach((p) => {
+      if (p.ws.readyState === WebSocket.OPEN) p.ws.send(msg);
+    });
+  };
+
+  confWss.on('connection', (rawWs: WebSocket) => {
+    const ws = rawWs as TaggedSocket;
+    ws.isAlive = true;
+    let joinedRoomId: string | null = null;
+    let participantId: string | null = null;
+
+    ws.on('pong', () => {
+      ws.isAlive = true;
+    });
+
+    ws.on('message', (data) => {
+      ws.isAlive = true;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(data.toString()) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'conf:join') {
+        const rid = typeof msg.roomId === 'string' && ROOM_ID_RE.test(msg.roomId) ? msg.roomId : null;
+        if (!rid) return;
+        let room = confRooms.get(rid);
+        if (!room) {
+          room = { participants: new Map(), chat: [], locked: false };
+          confRooms.set(rid, room);
+        }
+        const wantsRole = msg.role === 'host' ? 'host' : msg.role === 'speaker' ? 'speaker' : 'participant';
+        if (room.locked && wantsRole !== 'host') {
+          ws.send(JSON.stringify({ type: 'conf:error', message: 'La salle est verrouillée par l’hôte.' }));
+          return;
+        }
+        if (room.participants.size >= MAX_CONF_PARTICIPANTS) {
+          ws.send(JSON.stringify({ type: 'conf:error', message: 'Capacité maximale atteinte (100 participants).' }));
+          return;
+        }
+        joinedRoomId = rid;
+        participantId = `cf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const entry: ConfParticipantState = {
+          id: participantId,
+          name: sanitizeText(msg.name, 48) || 'Participant',
+          role: wantsRole,
+          muted: Boolean(msg.muted),
+          camOff: Boolean(msg.camOff),
+          screenSharing: Boolean(msg.screenSharing),
+          handRaised: false,
+          joinedAt: Date.now(),
+          ws,
+        };
+        room.participants.set(participantId, entry);
+        ws.send(JSON.stringify({
+          type: 'conf:welcome',
+          selfId: participantId,
+          chat: room.chat.slice(-50),
+        }));
+        broadcastConfList(room);
+      } else if (msg.type === 'conf:update' && joinedRoomId && participantId) {
+        const room = confRooms.get(joinedRoomId);
+        const me = room?.participants.get(participantId);
+        if (!room || !me) return;
+        if (typeof msg.muted === 'boolean') me.muted = msg.muted;
+        if (typeof msg.camOff === 'boolean') me.camOff = msg.camOff;
+        if (typeof msg.screenSharing === 'boolean') me.screenSharing = msg.screenSharing;
+        if (typeof msg.handRaised === 'boolean') me.handRaised = msg.handRaised;
+        broadcastConfList(room);
+      } else if (msg.type === 'conf:chat' && joinedRoomId && participantId) {
+        const room = confRooms.get(joinedRoomId);
+        const me = room?.participants.get(participantId);
+        const text = sanitizeText(msg.text, 280);
+        if (!room || !me || !text) return;
+        const chatMsg: ConfChatMessage = {
+          id: `cm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          author: me.name,
+          text,
+          at: Date.now(),
+        };
+        room.chat.push(chatMsg);
+        if (room.chat.length > 100) room.chat.shift();
+        const payload = JSON.stringify({ type: 'conf:chat', message: chatMsg });
+        room.participants.forEach((p) => {
+          if (p.ws.readyState === WebSocket.OPEN) p.ws.send(payload);
+        });
+      } else if (msg.type === 'conf:host-action' && joinedRoomId && participantId) {
+        const room = confRooms.get(joinedRoomId);
+        const me = room?.participants.get(participantId);
+        if (!room || !me || me.role !== 'host') return;
+        if (msg.action === 'muteAll') {
+          room.participants.forEach((p) => {
+            if (p.role !== 'host') p.muted = true;
+          });
+          broadcastConfList(room);
+        } else if (msg.action === 'toggleLock') {
+          room.locked = !room.locked;
+          broadcastConfList(room);
+        } else if (msg.action === 'kick' && typeof msg.targetId === 'string') {
+          const target = room.participants.get(msg.targetId);
+          if (target) {
+            target.ws.send(JSON.stringify({ type: 'conf:kicked' }));
+            target.ws.close();
+            room.participants.delete(msg.targetId);
+            broadcastConfList(room);
+          }
+        }
+      } else if (msg.type === 'conf:signal' && joinedRoomId && participantId && typeof msg.targetId === 'string') {
+        const room = confRooms.get(joinedRoomId);
+        const target = room?.participants.get(msg.targetId);
+        if (target && target.ws.readyState === WebSocket.OPEN) {
+          target.ws.send(JSON.stringify({
+            type: 'conf:signal',
+            fromId: participantId,
+            signal: msg.signal,
+          }));
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      if (!joinedRoomId || !participantId) return;
+      const room = confRooms.get(joinedRoomId);
+      if (!room) return;
+      room.participants.delete(participantId);
+      if (room.participants.size === 0) {
+        confRooms.delete(joinedRoomId);
+      } else {
+        broadcastConfList(room);
+      }
+    });
+  });
+
   server.on('upgrade', (request, socket, head) => {
     const urlPath = (request.url || '').split('?')[0];
     if (urlPath === '/ws/rtmp') {
@@ -2018,6 +2353,18 @@ async function startServer() {
     if (urlPath === '/ws/chat') {
       chatWss.handleUpgrade(request, socket, head, (ws) => {
         chatWss.emit('connection', ws, request);
+      });
+      return;
+    }
+    if (urlPath === '/ws/radio') {
+      radioWss.handleUpgrade(request, socket, head, (ws) => {
+        radioWss.emit('connection', ws, request);
+      });
+      return;
+    }
+    if (urlPath === '/ws/conference') {
+      confWss.handleUpgrade(request, socket, head, (ws) => {
+        confWss.emit('connection', ws, request);
       });
       return;
     }

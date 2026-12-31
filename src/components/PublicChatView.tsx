@@ -128,7 +128,7 @@ export const PublicChatView: React.FC<PublicChatViewProps> = ({
         <div className="flex items-center gap-2 min-w-0">
           <MessageCircle className="h-4 w-4 text-[#60A5FA] shrink-0" />
           <span className="font-[Manrope] text-sm font-bold text-white truncate">
-            CastFlowJT · Chat en direct
+            JT STUDIO 2026 · Chat en direct
           </span>
         </div>
         <div className="flex items-center gap-2">

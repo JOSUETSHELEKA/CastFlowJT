@@ -38,6 +38,10 @@ interface LiveChatModalProps {
   onTogglePin: (id: string) => void;
   onDeleteMessage: (id: string) => void;
   onMarkAllRead: () => void;
+  tickerEnabled?: boolean;
+  tickerItemIds?: Set<string>;
+  onToggleTicker?: () => void;
+  onToggleMessageInTicker?: (msg: LiveChatMessage) => void;
   onClose: () => void;
 }
 
@@ -46,9 +50,12 @@ const PLATFORM_LABELS: Record<LiveChatPlatform, string> = {
   youtube: 'YouTube',
   facebook: 'Facebook',
   tiktok: 'TikTok',
+  instagram: 'Instagram',
+  whatsapp: 'WhatsApp',
   twitch: 'Twitch',
   kick: 'Kick',
   x: 'X',
+  radio: 'Radio',
   manual: 'Manuel',
 };
 
@@ -57,9 +64,12 @@ const PLATFORM_COLORS: Record<LiveChatPlatform, string> = {
   youtube: '#DC2626',
   facebook: '#2563EB',
   tiktok: '#E11D48',
+  instagram: '#C026D3',
+  whatsapp: '#16A34A',
   twitch: '#7C3AED',
   kick: '#16A34A',
   x: '#475569',
+  radio: '#EC4899',
   manual: '#D97706',
 };
 
@@ -74,6 +84,10 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
   onTogglePin,
   onDeleteMessage,
   onMarkAllRead,
+  tickerEnabled = false,
+  tickerItemIds,
+  onToggleTicker,
+  onToggleMessageInTicker,
   onClose,
 }) => {
   const [activeTab, setActiveTab] = useState<'live' | 'whatsapp'>(initialTab);
@@ -642,6 +656,20 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
                   <span>Tout marquer lu</span>
                 </button>
               )}
+              {onToggleTicker && (
+                <button
+                  type="button"
+                  onClick={onToggleTicker}
+                  className={`flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    tickerEnabled
+                      ? 'border-[#22C55E] bg-[#22C55E]/20 text-[#86EFAC]'
+                      : 'border-[#2C333F] bg-[#1A1E24] text-[#CBD5E1] hover:text-white'
+                  }`}
+                >
+                  <Tv className="h-3.5 w-3.5" />
+                  <span>{tickerEnabled ? 'Bandeau ACTIF' : 'Activer bandeau'}</span>
+                </button>
+              )}
             </div>
 
             <div className="flex-1 overflow-y-auto p-4 space-y-2 max-h-[380px] lg:max-h-none">
@@ -692,6 +720,20 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
                           <Tv className="h-3 w-3" />
                           <span>Aperçu</span>
                         </button>
+                        {onToggleMessageInTicker && (
+                          <button
+                            type="button"
+                            onClick={() => onToggleMessageInTicker(m)}
+                            className={`rounded border px-2 py-1 text-[10px] font-semibold whitespace-nowrap ${
+                              tickerItemIds?.has(m.id)
+                                ? 'border-[#22C55E] bg-[#22C55E]/20 text-[#86EFAC]'
+                                : 'border-[#2C333F] bg-[#13161B] text-[#CBD5E1] hover:text-white'
+                            }`}
+                            title="Ajouter / retirer de la bande défilante à l’antenne"
+                          >
+                            {tickerItemIds?.has(m.id) ? 'Défile ✓' : 'Défiler'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onToggleRead(m.id)}

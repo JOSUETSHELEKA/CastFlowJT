@@ -15,10 +15,10 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'privacy.html'],
         manifest: {
           id: '/',
-          name: 'CastFlowJT — Studio de diffusion en direct',
-          short_name: 'CastFlowJT',
+          name: 'JT STUDIO 2026 — Studio de diffusion en direct',
+          short_name: 'JT STUDIO 2026',
           description:
-            'Studio de diffusion en direct multiplateforme compatible ordinateur, Android et iOS, avec capture d’écran, caméra, scènes personnalisables et filtres audio temps réel.',
+            'JT STUDIO 2026 : diffusion en direct multiplateforme, radio 24h/24, programmation 7 jours, Bible et cantiques hors ligne, duplex et visioconférence 100 participants.',
           lang: 'fr',
           theme_color: '#0D0F12',
           background_color: '#0D0F12',
@@ -31,7 +31,7 @@ export default defineConfig(() => {
             {
               name: 'Ouvrir le Studio',
               short_name: 'Studio',
-              description: 'Ouvrir la régie de diffusion en direct CastFlowJT',
+              description: 'Ouvrir la régie de diffusion en direct JT STUDIO 2026',
               url: '/',
               icons: [{ src: '/pwa-192x192.png', sizes: '192x192' }],
             },

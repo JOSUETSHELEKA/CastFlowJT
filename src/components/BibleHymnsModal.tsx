@@ -26,6 +26,7 @@ import {
   getBibleBookByNr,
   parseBibleReference,
 } from '../data/bibleBooks';
+import { SCRIPTURE_LAYOUTS } from '../data/scriptureLayouts';
 import {
   OfflineVersionMeta,
   downloadBibleVersionOffline,
@@ -507,7 +508,7 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `CastFlowJT-Cantiques-${hymns.length}.json`;
+    a.download = `JT-STUDIO-2026-Cantiques-${hymns.length}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -1722,21 +1723,16 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
             <div className="space-y-3 rounded-lg border border-[#232830] bg-[#161A20] p-3">
               <div>
                 <label className="mb-1.5 block text-[11px] text-[#94A3B8]">
-                  Mise en page
+                  Modèle de projection ({SCRIPTURE_LAYOUTS.length} modèles)
                 </label>
-                <div className="grid grid-cols-3 gap-1.5">
-                  {(
-                    [
-                      { id: 'lowerThird', label: 'Bandeau bas' },
-                      { id: 'glass', label: 'Carte centrée' },
-                      { id: 'fullscreen', label: 'Plein écran' },
-                    ] as const
-                  ).map((item) => (
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                  {SCRIPTURE_LAYOUTS.map((item) => (
                     <button
                       key={item.id}
                       type="button"
+                      title={item.shortDesc}
                       onClick={() => setLayout(item.id)}
-                      className={`min-h-[32px] rounded-md border text-[11px] font-medium transition-colors ${
+                      className={`min-h-[32px] rounded-md border px-1.5 py-1 text-[10px] font-medium transition-colors ${
                         layout === item.id
                           ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
                           : 'border-[#2C333F] bg-[#13161B] text-[#94A3B8] hover:text-white'

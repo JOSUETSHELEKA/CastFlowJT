@@ -49,7 +49,7 @@ function buildHtmlLauncher(appUrl: string): string {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta http-equiv="refresh" content="0; url=${safeUrl}" />
-  <title>Lancer CastFlowJT</title>
+  <title>Lancer JT STUDIO 2026</title>
   <style>
     body {
       margin: 0;
@@ -88,9 +88,9 @@ function buildHtmlLauncher(appUrl: string): string {
 </head>
 <body>
   <div class="card">
-    <h1>CastFlowJT — Lanceur d’essai</h1>
+    <h1>JT STUDIO 2026 — Lanceur d’essai</h1>
     <p>Ouverture automatique du studio de diffusion…</p>
-    <a class="btn" href="${safeUrl}">Ouvrir CastFlowJT</a>
+    <a class="btn" href="${safeUrl}">Ouvrir JT STUDIO 2026</a>
     <ol>
       <li>Dans Chrome ou Edge, cliquez sur l’icône <strong>Installer</strong> dans la barre d’adresse pour créer l’application autonome.</li>
       <li>Sur Android (Chrome), ouvrez le menu <strong>⋮ → Installer l’application</strong>.</li>
@@ -164,20 +164,20 @@ export const InstallAppModal: React.FC<InstallAppModalProps> = ({
   const handleDownloadWindowsShortcut = () => {
     const content = `[InternetShortcut]\r\nURL=${appUrl}\r\nIconIndex=0\r\n`;
     triggerFileDownload(
-      'CastFlowJT.url',
+      'JT STUDIO 2026.url',
       content,
       'application/internet-shortcut'
     );
-    setDownloadedFile('CastFlowJT.url');
+    setDownloadedFile('JT STUDIO 2026.url');
   };
 
   const handleDownloadHtmlLauncher = () => {
     triggerFileDownload(
-      'CastFlowJT-Lanceur.html',
+      'JT STUDIO 2026-Lanceur.html',
       buildHtmlLauncher(appUrl),
       'text/html;charset=utf-8'
     );
-    setDownloadedFile('CastFlowJT-Lanceur.html');
+    setDownloadedFile('JT STUDIO 2026-Lanceur.html');
   };
 
   return (
@@ -194,7 +194,7 @@ export const InstallAppModal: React.FC<InstallAppModalProps> = ({
               id="install-app-title"
               className="font-[Manrope] text-base font-semibold text-white"
             >
-              Télécharger &amp; installer CastFlowJT
+              Télécharger &amp; installer JT STUDIO 2026
             </h2>
             <p className="text-xs text-[#94A3B8]">
               Application web installable (PWA) pour vos essais sur ordinateur,
@@ -221,7 +221,7 @@ export const InstallAppModal: React.FC<InstallAppModalProps> = ({
                     Installation directe prête
                   </p>
                   <p className="text-xs text-[#CBD5E1]">
-                    Ajoutez CastFlowJT en fenêtre autonome avec accès hors ligne
+                    Ajoutez JT STUDIO 2026 en fenêtre autonome avec accès hors ligne
                     et icône dédiée.
                   </p>
                 </div>
@@ -243,7 +243,7 @@ export const InstallAppModal: React.FC<InstallAppModalProps> = ({
               </p>
               <p className="mt-1 text-amber-100/90">
                 Pour activer le bouton d’installation natif du navigateur,
-                ouvrez CastFlowJT dans un onglet séparé ou téléchargez le lanceur
+                ouvrez JT STUDIO 2026 dans un onglet séparé ou téléchargez le lanceur
                 ci-dessous.
               </p>
               <a
@@ -253,7 +253,7 @@ export const InstallAppModal: React.FC<InstallAppModalProps> = ({
                 className="mt-2.5 inline-flex min-h-[34px] items-center gap-1.5 rounded-md bg-amber-500/20 border border-amber-400/40 px-3 text-xs font-medium text-amber-100 hover:bg-amber-500/30"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
-                <span>Ouvrir CastFlowJT dans un onglet</span>
+                <span>Ouvrir JT STUDIO 2026 dans un onglet</span>
               </a>
             </div>
           ) : null}
@@ -268,8 +268,8 @@ export const InstallAppModal: React.FC<InstallAppModalProps> = ({
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               <a
                 href="/api/download/desktop-bundle"
-                download="CastFlowJT-Logiciel-v1.0.0.zip"
-                onClick={() => setDownloadedFile('CastFlowJT-Logiciel-v1.0.0.zip')}
+                download="JT STUDIO 2026-Logiciel-v1.0.0.zip"
+                onClick={() => setDownloadedFile('JT STUDIO 2026-Logiciel-v1.0.0.zip')}
                 className="flex min-h-[48px] items-center justify-center gap-2 rounded-lg bg-[#2563EB] px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1D4ED8]"
               >
                 <Download className="h-4 w-4 shrink-0" />
@@ -282,9 +282,9 @@ export const InstallAppModal: React.FC<InstallAppModalProps> = ({
               </a>
               <a
                 href="/api/download/android-apk-kit"
-                download="CastFlowJT-Android-APK-Kit-v1.0.0.zip"
+                download="JT STUDIO 2026-Android-APK-Kit-v1.0.0.zip"
                 onClick={() =>
-                  setDownloadedFile('CastFlowJT-Android-APK-Kit-v1.0.0.zip')
+                  setDownloadedFile('JT STUDIO 2026-Android-APK-Kit-v1.0.0.zip')
                 }
                 className="flex min-h-[48px] items-center justify-center gap-2 rounded-lg bg-[#16A34A] px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#15803D]"
               >
@@ -366,7 +366,7 @@ export const InstallAppModal: React.FC<InstallAppModalProps> = ({
               <div className="shrink-0 self-center rounded-lg bg-white p-2">
                 <img
                   src={qrDataUrl}
-                  alt="QR Code pour ouvrir CastFlowJT sur téléphone"
+                  alt="QR Code pour ouvrir JT STUDIO 2026 sur téléphone"
                   className="h-28 w-28"
                 />
               </div>
@@ -378,14 +378,14 @@ export const InstallAppModal: React.FC<InstallAppModalProps> = ({
               </div>
               <p className="text-[11px] text-[#94A3B8]">
                 Scannez ce QR code ou copiez le lien sur votre téléphone pour
-                installer CastFlowJT sur l’écran d’accueil :
+                installer JT STUDIO 2026 sur l’écran d’accueil :
               </p>
               <div className="flex items-center gap-1.5">
                 <input
                   type="text"
                   readOnly
                   value={appUrl}
-                  aria-label="Lien direct de CastFlowJT"
+                  aria-label="Lien direct de JT STUDIO 2026"
                   className="min-w-0 flex-1 rounded-md border border-[#262B34] bg-[#0F1216] px-2.5 py-1.5 font-mono text-[11px] text-[#CBD5E1] outline-none"
                 />
                 <button
@@ -459,7 +459,7 @@ export const InstallAppModal: React.FC<InstallAppModalProps> = ({
                   .
                 </li>
                 <li>
-                  3. Lancez <strong className="text-white">CastFlowJT</strong> en
+                  3. Lancez <strong className="text-white">JT STUDIO 2026</strong> en
                   plein écran.
                 </li>
               </ol>

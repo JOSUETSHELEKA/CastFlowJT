@@ -467,7 +467,19 @@ export interface FollowedChannel {
   addedAt: number;
 }
 
-export type ScriptureLayoutMode = 'lowerThird' | 'fullscreen' | 'glass';
+export type ScriptureLayoutMode =
+  | 'lowerThird'
+  | 'fullscreen'
+  | 'glass'
+  | 'splitLeft'
+  | 'splitRight'
+  | 'topBanner'
+  | 'bottomBar'
+  | 'centerCard'
+  | 'sideColumn'
+  | 'tickerScroll'
+  | 'worshipGradient'
+  | 'goldClassic';
 
 export interface ScriptureOverlayState {
   mode: 'bible' | 'hymn';
@@ -496,14 +508,85 @@ export interface ScriptureOverlayState {
   hymnId?: string;
 }
 
+export interface ScheduledBroadcastItem {
+  id: string;
+  dayOfWeek: number; // 0 = Dimanche, 1 = Lundi ... 6 = Samedi
+  startTime: string; // "HH:MM"
+  endTime: string; // "HH:MM"
+  title: string;
+  category:
+    | 'live'
+    | 'replay'
+    | 'radio'
+    | 'worship'
+    | 'teaching'
+    | 'verse'
+    | 'interlude';
+  sceneId?: string;
+  notes?: string;
+  enabled: boolean;
+  repeatWeekly: boolean;
+  specificDate?: string; // optional YYYY-MM-DD
+}
+
+export interface ScheduledDailyVerse {
+  id: string;
+  date: string; // YYYY-MM-DD or day-of-week label
+  time: string; // "HH:MM"
+  reference: string;
+  version: string;
+  text: string;
+  layout: ScriptureLayoutMode;
+  autoDisplay: boolean;
+}
+
+export interface ViewerTickerItem {
+  id: string;
+  author: string;
+  platform: LiveChatPlatform;
+  text: string;
+}
+
+export interface ViewerTickerState {
+  enabled: boolean;
+  items: ViewerTickerItem[];
+  speed: number; // px/s
+  bgColor: string;
+  accentColor: string;
+  position: 'bottom' | 'top';
+  label: string;
+}
+
+export interface RadioTrack {
+  id: string;
+  title: string;
+  artist: string;
+  url: string;
+  durationSec?: number;
+}
+
+export interface ConferenceParticipant {
+  id: string;
+  name: string;
+  role: 'host' | 'speaker' | 'participant';
+  muted: boolean;
+  camOff: boolean;
+  screenSharing: boolean;
+  handRaised: boolean;
+  joinedAt: number;
+}
+
 export type LiveChatPlatform =
   | 'web'
   | 'youtube'
   | 'facebook'
   | 'tiktok'
+  | 'instagram'
+  | 'whatsapp'
   | 'twitch'
   | 'kick'
   | 'x'
+  | 'radio'
   | 'manual';
 
 export interface LiveChatMessage {

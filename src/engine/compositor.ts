@@ -7,6 +7,7 @@ import {
   SourceCrop,
   TransitionEasing,
   TransitionType,
+  ViewerTickerState,
 } from '../types/studio';
 
 export interface RenderMediaSources {
@@ -2042,6 +2043,329 @@ export function drawScriptureOverlay(
     return;
   }
 
+  // Split-screen layouts (half-screen text leaving the other half for the camera)
+  if (overlay.layout === 'splitLeft' || overlay.layout === 'splitRight') {
+    const panelW = cw * (isPortrait ? 0.94 : 0.48);
+    const panelX = overlay.layout === 'splitLeft' ? 0 : cw - panelW;
+    const panelH = isPortrait ? ch * 0.46 : ch;
+    const panelY = isPortrait ? (overlay.layout === 'splitLeft' ? 0 : ch - panelH) : 0;
+
+    const grad = ctx.createLinearGradient(panelX, panelY, panelX + panelW, panelY + panelH);
+    grad.addColorStop(0, hexToRgba('#0A101E', Math.min(1, alpha + 0.05)));
+    grad.addColorStop(1, hexToRgba('#111827', alpha));
+    ctx.fillStyle = grad;
+    ctx.fillRect(panelX, panelY, panelW, panelH);
+
+    ctx.fillStyle = accent;
+    if (isPortrait) {
+      ctx.fillRect(panelX, overlay.layout === 'splitLeft' ? panelH - 5 : panelY, panelW, 5);
+    } else {
+      ctx.fillRect(overlay.layout === 'splitLeft' ? panelW - 5 : panelX, 0, 5, panelH);
+    }
+
+    const padX = panelW * 0.08;
+    const maxW = panelW - padX * 2;
+    const titleSize = Math.round(Math.min(panelW, panelH) * 0.058 * Math.min(1.2, baseScale));
+    const bodySize = Math.round(Math.min(panelW, panelH) * 0.068 * baseScale);
+
+    ctx.font = `700 ${titleSize}px "Manrope", sans-serif`;
+    ctx.fillStyle = accent;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(overlay.title, panelX + padX, panelY + panelH * 0.14, maxW);
+
+    if (overlay.subtitle) {
+      ctx.font = `500 ${Math.round(titleSize * 0.65)}px "Plus Jakarta Sans", sans-serif`;
+      ctx.fillStyle = '#94A3B8';
+      ctx.fillText(overlay.subtitle, panelX + padX, panelY + panelH * 0.14 + titleSize * 1.28, maxW);
+    }
+
+    ctx.font = `600 ${bodySize}px ${family}`;
+    let lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
+    let actualSize = bodySize;
+    const maxH = panelH * 0.62;
+    while (lines.length * actualSize * 1.38 > maxH && actualSize > 16) {
+      actualSize -= 2;
+      ctx.font = `600 ${actualSize}px ${family}`;
+      lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
+    }
+    const lineH = actualSize * 1.38;
+    let y = panelY + panelH * 0.56 - (lines.length * lineH) / 2;
+    for (const line of lines) {
+      drawScriptureLineWithHighlight(ctx, line, panelX + padX, y, 'left', actualSize, hlIntervals, hlColor);
+      y += lineH;
+    }
+    ctx.restore();
+    return;
+  }
+
+  // Side column vertical panel on the right
+  if (overlay.layout === 'sideColumn') {
+    const colW = cw * (isPortrait ? 0.92 : 0.32);
+    const colX = cw - colW - cw * 0.025;
+    const colY = ch * 0.06;
+    const colH = ch * 0.88;
+    drawRoundedRectPath(ctx, colX, colY, colW, colH, 18);
+    ctx.fillStyle = hexToRgba('#0A0E17', alpha);
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = hexToRgba(accent, 0.7);
+    ctx.stroke();
+
+    const padX = colW * 0.09;
+    const maxW = colW - padX * 2;
+    const titleSize = Math.round(Math.min(colW, colH) * 0.064 * Math.min(1.15, baseScale));
+    const bodySize = Math.round(Math.min(colW, colH) * 0.07 * baseScale);
+    ctx.fillStyle = accent;
+    ctx.fillRect(colX + padX, colY + 26, Math.min(64, maxW * 0.4), 4);
+    ctx.font = `700 ${titleSize}px "Manrope", sans-serif`;
+    ctx.fillStyle = '#F8FAFC';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(overlay.title, colX + padX, colY + 40, maxW);
+    if (overlay.subtitle) {
+      ctx.font = `500 ${Math.round(titleSize * 0.62)}px "Plus Jakarta Sans", sans-serif`;
+      ctx.fillStyle = '#94A3B8';
+      ctx.fillText(overlay.subtitle, colX + padX, colY + 40 + titleSize * 1.25, maxW);
+    }
+    ctx.font = `600 ${bodySize}px ${family}`;
+    let lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
+    let actualSize = bodySize;
+    while (lines.length * actualSize * 1.38 > colH * 0.68 && actualSize > 15) {
+      actualSize -= 2;
+      ctx.font = `600 ${actualSize}px ${family}`;
+      lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
+    }
+    const lineH = actualSize * 1.38;
+    let y = colY + colH * 0.56 - (lines.length * lineH) / 2;
+    for (const line of lines) {
+      drawScriptureLineWithHighlight(ctx, line, colX + padX, y, 'left', actualSize, hlIntervals, hlColor);
+      y += lineH;
+    }
+    ctx.restore();
+    return;
+  }
+
+  // Top banner
+  if (overlay.layout === 'topBanner') {
+    const bandW = cw * (isPortrait ? 0.94 : 0.88);
+    const bandX = (cw - bandW) / 2;
+    const padX = bandW * 0.04;
+    const maxW = bandW - padX * 2;
+    const bodySize = Math.round(Math.min(cw, ch) * (isPortrait ? 0.04 : 0.032) * baseScale);
+    const titleSize = Math.round(Math.max(15, bodySize * 0.68));
+    ctx.font = `600 ${bodySize}px ${family}`;
+    let lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
+    let actualSize = bodySize;
+    while (lines.length * actualSize * 1.3 + titleSize * 2 > ch * 0.34 && actualSize > 15) {
+      actualSize -= 2;
+      ctx.font = `600 ${actualSize}px ${family}`;
+      lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
+    }
+    const lineH = actualSize * 1.3;
+    const bandH = Math.min(ch * 0.34, lines.length * lineH + titleSize * 2 + 24);
+    const bandY = ch * 0.04;
+    drawRoundedRectPath(ctx, bandX, bandY, bandW, bandH, 16);
+    ctx.fillStyle = hexToRgba('#0A0E16', alpha);
+    ctx.fill();
+    ctx.fillStyle = accent;
+    ctx.fillRect(bandX + 16, bandY, bandW - 32, 4);
+    ctx.font = `700 ${titleSize}px "Manrope", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = accent;
+    ctx.fillText(
+      overlay.subtitle ? `${overlay.title} · ${overlay.subtitle}` : overlay.title,
+      cw / 2,
+      bandY + 12,
+      maxW
+    );
+    ctx.font = `600 ${actualSize}px ${family}`;
+    let y = bandY + 16 + titleSize * 1.3;
+    for (const line of lines) {
+      drawScriptureLineWithHighlight(ctx, line, cw / 2, y, 'center', actualSize, hlIntervals, hlColor);
+      y += lineH;
+    }
+    ctx.restore();
+    return;
+  }
+
+  // Minimalist full-width bottom cinema bar
+  if (overlay.layout === 'bottomBar') {
+    const bodySize = Math.round(Math.min(cw, ch) * (isPortrait ? 0.036 : 0.03) * baseScale);
+    const titleSize = Math.round(Math.max(14, bodySize * 0.65));
+    const maxW = cw * 0.9;
+    ctx.font = `600 ${bodySize}px ${family}`;
+    let lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
+    let actualSize = bodySize;
+    while (lines.length * actualSize * 1.28 > ch * 0.2 && actualSize > 14) {
+      actualSize -= 2;
+      ctx.font = `600 ${actualSize}px ${family}`;
+      lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
+    }
+    const lineH = actualSize * 1.28;
+    const barH = Math.min(ch * 0.28, lines.length * lineH + titleSize * 1.6 + 24);
+    const barY = ch - barH;
+    ctx.fillStyle = hexToRgba('#05070B', Math.min(1, alpha + 0.06));
+    ctx.fillRect(0, barY, cw, barH);
+    ctx.fillStyle = accent;
+    ctx.fillRect(0, barY, cw, 3);
+    ctx.font = `700 ${titleSize}px "Manrope", sans-serif`;
+    ctx.fillStyle = accent;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(overlay.title, cw / 2, barY + 9, maxW);
+    ctx.font = `600 ${actualSize}px ${family}`;
+    let y = barY + 12 + titleSize * 1.3;
+    for (const line of lines) {
+      drawScriptureLineWithHighlight(ctx, line, cw / 2, y, 'center', actualSize, hlIntervals, hlColor);
+      y += lineH;
+    }
+    ctx.restore();
+    return;
+  }
+
+  // Scrolling continuous bottom ticker for Bible verses / hymns
+  if (overlay.layout === 'tickerScroll') {
+    const barH = Math.max(46, Math.round(ch * 0.088));
+    const barY = ch - barH;
+    ctx.fillStyle = hexToRgba('#0B0F17', Math.min(1, alpha + 0.05));
+    ctx.fillRect(0, barY, cw, barH);
+    ctx.fillStyle = accent;
+    ctx.fillRect(0, barY, cw, 3);
+    const badgeW = Math.min(cw * 0.28, 260);
+    ctx.fillRect(0, barY, badgeW, barH);
+    ctx.font = `700 ${Math.round(barH * 0.34)}px "Manrope", sans-serif`;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(overlay.title, badgeW / 2, barY + barH / 2, badgeW - 18);
+
+    const text = `   ${body.replace(/\s+/g, ' ')}   •   `;
+    const fontSize = Math.round(barH * 0.42);
+    ctx.font = `600 ${fontSize}px ${family}`;
+    const textW = Math.max(200, ctx.measureText(text).width);
+    const scrollX = ((performance.now() / 1000) * 95) % textW;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(badgeW, barY, cw - badgeW, barH);
+    ctx.clip();
+    ctx.fillStyle = '#F8FAFC';
+    ctx.textAlign = 'left';
+    let x = badgeW - scrollX;
+    while (x < cw + textW) {
+      ctx.fillText(text, x, barY + barH / 2);
+      x += textW;
+    }
+    ctx.restore();
+    ctx.restore();
+    return;
+  }
+
+  // Framed center card
+  if (overlay.layout === 'centerCard') {
+    const cardW = cw * (isPortrait ? 0.9 : 0.72);
+    const padX = cardW * 0.07;
+    const maxW = cardW - padX * 2;
+    const bodySize = Math.round(Math.min(cw, ch) * 0.048 * baseScale);
+    const titleSize = Math.round(Math.max(18, bodySize * 0.56));
+    ctx.font = `600 ${bodySize}px ${family}`;
+    let lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
+    let actualSize = bodySize;
+    while (lines.length * actualSize * 1.38 + titleSize * 3.4 > ch * 0.72 && actualSize > 16) {
+      actualSize -= 2;
+      ctx.font = `600 ${actualSize}px ${family}`;
+      lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
+    }
+    const lineH = actualSize * 1.38;
+    const cardH = Math.min(ch * 0.74, lines.length * lineH + titleSize * 3.2 + 40);
+    const cardX = (cw - cardW) / 2;
+    const cardY = (ch - cardH) / 2;
+    drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, 20);
+    ctx.fillStyle = hexToRgba('#0F141E', alpha);
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = accent;
+    ctx.stroke();
+
+    ctx.font = `700 ${titleSize}px "Manrope", sans-serif`;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(overlay.title, cw / 2, cardY + 26, maxW);
+    if (overlay.subtitle) {
+      ctx.font = `500 ${Math.round(titleSize * 0.7)}px "Plus Jakarta Sans", sans-serif`;
+      ctx.fillStyle = accent;
+      ctx.fillText(overlay.subtitle, cw / 2, cardY + 28 + titleSize * 1.3, maxW);
+    }
+    ctx.font = `600 ${actualSize}px ${family}`;
+    let y = cardY + 34 + titleSize * 2.4;
+    for (const line of lines) {
+      drawScriptureLineWithHighlight(ctx, line, cw / 2, y, 'center', actualSize, hlIntervals, hlColor);
+      y += lineH;
+    }
+    ctx.restore();
+    return;
+  }
+
+  // Fullscreen worship gradient & golden solemn classic church layout
+  if (overlay.layout === 'worshipGradient' || overlay.layout === 'goldClassic') {
+    const isGold = overlay.layout === 'goldClassic';
+    const grad = ctx.createLinearGradient(0, 0, cw, ch);
+    if (isGold) {
+      grad.addColorStop(0, hexToRgba('#140D04', Math.min(1, alpha + 0.08)));
+      grad.addColorStop(0.5, hexToRgba('#2B1D09', Math.min(1, alpha + 0.06)));
+      grad.addColorStop(1, hexToRgba('#0E0904', Math.min(1, alpha + 0.08)));
+    } else {
+      grad.addColorStop(0, hexToRgba('#13072A', Math.min(1, alpha + 0.08)));
+      grad.addColorStop(0.5, hexToRgba('#2E1065', alpha));
+      grad.addColorStop(1, hexToRgba('#0B1120', Math.min(1, alpha + 0.08)));
+    }
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, cw, ch);
+
+    const frameAccent = isGold ? '#F59E0B' : '#C084FC';
+    if (isGold) {
+      ctx.strokeStyle = hexToRgba('#F59E0B', 0.45);
+      ctx.lineWidth = 3;
+      ctx.strokeRect(cw * 0.04, ch * 0.05, cw * 0.92, ch * 0.9);
+    }
+
+    const padX = cw * 0.09;
+    const maxW = cw - padX * 2;
+    const titleSize = Math.round(Math.min(cw, ch) * 0.046 * Math.min(1.2, baseScale));
+    const bodySize = Math.round(Math.min(cw, ch) * (isPortrait ? 0.056 : 0.06) * baseScale);
+    const chosenFamily = isGold ? 'Georgia, serif' : family;
+
+    ctx.font = `700 ${titleSize}px ${chosenFamily}`;
+    ctx.fillStyle = frameAccent;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(overlay.title, cw / 2, ch * 0.14, maxW);
+    if (overlay.subtitle) {
+      ctx.font = `500 ${Math.round(titleSize * 0.56)}px "Plus Jakarta Sans", sans-serif`;
+      ctx.fillStyle = '#E2E8F0';
+      ctx.fillText(overlay.subtitle, cw / 2, ch * 0.14 + titleSize * 1.28, maxW);
+    }
+
+    ctx.font = `600 ${bodySize}px ${chosenFamily}`;
+    let lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
+    let actualSize = bodySize;
+    while (lines.length * actualSize * 1.4 > ch * 0.58 && actualSize > 18) {
+      actualSize -= 2;
+      ctx.font = `600 ${actualSize}px ${chosenFamily}`;
+      lines = wrapParagraphLinesWithRanges(ctx, body, maxW);
+    }
+    const lineH = actualSize * 1.4;
+    let y = ch * 0.55 - (lines.length * lineH) / 2;
+    for (const line of lines) {
+      drawScriptureLineWithHighlight(ctx, line, cw / 2, y, 'center', actualSize, hlIntervals, hlColor);
+      y += lineH;
+    }
+    ctx.restore();
+    return;
+  }
+
   // Default: sleek broadcast lower-third band over live video
   const bandW = cw * (isPortrait ? 0.94 : 0.88);
   const bandX = (cw - bandW) / 2;
@@ -2111,5 +2435,55 @@ export function drawScriptureOverlay(
     y += lineH;
   }
 
+  ctx.restore();
+}
+
+export function drawViewerTicker(
+  ctx: CanvasRenderingContext2D,
+  ticker: ViewerTickerState,
+  cw: number,
+  ch: number,
+  nowMs: number = performance.now()
+) {
+  if (!ticker.enabled || ticker.items.length === 0) return;
+  const barH = Math.max(38, Math.round(ch * 0.068));
+  const barY = ticker.position === 'top' ? 0 : ch - barH;
+  const badgeW = Math.min(cw * 0.24, 210);
+  const bg = ticker.bgColor || '#0B1220';
+  const accent = ticker.accentColor || '#E53935';
+
+  ctx.save();
+  ctx.fillStyle = hexToRgba(bg, 0.94);
+  ctx.fillRect(0, barY, cw, barH);
+  ctx.fillStyle = accent;
+  ctx.fillRect(0, ticker.position === 'top' ? barY + barH - 3 : barY, cw, 3);
+  ctx.fillRect(0, barY, badgeW, barH);
+
+  ctx.font = `700 ${Math.round(barH * 0.34)}px "Manrope", sans-serif`;
+  ctx.fillStyle = '#FFFFFF';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(ticker.label || 'COMMENTAIRES', badgeW / 2, barY + barH / 2, badgeW - 14);
+
+  const combined = ticker.items
+    .map((m) => `[${m.platform.toUpperCase()}] ${m.author} : ${m.text.replace(/\s+/g, ' ')}`)
+    .join('   ★   ');
+  const fullText = `   ${combined}   ★   `;
+  const fontSize = Math.round(barH * 0.42);
+  ctx.font = `600 ${fontSize}px "Manrope", sans-serif`;
+  const textW = Math.max(240, ctx.measureText(fullText).width);
+  const speed = Math.max(30, Math.min(240, ticker.speed || 90));
+  const offset = ((nowMs / 1000) * speed) % textW;
+
+  ctx.beginPath();
+  ctx.rect(badgeW, barY, cw - badgeW, barH);
+  ctx.clip();
+  ctx.fillStyle = '#F8FAFC';
+  ctx.textAlign = 'left';
+  let x = badgeW - offset;
+  while (x < cw + textW) {
+    ctx.fillText(fullText, x, barY + barH / 2);
+    x += textW;
+  }
   ctx.restore();
 }

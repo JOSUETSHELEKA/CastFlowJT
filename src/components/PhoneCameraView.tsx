@@ -1084,7 +1084,7 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
         <div className="flex items-center gap-2 min-w-0">
           <Smartphone className="h-4 w-4 text-[#22C55E] shrink-0" />
           <span className="font-[Manrope] text-sm font-bold text-white truncate">
-            CastFlowJT Cam
+            JT STUDIO 2026 Cam
           </span>
           {telemetry?.mode === 'lan' && (
             <span className="flex items-center gap-1 rounded border border-[#22C55E]/50 bg-[#0F2417] px-1.5 py-0.5 text-[10px] font-semibold text-[#4ADE80] shrink-0">
@@ -1193,8 +1193,8 @@ export const PhoneCameraView: React.FC<PhoneCameraViewProps> = ({
               </h1>
               <p className="mt-1 text-xs text-[#94A3B8]">
                 {hostConnected
-                  ? 'Studio CastFlowJT prêt — aucun compte ni e-mail requis, durée illimitée.'
-                  : 'En attente du studio CastFlowJT — aucun compte ni e-mail requis.'}
+                  ? 'Studio JT STUDIO 2026 prêt — aucun compte ni e-mail requis, durée illimitée.'
+                  : 'En attente du studio JT STUDIO 2026 — aucun compte ni e-mail requis.'}
               </p>
             </div>
 

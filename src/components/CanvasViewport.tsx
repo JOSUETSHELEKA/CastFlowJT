@@ -28,6 +28,7 @@ import {
   TransitionState,
   drawEditorOverlays,
   drawScriptureOverlay,
+  drawViewerTicker,
   renderSceneToCanvas,
   renderWithTransition,
 } from '../engine/compositor';
@@ -39,6 +40,7 @@ import {
   ScriptureOverlayState,
   StudioSettings,
   TransitionType,
+  ViewerTickerState,
 } from '../types/studio';
 
 interface CanvasViewportProps {
@@ -64,6 +66,7 @@ interface CanvasViewportProps {
   previewActivatedAtRef: React.MutableRefObject<number>;
   liveScripture?: ScriptureOverlayState | null;
   previewScripture?: ScriptureOverlayState | null;
+  viewerTicker?: ViewerTickerState;
   hymns?: Hymn[];
   onSelectScriptureIndex?: (nextIndex: number) => void;
   onChangeScriptureChapter?: (delta: number) => void;
@@ -131,6 +134,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   previewActivatedAtRef,
   liveScripture,
   previewScripture,
+  viewerTicker,
   hymns,
   onSelectScriptureIndex,
   onChangeScriptureChapter,
@@ -185,6 +189,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const settingsRef = useRef(settings);
   const liveScriptureRef = useRef(liveScripture);
   const previewScriptureRef = useRef(previewScripture);
+  const viewerTickerRef = useRef(viewerTicker);
   const onPerfSampleRef = useRef(onPerfSample);
   const cropModeRef = useRef(cropMode);
   const isLiveRef = useRef(isLive);
@@ -197,6 +202,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   settingsRef.current = settings;
   liveScriptureRef.current = liveScripture;
   previewScriptureRef.current = previewScripture;
+  viewerTickerRef.current = viewerTicker;
   onPerfSampleRef.current = onPerfSample;
   cropModeRef.current = cropMode;
   isLiveRef.current = isLive;
@@ -328,6 +334,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           if (liveScriptureRef.current) {
             drawScriptureOverlay(progCtx, liveScriptureRef.current, cw, ch);
           }
+          if (viewerTickerRef.current?.enabled) {
+            drawViewerTicker(progCtx, viewerTickerRef.current, cw, ch, now);
+          }
         }
       }
 
@@ -362,6 +371,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           );
           if (previewScriptureRef.current) {
             drawScriptureOverlay(prevCtx, previewScriptureRef.current, pw, ph);
+          }
+          if (viewerTickerRef.current?.enabled) {
+            drawViewerTicker(prevCtx, viewerTickerRef.current, pw, ph, now);
           }
           drawEditorOverlays(
             prevCtx,

@@ -242,7 +242,7 @@ export const DestinationsModal: React.FC<DestinationsModalProps> = ({
               ) : (
                 <>
                   {relayCap.reason || 'FFmpeg n’est pas disponible sur cet hébergement.'}{' '}
-                  Renseignez ci-dessous l’adresse <strong>wss://</strong> de votre relais RTMP externe (ou exécutez CastFlowJT sur un poste local / serveur avec FFmpeg).
+                  Renseignez ci-dessous l’adresse <strong>wss://</strong> de votre relais RTMP externe (ou exécutez JT STUDIO 2026 sur un poste local / serveur avec FFmpeg).
                 </>
               )}
             </p>

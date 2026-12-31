@@ -44,7 +44,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `CastFlowJT-Licence-v${LICENSE_VERSION}.txt`;
+    a.download = `JT STUDIO 2026-Licence-v${LICENSE_VERSION}.txt`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -67,7 +67,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
             <FileText className="h-4 w-4 text-[#60A5FA] shrink-0" />
             <div className="min-w-0">
               <h2 className="font-[Manrope] text-base font-semibold text-white truncate">
-                Licence d’utilisation — CastFlowJT
+                Licence d’utilisation — JT STUDIO 2026
               </h2>
               <p className="font-mono text-[11px] text-[#94A3B8]">
                 CLUF / EULA · v{LICENSE_VERSION} · Mise à jour : {LICENSE_UPDATED_AT}
@@ -135,7 +135,7 @@ export const LicenseModal: React.FC<LicenseModalProps> = ({
               Contact officiel pour toute question, licence ou support :
             </span>
             <a
-              href={`mailto:${CONTACT_EMAIL}?subject=Contact%20CastFlowJT`}
+              href={`mailto:${CONTACT_EMAIL}?subject=Contact%20JT STUDIO 2026`}
               className="flex items-center gap-1.5 font-mono font-semibold text-[#60A5FA] hover:underline"
             >
               <Mail className="h-3.5 w-3.5" />

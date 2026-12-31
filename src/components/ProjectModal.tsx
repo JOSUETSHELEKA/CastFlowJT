@@ -51,7 +51,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
   onClose,
 }) => {
   const [nameDraft, setNameDraft] = useState(
-    currentProjectName || 'Mon projet CastFlowJT'
+    currentProjectName || 'Mon projet JT STUDIO 2026'
   );
   const [includeKeys, setIncludeKeys] = useState(false);
   const [savedFilename, setSavedFilename] = useState<string | null>(null);
@@ -65,7 +65,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    const clean = nameDraft.trim() || 'Mon projet CastFlowJT';
+    const clean = nameDraft.trim() || 'Mon projet JT STUDIO 2026';
     onChangeProjectName(clean);
     const payload = buildProjectPayload({
       projectName: clean,
@@ -333,7 +333,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
               </div>
             ) : (
               <p className="text-[11px] text-[#94A3B8]">
-                Sélectionnez un fichier <code className="text-[#E2E8F0]">.cfjt</code> (ou <code className="text-[#E2E8F0]">.json</code>) enregistré depuis n’importe quel ordinateur ou téléphone où CastFlowJT est installé.
+                Sélectionnez un fichier <code className="text-[#E2E8F0]">.cfjt</code> (ou <code className="text-[#E2E8F0]">.json</code>) enregistré depuis n’importe quel ordinateur ou téléphone où JT STUDIO 2026 est installé.
               </p>
             )}
           </div>

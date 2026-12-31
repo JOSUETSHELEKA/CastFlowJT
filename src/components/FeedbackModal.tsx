@@ -92,7 +92,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({ onClose }) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `CastFlowJT-Ameliorations.txt`;
+    a.download = `JT STUDIO 2026-Ameliorations.txt`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -102,9 +102,9 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({ onClose }) => {
   const mailtoBody = encodeURIComponent(
     items.length > 0
       ? formatFeedbackReport(items)
-      : `Bonjour,\n\nVoici une anomalie ou suggestion pour CastFlowJT :\n${title}\n${description}`
+      : `Bonjour,\n\nVoici une anomalie ou suggestion pour JT STUDIO 2026 :\n${title}\n${description}`
   );
-  const mailtoHref = `mailto:${CONTACT_EMAIL}?subject=${encodeURIComponent('CastFlowJT — Anomalies & améliorations')}&body=${mailtoBody}`;
+  const mailtoHref = `mailto:${CONTACT_EMAIL}?subject=${encodeURIComponent('JT STUDIO 2026 — Anomalies & améliorations')}&body=${mailtoBody}`;
 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4">
@@ -117,7 +117,7 @@ export const FeedbackModal: React.FC<FeedbackModalProps> = ({ onClose }) => {
                 Anomalies & améliorations ({items.length})
               </h2>
               <p className="text-[11px] text-[#94A3B8]">
-                Notez chaque anomalie constatée pour améliorer CastFlowJT au fil du temps.
+                Notez chaque anomalie constatée pour améliorer JT STUDIO 2026 au fil du temps.
               </p>
             </div>
           </div>

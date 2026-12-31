@@ -983,7 +983,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#262B34] bg-[#181C22] px-3.5 py-2.5 text-xs">
               <span className="text-[#94A3B8]">Contact & support :</span>
               <a
-                href={`mailto:${CONTACT_EMAIL}?subject=Support%20CastFlowJT`}
+                href={`mailto:${CONTACT_EMAIL}?subject=Support%20JT%20STUDIO%202026`}
                 className="flex items-center gap-1.5 font-mono font-medium text-[#60A5FA] hover:underline"
               >
                 <Mail className="h-3.5 w-3.5" />

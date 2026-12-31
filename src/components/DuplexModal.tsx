@@ -93,7 +93,7 @@ export const DuplexModal: React.FC<DuplexModalProps> = ({
     if (navigator.share) {
       try {
         await navigator.share({
-          title: 'Invitation Duplex CastFlowJT',
+          title: 'Invitation Duplex JT STUDIO 2026',
           text: 'Cliquez sur ce lien pour passer en direct en duplex avec le studio.',
           url: inviteUrl,
         });
