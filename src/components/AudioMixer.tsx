@@ -3,13 +3,15 @@ import {
   Headphones,
   Mic,
   MicOff,
+  Radio,
   SlidersHorizontal,
+  Tv,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { StudioAudioEngine } from '../engine/audioEngine';
 import { MediaDeviceOption } from '../engine/mediaManager';
-import { AudioChannelId, AudioChannelState } from '../types/studio';
+import { AudioBusSettings, AudioChannelId, AudioChannelState } from '../types/studio';
 
 interface AudioMixerProps {
   channels: AudioChannelState[];
@@ -24,6 +26,8 @@ interface AudioMixerProps {
   onOpenFilters: (id: AudioChannelId) => void;
   microphones?: MediaDeviceOption[];
   onSelectMicrophone?: (deviceId: string, label: string) => void;
+  audioBuses?: AudioBusSettings;
+  onUpdateAudioBuses?: (patch: Partial<AudioBusSettings>) => void;
   compact?: boolean;
 }
 
@@ -48,6 +52,8 @@ export const AudioMixer: React.FC<AudioMixerProps> = ({
   onOpenFilters,
   microphones = [],
   onSelectMicrophone,
+  audioBuses,
+  onUpdateAudioBuses,
   compact = false,
 }) => {
   const barRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -289,6 +295,99 @@ export const AudioMixer: React.FC<AudioMixerProps> = ({
           </div>
         );
       })}
+
+      {/* Independent Output Buses: decouple local audition from Studio, Radio & TV outputs */}
+      {audioBuses && onUpdateAudioBuses && (
+        <div className="mt-1 space-y-2 border-t border-[#262B34] pt-2.5">
+          <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+            <span>Sorties séparées (Bus)</span>
+            <span className="font-normal normal-case text-[#64748B]">0–200%</span>
+          </div>
+          {(
+            [
+              {
+                key: 'studio',
+                label: 'Logiciel / Direct',
+                gain: audioBuses.studioOutGain,
+                muted: audioBuses.studioOutMuted,
+                icon: <Volume2 className="h-3 w-3 text-[#60A5FA]" />,
+                gainField: 'studioOutGain' as const,
+                muteField: 'studioOutMuted' as const,
+              },
+              {
+                key: 'monitor',
+                label: 'Écoute locale (Casque)',
+                gain: audioBuses.monitorGain,
+                muted: audioBuses.monitorMuted,
+                icon: <Headphones className="h-3 w-3 text-amber-400" />,
+                gainField: 'monitorGain' as const,
+                muteField: 'monitorMuted' as const,
+              },
+              {
+                key: 'radio',
+                label: 'Sortie Radio',
+                gain: audioBuses.radioOutGain,
+                muted: audioBuses.radioOutMuted,
+                icon: <Radio className="h-3 w-3 text-pink-400" />,
+                gainField: 'radioOutGain' as const,
+                muteField: 'radioOutMuted' as const,
+              },
+              {
+                key: 'tv',
+                label: 'Sortie TV',
+                gain: audioBuses.tvOutGain,
+                muted: audioBuses.tvOutMuted,
+                icon: <Tv className="h-3 w-3 text-[#4ADE80]" />,
+                gainField: 'tvOutGain' as const,
+                muteField: 'tvOutMuted' as const,
+              },
+            ] as const
+          ).map((bus) => (
+            <div key={bus.key} className="space-y-1">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="flex items-center gap-1.5 truncate text-[#CBD5E1]">
+                  {bus.icon}
+                  <span className="truncate">{bus.label}</span>
+                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="w-9 text-right font-mono text-[10px] tabular-nums text-[#94A3B8]">
+                    {bus.muted ? '0%' : `${Math.round(bus.gain * 100)}%`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateAudioBuses({ [bus.muteField]: !bus.muted })}
+                    className={`flex h-5 w-5 items-center justify-center rounded transition-colors ${
+                      bus.muted
+                        ? 'bg-[#E53935]/20 text-[#F87171]'
+                        : 'text-[#64748B] hover:bg-[#232830] hover:text-white'
+                    }`}
+                    title={bus.muted ? `Réactiver ${bus.label}` : `Couper ${bus.label}`}
+                    aria-label={bus.muted ? `Réactiver ${bus.label}` : `Couper ${bus.label}`}
+                  >
+                    {bus.muted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
+                  </button>
+                </div>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={2}
+                step={0.05}
+                value={bus.muted ? 0 : bus.gain}
+                onChange={(e) => {
+                  const val = parseFloat(e.target.value);
+                  onUpdateAudioBuses({
+                    [bus.gainField]: val,
+                    [bus.muteField]: val === 0,
+                  });
+                }}
+                className="studio-slider w-full"
+                aria-label={bus.label}
+              />
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 };

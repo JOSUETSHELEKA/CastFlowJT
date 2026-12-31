@@ -39,6 +39,13 @@ function linearToDb(value: number): number {
 export class StudioAudioEngine {
   private ctx: AudioContext | null = null;
   private masterDest: MediaStreamAudioDestinationNode | null = null;
+  private masterBusGain: GainNode | null = null;
+  private monitorBusGain: GainNode | null = null;
+  private rawBroadcastDest: MediaStreamAudioDestinationNode | null = null;
+  private studioOutGain = 1.0;
+  private studioOutMuted = false;
+  private monitorOutGain = 1.0;
+  private monitorOutMuted = false;
   private channels = new Map<AudioChannelId, ChannelNodes>();
   private channelConfigs = new Map<AudioChannelId, AudioChannelState>();
   private guestSources = new Map<string, MediaStreamAudioSourceNode>();
@@ -47,6 +54,42 @@ export class StudioAudioEngine {
     MediaElementAudioSourceNode
   >();
   private mediaElementGains = new Map<string, GainNode>();
+
+  public setBusGains(opts: {
+    studioOutGain?: number;
+    studioOutMuted?: boolean;
+    monitorGain?: number;
+    monitorMuted?: boolean;
+  }): void {
+    if (typeof opts.studioOutGain === 'number') {
+      this.studioOutGain = Math.max(0, Math.min(2.0, opts.studioOutGain));
+    }
+    if (typeof opts.studioOutMuted === 'boolean') {
+      this.studioOutMuted = opts.studioOutMuted;
+    }
+    if (typeof opts.monitorGain === 'number') {
+      this.monitorOutGain = Math.max(0, Math.min(2.0, opts.monitorGain));
+    }
+    if (typeof opts.monitorMuted === 'boolean') {
+      this.monitorOutMuted = opts.monitorMuted;
+    }
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    if (this.masterBusGain) {
+      this.masterBusGain.gain.setTargetAtTime(
+        this.studioOutMuted ? 0 : this.studioOutGain,
+        now,
+        0.02
+      );
+    }
+    if (this.monitorBusGain) {
+      this.monitorBusGain.gain.setTargetAtTime(
+        this.monitorOutMuted ? 0 : this.monitorOutGain,
+        now,
+        0.02
+      );
+    }
+  }
 
   public attachMediaElement(
     key: string,
@@ -68,10 +111,15 @@ export class StudioAudioEngine {
     if (!gain) {
       gain = ctx.createGain();
       src.connect(gain);
-      if (this.masterDest) {
-        gain.connect(this.masterDest);
+      if (this.masterBusGain) {
+        gain.connect(this.masterBusGain);
       }
-      gain.connect(ctx.destination);
+      if (this.rawBroadcastDest) {
+        gain.connect(this.rawBroadcastDest);
+      }
+      if (this.monitorBusGain) {
+        gain.connect(this.monitorBusGain);
+      }
       this.mediaElementGains.set(key, gain);
     }
     el.muted = false;
@@ -109,10 +157,15 @@ export class StudioAudioEngine {
     this.detachGuestStream(guestId);
     const audioOnly = new MediaStream(stream.getAudioTracks());
     const src = ctx.createMediaStreamSource(audioOnly);
-    if (this.masterDest) {
-      src.connect(this.masterDest);
+    if (this.masterBusGain) {
+      src.connect(this.masterBusGain);
     }
-    src.connect(ctx.destination);
+    if (this.rawBroadcastDest) {
+      src.connect(this.rawBroadcastDest);
+    }
+    if (this.monitorBusGain) {
+      src.connect(this.monitorBusGain);
+    }
     this.guestSources.set(guestId, src);
   }
 
@@ -136,6 +189,14 @@ export class StudioAudioEngine {
           .webkitAudioContext;
       this.ctx = new AudioCtx({ latencyHint: 'interactive' });
       this.masterDest = this.ctx.createMediaStreamDestination();
+      this.rawBroadcastDest = this.ctx.createMediaStreamDestination();
+      this.masterBusGain = this.ctx.createGain();
+      this.masterBusGain.gain.value = this.studioOutMuted ? 0 : this.studioOutGain;
+      this.masterBusGain.connect(this.masterDest);
+
+      this.monitorBusGain = this.ctx.createGain();
+      this.monitorBusGain.gain.value = this.monitorOutMuted ? 0 : this.monitorOutGain;
+      this.monitorBusGain.connect(this.ctx.destination);
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
@@ -203,11 +264,17 @@ export class StudioAudioEngine {
     compressor.connect(faderGain);
     faderGain.connect(postAnalyser);
 
-    if (this.masterDest) {
-      faderGain.connect(this.masterDest);
+    // Route independently to Master Output, Raw Broadcast Mix (Radio/TV), and Local Monitor Bus
+    if (this.masterBusGain) {
+      faderGain.connect(this.masterBusGain);
+    }
+    if (this.rawBroadcastDest) {
+      faderGain.connect(this.rawBroadcastDest);
     }
     faderGain.connect(monitorGain);
-    monitorGain.connect(ctx.destination);
+    if (this.monitorBusGain) {
+      monitorGain.connect(this.monitorBusGain);
+    }
 
     const nodes: ChannelNodes = {
       source: null,
@@ -360,10 +427,11 @@ export class StudioAudioEngine {
    */
   public startMasterPcmTap(
     onChunk: (pcmInt16: Int16Array, level: number) => void,
-    targetSampleRate = 24000
+    targetSampleRate = 24000,
+    getOutputGain?: () => number
   ): { stop: () => void; sampleRate: number } | null {
-    const stream = this.ensureMasterAudioStream();
-    const ctx = this.ctx;
+    const ctx = this.ensureContext();
+    const stream = this.rawBroadcastDest ? this.rawBroadcastDest.stream : this.masterDest?.stream;
     if (!stream || !ctx || stream.getAudioTracks().length === 0) {
       return null;
     }
@@ -381,6 +449,7 @@ export class StudioAudioEngine {
       const right = ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : left;
       const outLen = Math.max(1, Math.floor(left.length / ratio));
       const pcm = new Int16Array(outLen);
+      const busGain = getOutputGain ? Math.max(0, Math.min(2.5, getOutputGain())) : 1.0;
       let sumSq = 0;
       for (let i = 0; i < outLen; i++) {
         const start = Math.floor(i * ratio);
@@ -389,7 +458,12 @@ export class StudioAudioEngine {
         for (let j = start; j < end; j++) {
           acc += 0.5 * (left[j] + right[j]);
         }
-        const sample = Math.max(-1, Math.min(1, acc / (end - start)));
+        let sample = (acc / (end - start)) * busGain;
+        // Soft limiter prevents harsh clipping when operator boosts listener output > 100%
+        if (sample > 0.9 || sample < -0.9) {
+          sample = Math.tanh(sample);
+        }
+        sample = Math.max(-1, Math.min(1, sample));
         sumSq += sample * sample;
         pcm[i] = sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767);
       }

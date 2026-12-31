@@ -181,6 +181,7 @@ import {
 import { useBibleSpeechListener } from './hooks/useBibleSpeechListener';
 import {
   AspectRatioMode,
+  AudioBusSettings,
   AudioChannelId,
   AudioChannelState,
   AudioFilterSettings,
@@ -611,6 +612,79 @@ export default function App() {
     position: 'bottom',
     label: 'EN DIRECT · COMMENTAIRES',
   });
+  const DEFAULT_AUDIO_BUSES: AudioBusSettings = {
+    studioOutGain: 1.0,
+    studioOutMuted: false,
+    monitorGain: 1.0,
+    monitorMuted: false,
+    radioOutGain: 1.0,
+    radioOutMuted: false,
+    radioMonitorGain: 0.85,
+    radioMonitorMuted: false,
+    tvOutGain: 1.0,
+    tvOutMuted: false,
+    tvMonitorGain: 0.85,
+    tvMonitorMuted: false,
+  };
+  const [audioBuses, setAudioBuses] = useState<AudioBusSettings>(() => {
+    try {
+      const raw = localStorage.getItem('jtstudio-audio-buses');
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<AudioBusSettings>;
+        return { ...DEFAULT_AUDIO_BUSES, ...parsed };
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_AUDIO_BUSES;
+  });
+  const audioBusesRef = useRef<AudioBusSettings>(audioBuses);
+  const autoDjMonitorGainRef = useRef<GainNode | null>(null);
+  const tvPlaylistMonitorGainRef = useRef<GainNode | null>(null);
+
+  const handleUpdateAudioBuses = useCallback((patch: Partial<AudioBusSettings>) => {
+    setAudioBuses((prev) => {
+      const next = { ...prev, ...patch };
+      audioBusesRef.current = next;
+      try {
+        localStorage.setItem('jtstudio-audio-buses', JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      audioEngineRef.current?.setBusGains({
+        studioOutGain: next.studioOutGain,
+        studioOutMuted: next.studioOutMuted,
+        monitorGain: next.monitorGain,
+        monitorMuted: next.monitorMuted,
+      });
+      if (autoDjMonitorGainRef.current && autoDjCtxRef.current) {
+        autoDjMonitorGainRef.current.gain.setTargetAtTime(
+          next.radioMonitorMuted ? 0 : next.radioMonitorGain,
+          autoDjCtxRef.current.currentTime,
+          0.02
+        );
+      }
+      if (tvPlaylistMonitorGainRef.current && tvPlaylistAudioCtxRef.current) {
+        tvPlaylistMonitorGainRef.current.gain.setTargetAtTime(
+          next.tvMonitorMuted ? 0 : next.tvMonitorGain,
+          tvPlaylistAudioCtxRef.current.currentTime,
+          0.02
+        );
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    audioBusesRef.current = audioBuses;
+    audioEngineRef.current?.setBusGains({
+      studioOutGain: audioBuses.studioOutGain,
+      studioOutMuted: audioBuses.studioOutMuted,
+      monitorGain: audioBuses.monitorGain,
+      monitorMuted: audioBuses.monitorMuted,
+    });
+  }, [audioBuses]);
+
   const [radioOnAir, setRadioOnAir] = useState(false);
   const [radioWsStatus, setRadioWsStatus] = useState<
     'connecting' | 'connected' | 'reconnecting' | 'offline'
@@ -2176,16 +2250,20 @@ export default function App() {
         let lastUiMeter = 0;
 
         if (source === 'studio') {
-          const tap = audioEngineRef.current?.startMasterPcmTap((pcm, rms) => {
-            if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 512 * 1024) {
-              sendTaggedBinary(ws, 0x01, new Uint8Array(pcm.buffer));
-            }
-            const now = performance.now();
-            if (now - lastUiMeter > 90) {
-              lastUiMeter = now;
-              setRadioAudioLevel(rms);
-            }
-          }, TARGET_RATE);
+          const tap = audioEngineRef.current?.startMasterPcmTap(
+            (pcm, rms) => {
+              if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 512 * 1024) {
+                sendTaggedBinary(ws, 0x01, new Uint8Array(pcm.buffer));
+              }
+              const now = performance.now();
+              if (now - lastUiMeter > 90) {
+                lastUiMeter = now;
+                setRadioAudioLevel(rms);
+              }
+            },
+            TARGET_RATE,
+            () => (audioBusesRef.current.radioOutMuted ? 0 : audioBusesRef.current.radioOutGain)
+          );
           if (!tap) {
             showToast('Impossible de capter le mixeur audio.', 'error');
             handleStopRadio(true);
@@ -2202,6 +2280,13 @@ export default function App() {
           const ctx = new Ctx({ latencyHint: 'playback' });
           autoDjCtxRef.current = ctx;
           const srcNode = ctx.createMediaElementSource(audioEl);
+          // Independent local monitor gain node so operator can lower local audition without lowering listener output
+          const localMonGain = ctx.createGain();
+          localMonGain.gain.value = audioBusesRef.current.radioMonitorMuted
+            ? 0
+            : audioBusesRef.current.radioMonitorGain;
+          autoDjMonitorGainRef.current = localMonGain;
+
           const processor = ctx.createScriptProcessor(4096, 2, 1);
           const silentGain = ctx.createGain();
           silentGain.gain.value = 0;
@@ -2213,13 +2298,18 @@ export default function App() {
               ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : left;
             const outLen = Math.max(1, Math.floor(left.length / ratio));
             const pcm = new Int16Array(outLen);
+            const outBusGain = audioBusesRef.current.radioOutMuted
+              ? 0
+              : Math.max(0, Math.min(2.5, audioBusesRef.current.radioOutGain));
             let sumSq = 0;
             for (let i = 0; i < outLen; i++) {
               const start = Math.floor(i * ratio);
               const end = Math.min(left.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
               let acc = 0;
               for (let j = start; j < end; j++) acc += 0.5 * (left[j] + right[j]);
-              const sample = Math.max(-1, Math.min(1, acc / (end - start)));
+              let sample = (acc / (end - start)) * outBusGain;
+              if (sample > 0.9 || sample < -0.9) sample = Math.tanh(sample);
+              sample = Math.max(-1, Math.min(1, sample));
               sumSq += sample * sample;
               pcm[i] = sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767);
             }
@@ -2233,15 +2323,18 @@ export default function App() {
             }
           };
 
-          srcNode.connect(ctx.destination);
+          srcNode.connect(localMonGain);
+          localMonGain.connect(ctx.destination);
           srcNode.connect(processor);
           processor.connect(silentGain);
           silentGain.connect(ctx.destination);
 
           radioPcmStopRef.current = () => {
+            autoDjMonitorGainRef.current = null;
             try {
               processor.onaudioprocess = null;
               srcNode.disconnect();
+              localMonGain.disconnect();
               processor.disconnect();
               silentGain.disconnect();
             } catch {
@@ -2437,16 +2530,20 @@ export default function App() {
       let lastMeter = 0;
 
       if (mode === 'program') {
-        const tap = audioEngineRef.current?.startMasterPcmTap((pcm, rms) => {
-          if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 512 * 1024) {
-            sendTaggedBinary(ws, 0x01, new Uint8Array(pcm.buffer));
-          }
-          const now = performance.now();
-          if (now - lastMeter > 90) {
-            lastMeter = now;
-            setTvAudioLevel(rms);
-          }
-        }, TARGET_RATE);
+        const tap = audioEngineRef.current?.startMasterPcmTap(
+          (pcm, rms) => {
+            if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 512 * 1024) {
+              sendTaggedBinary(ws, 0x01, new Uint8Array(pcm.buffer));
+            }
+            const now = performance.now();
+            if (now - lastMeter > 90) {
+              lastMeter = now;
+              setTvAudioLevel(rms);
+            }
+          },
+          TARGET_RATE,
+          () => (audioBusesRef.current.tvOutMuted ? 0 : audioBusesRef.current.tvOutGain)
+        );
         if (tap) tvPcmStopRef.current = tap.stop;
         return;
       }
@@ -2467,6 +2564,13 @@ export default function App() {
           tvPlaylistMediaSrcRef.current = ctx.createMediaElementSource(videoEl);
         }
         const srcNode = tvPlaylistMediaSrcRef.current;
+        // Independent local monitor gain node so operator can lower local audition without lowering TV viewer output
+        const localMonGain = ctx.createGain();
+        localMonGain.gain.value = audioBusesRef.current.tvMonitorMuted
+          ? 0
+          : audioBusesRef.current.tvMonitorGain;
+        tvPlaylistMonitorGainRef.current = localMonGain;
+
         const processor = ctx.createScriptProcessor(4096, 2, 1);
         const silentGain = ctx.createGain();
         silentGain.gain.value = 0;
@@ -2479,13 +2583,18 @@ export default function App() {
             ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : left;
           const outLen = Math.max(1, Math.floor(left.length / ratio));
           const pcm = new Int16Array(outLen);
+          const outBusGain = audioBusesRef.current.tvOutMuted
+            ? 0
+            : Math.max(0, Math.min(2.5, audioBusesRef.current.tvOutGain));
           let sumSq = 0;
           for (let i = 0; i < outLen; i++) {
             const start = Math.floor(i * ratio);
             const end = Math.min(left.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
             let acc = 0;
             for (let j = start; j < end; j++) acc += 0.5 * (left[j] + right[j]);
-            const sample = Math.max(-1, Math.min(1, acc / (end - start)));
+            let sample = (acc / (end - start)) * outBusGain;
+            if (sample > 0.9 || sample < -0.9) sample = Math.tanh(sample);
+            sample = Math.max(-1, Math.min(1, sample));
             sumSq += sample * sample;
             pcm[i] = sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767);
           }
@@ -2499,18 +2608,22 @@ export default function App() {
           }
         };
 
-        srcNode.connect(ctx.destination);
+        srcNode.connect(localMonGain);
+        localMonGain.connect(ctx.destination);
         srcNode.connect(processor);
         processor.connect(silentGain);
         silentGain.connect(ctx.destination);
         void ctx.resume();
 
         tvPcmStopRef.current = () => {
+          tvPlaylistMonitorGainRef.current = null;
           try {
             processor.onaudioprocess = null;
             processor.disconnect();
             silentGain.disconnect();
+            localMonGain.disconnect();
             srcNode.disconnect(processor);
+            srcNode.disconnect(localMonGain);
           } catch {
             // ignore
           }
@@ -8321,6 +8434,8 @@ export default function App() {
           onOpenFilters={(id) => setActiveFilterChannelId(id)}
           microphones={availableMics}
           onSelectMicrophone={handleSelectMicDevice}
+          audioBuses={audioBuses}
+          onUpdateAudioBuses={handleUpdateAudioBuses}
         />
       </div>
     </div>
@@ -10559,6 +10674,8 @@ export default function App() {
           stationSlogan={radioStationSlogan}
           nowPlaying={radioNowPlaying}
           tracks={radioTracks}
+          audioBuses={audioBuses}
+          onUpdateAudioBuses={handleUpdateAudioBuses}
           onUpdateStation={handleUpdateRadioStation}
           onAddTracks={handleAddRadioTracks}
           onRemoveTrack={handleRemoveRadioTrack}
@@ -10582,6 +10699,8 @@ export default function App() {
           nowPlaying={tvNowPlaying}
           bitrateKbps={tvBitrateKbps}
           radioOnAir={radioOnAir}
+          audioBuses={audioBuses}
+          onUpdateAudioBuses={handleUpdateAudioBuses}
           broadcastMode={tvBroadcastMode}
           videoPlaylist={tvVideoPlaylist}
           activeVideoId={tvActiveVideoId}

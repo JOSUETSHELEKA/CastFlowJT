@@ -622,3 +622,19 @@ export interface WhatsAppContact {
   note?: string;
 }
 
+export interface AudioBusSettings {
+  studioOutGain: number; // 0..2 (Sortie Logiciel / Direct)
+  studioOutMuted: boolean;
+  monitorGain: number; // 0..2 (Écoute locale / Casque Régie)
+  monitorMuted: boolean;
+  radioOutGain: number; // 0..2 (Sortie Auditeurs Radio)
+  radioOutMuted: boolean;
+  radioMonitorGain: number; // 0..2 (Écoute locale Auto-DJ Radio)
+  radioMonitorMuted: boolean;
+  tvOutGain: number; // 0..2 (Sortie Téléspectateurs TV)
+  tvOutMuted: boolean;
+  tvMonitorGain: number; // 0..2 (Écoute locale Programme Vidéo TV)
+  tvMonitorMuted: boolean;
+}
+
+

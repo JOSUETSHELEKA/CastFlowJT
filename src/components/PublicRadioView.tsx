@@ -34,13 +34,18 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
   const nextPlayTimeRef = useRef<number>(0);
   const sampleRateRef = useRef<number>(24000);
   const playingRef = useRef<boolean>(false);
+  const useNativeStreamRef = useRef<boolean>(true);
+  const [streamMode, setStreamMode] = useState<'native' | 'ws-fallback'>('native');
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
 
-  // Legacy WebM fallback refs
+  // Primary native <audio> element (keeps playing when phone locks / screen sleeps!)
+  const nativeAudioRef = useRef<HTMLAudioElement | null>(null);
+  // Fallback Web Audio -> MediaStream -> <audio> bridge
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const sbRef = useRef<SourceBuffer | null>(null);
   const webmQueueRef = useRef<ArrayBuffer[]>([]);
+  const msDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
 
   const ensureAudioCtx = () => {
     if (!audioCtxRef.current) {
@@ -50,7 +55,18 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
       const ctx = new Ctx({ latencyHint: 'playback' });
       const gain = ctx.createGain();
       gain.gain.value = muted ? 0 : volume;
-      gain.connect(ctx.destination);
+      // Route Web Audio fallback through MediaStreamDestination -> <audio> when supported
+      // so mobile OS treats it as continuous background media playback
+      try {
+        const msDest = ctx.createMediaStreamDestination();
+        gain.connect(msDest);
+        msDestRef.current = msDest;
+        if (audioElRef.current) {
+          audioElRef.current.srcObject = msDest.stream;
+        }
+      } catch {
+        gain.connect(ctx.destination);
+      }
       audioCtxRef.current = ctx;
       gainNodeRef.current = gain;
       nextPlayTimeRef.current = ctx.currentTime + 0.15;
@@ -63,6 +79,38 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
     return audioCtxRef.current;
   };
 
+  const startNativeAudio = () => {
+    const el = nativeAudioRef.current;
+    if (!el) return false;
+    try {
+      const streamUrl = `/api/radio/stream/${encodeURIComponent(roomId)}?t=${Date.now()}`;
+      el.src = streamUrl;
+      el.volume = muted ? 0 : volume;
+      el.muted = muted;
+      el.load();
+      void el
+        .play()
+        .then(() => {
+          setNeedsInteraction(false);
+        })
+        .catch(() => {
+          // If autoplay or stream blocked, switch gracefully to WS PCM fallback
+          if (playingRef.current) {
+            useNativeStreamRef.current = false;
+            setStreamMode('ws-fallback');
+            const ctx = ensureAudioCtx();
+            nextPlayTimeRef.current = ctx.currentTime + 0.2;
+            if (audioElRef.current && msDestRef.current) {
+              void audioElRef.current.play().catch(() => setNeedsInteraction(true));
+            }
+          }
+        });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const schedulePcmChunk = (bytes: Uint8Array) => {
     if (bytes.byteLength < 2) return;
     // Copy to aligned buffer for Int16Array
@@ -71,7 +119,7 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
     const int16 = new Int16Array(copy.buffer);
     if (int16.length === 0) return;
 
-    // Visual VU level always updates even before user hits Play
+    // Visual VU level always updates even when native <audio> handles playback
     let sumSq = 0;
     for (let i = 0; i < int16.length; i += 4) {
       const v = int16[i] / 32768;
@@ -81,7 +129,8 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
     setLevel(rms);
     setPacketCount((c) => c + 1);
 
-    if (!playingRef.current) return;
+    // Avoid double-playing when native HTTP WAV stream is active for background playback
+    if (!playingRef.current || useNativeStreamRef.current) return;
     const ctx = audioCtxRef.current;
     const gain = gainNodeRef.current;
     if (!ctx || !gain || ctx.state !== 'running') {
@@ -101,7 +150,7 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
     src.connect(gain);
 
     const now = ctx.currentTime;
-    // Keep a healthy 150ms–1.2s jitter buffer so sound never crackles or drifts
+    // Keep a healthy 150ms–1.5s jitter buffer so sound never crackles or drifts
     if (nextPlayTimeRef.current < now + 0.04 || nextPlayTimeRef.current > now + 2.0) {
       nextPlayTimeRef.current = now + 0.22;
     }
@@ -255,9 +304,14 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
       if (pingTimer) window.clearInterval(pingTimer);
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
       wsRef.current?.close();
+      if (nativeAudioRef.current) {
+        nativeAudioRef.current.pause();
+        nativeAudioRef.current.src = '';
+      }
       if (audioElRef.current) {
         audioElRef.current.pause();
         audioElRef.current.src = '';
+        audioElRef.current.srcObject = null;
       }
       if (audioCtxRef.current) {
         void audioCtxRef.current.close().catch(() => {});
@@ -274,27 +328,84 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
         0.02
       );
     }
+    if (nativeAudioRef.current) {
+      nativeAudioRef.current.volume = muted ? 0 : volume;
+      nativeAudioRef.current.muted = muted;
+    }
     if (audioElRef.current) {
       audioElRef.current.volume = muted ? 0 : volume;
+      audioElRef.current.muted = muted;
     }
   }, [volume, muted]);
+
+  // Keep OS lock-screen / Media Session metadata & controls synced for background listening
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: nowPlaying || 'Direct 24h/24',
+        artist: stationName,
+        album: slogan || 'Radio en direct',
+      });
+      navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
+      navigator.mediaSession.setActionHandler('play', () => {
+        if (!playingRef.current) togglePlay();
+      });
+      navigator.mediaSession.setActionHandler('pause', () => {
+        if (playingRef.current) togglePlay();
+      });
+      navigator.mediaSession.setActionHandler('stop', () => {
+        if (playingRef.current) togglePlay();
+      });
+    } catch {
+      // Media Session not supported on this browser
+    }
+  });
+
+  // Auto-recover native audio stream if phone wakes from sleep and connection dropped
+  useEffect(() => {
+    const onVisibility = () => {
+      if (
+        document.visibilityState === 'visible' &&
+        playingRef.current &&
+        useNativeStreamRef.current &&
+        nativeAudioRef.current &&
+        nativeAudioRef.current.paused
+      ) {
+        startNativeAudio();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  });
 
   const togglePlay = () => {
     if (playing) {
       playingRef.current = false;
       setPlaying(false);
+      if (nativeAudioRef.current) {
+        nativeAudioRef.current.pause();
+        nativeAudioRef.current.src = '';
+      }
       audioElRef.current?.pause();
       if (audioCtxRef.current && audioCtxRef.current.state === 'running') {
         void audioCtxRef.current.suspend().catch(() => {});
       }
     } else {
-      const ctx = ensureAudioCtx();
-      nextPlayTimeRef.current = ctx.currentTime + 0.18;
       playingRef.current = true;
       setPlaying(true);
       setNeedsInteraction(false);
-      if (audioElRef.current?.src) {
-        void audioElRef.current.play().catch(() => {});
+      useNativeStreamRef.current = true;
+      setStreamMode('native');
+      const ok = startNativeAudio();
+      if (!ok) {
+        useNativeStreamRef.current = false;
+        setStreamMode('ws-fallback');
+        const ctx = ensureAudioCtx();
+        nextPlayTimeRef.current = ctx.currentTime + 0.18;
+        if (audioElRef.current) {
+          void audioElRef.current.play().catch(() => {});
+        }
       }
     }
   };
@@ -309,6 +420,24 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
 
   return (
     <div className="flex min-h-screen flex-col items-center justify-center bg-gradient-to-br from-[#090B11] via-[#1B1028] to-[#0B1220] p-4 text-white select-none">
+      {/* Primary native HTTP audio stream: keeps playing natively when phone locks or goes to sleep */}
+      <audio
+        ref={nativeAudioRef}
+        playsInline
+        preload="none"
+        onError={() => {
+          if (playingRef.current && useNativeStreamRef.current) {
+            useNativeStreamRef.current = false;
+            setStreamMode('ws-fallback');
+            const ctx = ensureAudioCtx();
+            nextPlayTimeRef.current = ctx.currentTime + 0.2;
+            if (audioElRef.current) {
+              void audioElRef.current.play().catch(() => setNeedsInteraction(true));
+            }
+          }
+        }}
+        className="hidden"
+      />
       <audio ref={audioElRef} playsInline className="hidden" />
       <div className="w-full max-w-md rounded-2xl border border-pink-500/30 bg-[#12141E]/95 p-6 shadow-2xl backdrop-blur-md">
         <div className="flex items-center justify-between">
@@ -434,7 +563,12 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
           </button>
         </div>
 
-        <p className="mt-4 text-center text-[10px] text-[#64748B]">
+        <p className="mt-4 text-center text-[10px] text-[#94A3B8]">
+          {streamMode === 'native'
+            ? 'Écoute continue même téléphone verrouillé ou en veille'
+            : 'Mode secours actif · Gardez la page ouverte si nécessaire'}
+        </p>
+        <p className="mt-1 text-center text-[10px] text-[#64748B]">
           Espace auditeur · {stationName}
         </p>
       </div>

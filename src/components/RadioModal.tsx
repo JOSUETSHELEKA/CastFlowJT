@@ -11,9 +11,11 @@ import {
   Trash2,
   Upload,
   Users,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
-import { RadioTrack } from '../types/studio';
+import { AudioBusSettings, RadioTrack } from '../types/studio';
 
 interface RadioModalProps {
   roomId: string;
@@ -25,6 +27,8 @@ interface RadioModalProps {
   stationSlogan: string;
   nowPlaying: string;
   tracks: RadioTrack[];
+  audioBuses?: AudioBusSettings;
+  onUpdateAudioBuses?: (patch: Partial<AudioBusSettings>) => void;
   onUpdateStation: (patch: {
     stationName?: string;
     stationSlogan?: string;
@@ -47,6 +51,8 @@ export const RadioModal: React.FC<RadioModalProps> = ({
   stationSlogan,
   nowPlaying,
   tracks,
+  audioBuses,
+  onUpdateAudioBuses,
   onUpdateStation,
   onAddTracks,
   onRemoveTrack,
@@ -208,6 +214,106 @@ export const RadioModal: React.FC<RadioModalProps> = ({
                       Aucun son détecté : activez votre micro, lancez un média ou utilisez le mode Auto-DJ.
                     </p>
                   )}
+                </div>
+              )}
+
+              {audioBuses && onUpdateAudioBuses && (
+                <div className="space-y-2.5 rounded-lg border border-[#2C333F] bg-[#0D1015] p-3">
+                  <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wide text-[#94A3B8]">
+                    <span>Gestion du son Radio (séparé)</span>
+                    <span className="font-normal normal-case text-[#64748B]">0–200%</span>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="flex items-center gap-1.5 text-pink-200 font-medium">
+                        <Radio className="h-3.5 w-3.5 text-pink-400" />
+                        Sortie Auditeurs
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="w-10 text-right font-mono text-[10px] text-[#CBD5E1]">
+                          {audioBuses.radioOutMuted ? '0%' : `${Math.round(audioBuses.radioOutGain * 100)}%`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onUpdateAudioBuses({ radioOutMuted: !audioBuses.radioOutMuted })}
+                          className={`rounded p-1 ${audioBuses.radioOutMuted ? 'bg-[#E53935]/20 text-[#F87171]' : 'text-[#94A3B8] hover:text-white'}`}
+                          title={audioBuses.radioOutMuted ? 'Réactiver sortie auditeurs' : 'Couper sortie auditeurs'}
+                        >
+                          {audioBuses.radioOutMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={2}
+                      step={0.05}
+                      value={audioBuses.radioOutMuted ? 0 : audioBuses.radioOutGain}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        onUpdateAudioBuses({ radioOutGain: v, radioOutMuted: v === 0 });
+                      }}
+                      className="studio-slider w-full"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="flex items-center gap-1.5 text-amber-200 font-medium">
+                        <Headphones className="h-3.5 w-3.5 text-amber-400" />
+                        {mode === 'autodj' ? 'Écoute locale Auto-DJ' : 'Écoute locale (Casque)'}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="w-10 text-right font-mono text-[10px] text-[#CBD5E1]">
+                          {(mode === 'autodj' ? audioBuses.radioMonitorMuted : audioBuses.monitorMuted)
+                            ? '0%'
+                            : `${Math.round((mode === 'autodj' ? audioBuses.radioMonitorGain : audioBuses.monitorGain) * 100)}%`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            mode === 'autodj'
+                              ? onUpdateAudioBuses({ radioMonitorMuted: !audioBuses.radioMonitorMuted })
+                              : onUpdateAudioBuses({ monitorMuted: !audioBuses.monitorMuted })
+                          }
+                          className={`rounded p-1 ${(mode === 'autodj' ? audioBuses.radioMonitorMuted : audioBuses.monitorMuted) ? 'bg-[#E53935]/20 text-[#F87171]' : 'text-[#94A3B8] hover:text-white'}`}
+                          title="Couper / réactiver l’écoute locale"
+                        >
+                          {(mode === 'autodj' ? audioBuses.radioMonitorMuted : audioBuses.monitorMuted) ? (
+                            <VolumeX className="h-3.5 w-3.5" />
+                          ) : (
+                            <Volume2 className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={2}
+                      step={0.05}
+                      value={
+                        mode === 'autodj'
+                          ? audioBuses.radioMonitorMuted
+                            ? 0
+                            : audioBuses.radioMonitorGain
+                          : audioBuses.monitorMuted
+                            ? 0
+                            : audioBuses.monitorGain
+                      }
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        if (mode === 'autodj') {
+                          onUpdateAudioBuses({ radioMonitorGain: v, radioMonitorMuted: v === 0 });
+                        } else {
+                          onUpdateAudioBuses({ monitorGain: v, monitorMuted: v === 0 });
+                        }
+                      }}
+                      className="studio-slider w-full"
+                    />
+                  </div>
+                  <p className="text-[10px] text-[#64748B]">
+                    Baissez ou coupez votre écoute locale sans diminuer le son envoyé aux auditeurs.
+                  </p>
                 </div>
               )}
 

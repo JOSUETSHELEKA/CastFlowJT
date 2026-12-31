@@ -2012,6 +2012,7 @@ async function startServer() {
     hostWs: WebSocket | null;
     hostDisconnectTimer: ReturnType<typeof setTimeout> | null;
     listeners: Set<WebSocket>;
+    httpListeners: Set<{ res: import('express').Response; lastWriteAt: number; alive: boolean }>;
     onAir: boolean;
     stationName: string;
     stationSlogan: string;
@@ -2028,6 +2029,55 @@ async function startServer() {
     maxPayload: 512 * 1024,
   });
 
+  const buildStreamingWavHeader = (sampleRate: number): Buffer => {
+    const numChannels = 1;
+    const bitsPerSample = 16;
+    const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+    const blockAlign = numChannels * (bitsPerSample / 8);
+    const dataSize = 0x7ffff000; // ~2GB streaming hint for continuous iOS/Android/desktop playback
+    const buf = Buffer.alloc(44);
+    buf.write('RIFF', 0);
+    buf.writeUInt32LE(dataSize + 36, 4);
+    buf.write('WAVE', 8);
+    buf.write('fmt ', 12);
+    buf.writeUInt32LE(16, 16); // PCM chunk size
+    buf.writeUInt16LE(1, 20); // PCM format
+    buf.writeUInt16LE(numChannels, 22);
+    buf.writeUInt32LE(sampleRate, 24);
+    buf.writeUInt32LE(byteRate, 28);
+    buf.writeUInt16LE(blockAlign, 32);
+    buf.writeUInt16LE(bitsPerSample, 34);
+    buf.write('data', 36);
+    buf.writeUInt32LE(dataSize, 40);
+    return buf;
+  };
+
+  const getOrCreateRadioRoom = (rid: string): RadioRoomState => {
+    let room = radioRooms.get(rid);
+    if (!room) {
+      room = {
+        hostWs: null,
+        hostDisconnectTimer: null,
+        listeners: new Set(),
+        httpListeners: new Set(),
+        onAir: false,
+        stationName: 'JT STUDIO 2026 Radio',
+        stationSlogan: '24h/24 en direct',
+        nowPlaying: 'En attente de la mise en onde...',
+        sampleRate: 24000,
+        audioMode: 'pcm',
+        lastAudioAt: 0,
+        lastChunks: [],
+        initChunk: null,
+      };
+      radioRooms.set(rid, room);
+    }
+    return room;
+  };
+
+  const getRadioListenerCount = (room: RadioRoomState): number =>
+    room.listeners.size + room.httpListeners.size;
+
   const broadcastRadioMeta = (room: RadioRoomState) => {
     const audioActive = room.onAir && Date.now() - room.lastAudioAt < 4000;
     const payload = JSON.stringify({
@@ -2039,7 +2089,7 @@ async function startServer() {
       nowPlaying: room.nowPlaying,
       sampleRate: room.sampleRate,
       audioMode: room.audioMode,
-      listeners: room.listeners.size,
+      listeners: getRadioListenerCount(room),
     });
     if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
       room.hostWs.send(payload);
@@ -2067,8 +2117,83 @@ async function startServer() {
       stationSlogan: room.stationSlogan,
       nowPlaying: room.nowPlaying,
       sampleRate: room.sampleRate,
-      listeners: room.listeners.size,
+      listeners: getRadioListenerCount(room),
     });
+  });
+
+  // Native HTTP continuous audio/wav stream for locked-screen / background mobile listening
+  app.get('/api/radio/stream/:roomId', (req, res) => {
+    const rid = req.params.roomId;
+    if (!ROOM_ID_RE.test(rid)) {
+      res.status(400).end('Invalid roomId');
+      return;
+    }
+    const room = getOrCreateRadioRoom(rid);
+    const rate = room.sampleRate || 24000;
+
+    res.status(200);
+    res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('Accept-Ranges', 'none');
+    res.flushHeaders();
+
+    // Write streaming RIFF/WAVE header immediately
+    res.write(buildStreamingWavHeader(rate));
+
+    const entry = { res, lastWriteAt: Date.now(), alive: true };
+    room.httpListeners.add(entry);
+    broadcastRadioMeta(room);
+
+    // Warm-start with recent PCM chunks so sound starts instantly
+    if (room.onAir && room.audioMode === 'pcm' && room.lastChunks.length > 0) {
+      for (const ch of room.lastChunks.slice(-4)) {
+        if (ch.length > 1) {
+          try {
+            res.write(ch.subarray(1));
+            entry.lastWriteAt = Date.now();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    // Keepalive silence packets prevent iOS Safari / Android Chrome from stalling during brief silences
+    const silenceBytes = Math.max(1600, Math.floor((rate * 2) / 10)); // 100ms mono 16-bit silence
+    const silenceBuf = Buffer.alloc(silenceBytes);
+    const keepaliveTimer = setInterval(() => {
+      if (!entry.alive || res.writableEnded || res.destroyed) return;
+      if (Date.now() - entry.lastWriteAt >= 180) {
+        try {
+          res.write(silenceBuf);
+          entry.lastWriteAt = Date.now();
+        } catch {
+          entry.alive = false;
+        }
+      }
+    }, 180);
+
+    const cleanup = () => {
+      if (!entry.alive) return;
+      entry.alive = false;
+      clearInterval(keepaliveTimer);
+      room.httpListeners.delete(entry);
+      broadcastRadioMeta(room);
+      if (
+        !room.hostWs &&
+        !room.hostDisconnectTimer &&
+        room.listeners.size === 0 &&
+        room.httpListeners.size === 0
+      ) {
+        radioRooms.delete(rid);
+      }
+    };
+    req.on('close', cleanup);
+    req.on('aborted', cleanup);
+    res.on('error', cleanup);
   });
 
   radioWss.on('connection', (rawWs: WebSocket) => {
@@ -2097,6 +2222,22 @@ async function startServer() {
         if (buf[0] === 0x01) {
           room.lastChunks.push(buf);
           if (room.lastChunks.length > 8) room.lastChunks.shift();
+          // Stream raw PCM straight to native HTTP <audio> listeners (locked-screen phones)
+          const pcmPayload = buf.subarray(1);
+          const now = Date.now();
+          room.httpListeners.forEach((h) => {
+            if (!h.alive || h.res.writableEnded || h.res.destroyed) {
+              room.httpListeners.delete(h);
+              return;
+            }
+            try {
+              h.res.write(pcmPayload);
+              h.lastWriteAt = now;
+            } catch {
+              h.alive = false;
+              room.httpListeners.delete(h);
+            }
+          });
         } else if (buf[0] === 0x02 && !room.initChunk) {
           room.initChunk = buf;
         }
@@ -2130,39 +2271,21 @@ async function startServer() {
             ? Math.round(msg.sampleRate)
             : 24000;
         const audioMode: 'pcm' | 'webm' = msg.audioMode === 'webm' ? 'webm' : 'pcm';
-        let room = radioRooms.get(rid);
-        if (!room) {
-          room = {
-            hostWs: ws,
-            hostDisconnectTimer: null,
-            listeners: new Set(),
-            onAir: true,
-            stationName: sanitizeText(msg.stationName, 80) || 'JT STUDIO 2026 Radio',
-            stationSlogan: sanitizeText(msg.stationSlogan, 120) || '24h/24 en direct',
-            nowPlaying: sanitizeText(msg.nowPlaying, 120) || 'Programme en direct',
-            sampleRate,
-            audioMode,
-            lastAudioAt: Date.now(),
-            lastChunks: [],
-            initChunk: null,
-          };
-          radioRooms.set(rid, room);
-        } else {
-          if (room.hostDisconnectTimer) {
-            clearTimeout(room.hostDisconnectTimer);
-            room.hostDisconnectTimer = null;
-          }
-          room.hostWs = ws;
-          room.onAir = true;
-          room.initChunk = null;
-          room.lastChunks = [];
-          room.lastAudioAt = Date.now();
-          room.sampleRate = sampleRate;
-          room.audioMode = audioMode;
-          if (msg.stationName) room.stationName = sanitizeText(msg.stationName, 80);
-          if (msg.stationSlogan) room.stationSlogan = sanitizeText(msg.stationSlogan, 120);
-          if (msg.nowPlaying) room.nowPlaying = sanitizeText(msg.nowPlaying, 120);
+        const room = getOrCreateRadioRoom(rid);
+        if (room.hostDisconnectTimer) {
+          clearTimeout(room.hostDisconnectTimer);
+          room.hostDisconnectTimer = null;
         }
+        room.hostWs = ws;
+        room.onAir = true;
+        room.initChunk = null;
+        room.lastChunks = [];
+        room.lastAudioAt = Date.now();
+        room.sampleRate = sampleRate;
+        room.audioMode = audioMode;
+        if (msg.stationName) room.stationName = sanitizeText(msg.stationName, 80);
+        if (msg.stationSlogan) room.stationSlogan = sanitizeText(msg.stationSlogan, 120);
+        if (msg.nowPlaying) room.nowPlaying = sanitizeText(msg.nowPlaying, 120);
         broadcastRadioMeta(room);
       } else if (msg.type === 'radio:host-meta' && roomId) {
         const room = radioRooms.get(roomId);
@@ -2185,24 +2308,7 @@ async function startServer() {
       } else if (msg.type === 'radio:listen' && rid) {
         role = 'listener';
         roomId = rid;
-        let room = radioRooms.get(rid);
-        if (!room) {
-          room = {
-            hostWs: null,
-            hostDisconnectTimer: null,
-            listeners: new Set(),
-            onAir: false,
-            stationName: 'JT STUDIO 2026 Radio',
-            stationSlogan: '24h/24 en direct',
-            nowPlaying: 'En attente de la mise en onde...',
-            sampleRate: 24000,
-            audioMode: 'pcm',
-            lastAudioAt: 0,
-            lastChunks: [],
-            initChunk: null,
-          };
-          radioRooms.set(rid, room);
-        }
+        const room = getOrCreateRadioRoom(rid);
         room.listeners.add(ws);
         broadcastRadioMeta(room);
         if (room.onAir && ws.readyState === WebSocket.OPEN) {
@@ -2234,14 +2340,19 @@ async function startServer() {
           r.initChunk = null;
           r.lastChunks = [];
           broadcastRadioMeta(r);
-          if (!r.hostWs && r.listeners.size === 0) {
+          if (!r.hostWs && r.listeners.size === 0 && r.httpListeners.size === 0) {
             radioRooms.delete(targetRid);
           }
         }, 6000);
       } else if (role === 'listener') {
         room.listeners.delete(ws);
         broadcastRadioMeta(room);
-        if (!room.hostWs && !room.hostDisconnectTimer && room.listeners.size === 0) {
+        if (
+          !room.hostWs &&
+          !room.hostDisconnectTimer &&
+          room.listeners.size === 0 &&
+          room.httpListeners.size === 0
+        ) {
           radioRooms.delete(roomId);
         }
       }

@@ -17,9 +17,12 @@ import {
   Tv,
   Upload,
   Users,
+  Volume2,
+  VolumeX,
+  Headphones,
   X,
 } from 'lucide-react';
-import { TvBroadcastMode, TvVideoItem } from '../types/studio';
+import { AudioBusSettings, TvBroadcastMode, TvVideoItem } from '../types/studio';
 
 interface TvChannelModalProps {
   roomId: string;
@@ -34,6 +37,8 @@ interface TvChannelModalProps {
   nowPlaying: string;
   bitrateKbps: number;
   radioOnAir: boolean;
+  audioBuses?: AudioBusSettings;
+  onUpdateAudioBuses?: (patch: Partial<AudioBusSettings>) => void;
   broadcastMode: TvBroadcastMode;
   videoPlaylist: TvVideoItem[];
   activeVideoId: string | null;
@@ -78,6 +83,8 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
   nowPlaying,
   bitrateKbps,
   radioOnAir,
+  audioBuses,
+  onUpdateAudioBuses,
   broadcastMode,
   videoPlaylist,
   activeVideoId,
@@ -290,6 +297,106 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                   </button>
                 ))}
               </div>
+
+              {audioBuses && onUpdateAudioBuses && (
+                <div className="space-y-2.5 rounded-lg border border-[#2C333F] bg-[#0D1015] p-3">
+                  <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wide text-[#94A3B8]">
+                    <span>Gestion du son TV (séparé)</span>
+                    <span className="font-normal normal-case text-[#64748B]">0–200%</span>
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="flex items-center gap-1.5 font-medium text-[#86EFAC]">
+                        <Tv className="h-3.5 w-3.5 text-[#4ADE80]" />
+                        Sortie Téléspectateurs
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="w-10 text-right font-mono text-[10px] text-[#CBD5E1]">
+                          {audioBuses.tvOutMuted ? '0%' : `${Math.round(audioBuses.tvOutGain * 100)}%`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onUpdateAudioBuses({ tvOutMuted: !audioBuses.tvOutMuted })}
+                          className={`rounded p-1 ${audioBuses.tvOutMuted ? 'bg-[#E53935]/20 text-[#F87171]' : 'text-[#94A3B8] hover:text-white'}`}
+                          title={audioBuses.tvOutMuted ? 'Réactiver sortie TV' : 'Couper sortie TV'}
+                        >
+                          {audioBuses.tvOutMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={2}
+                      step={0.05}
+                      value={audioBuses.tvOutMuted ? 0 : audioBuses.tvOutGain}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        onUpdateAudioBuses({ tvOutGain: v, tvOutMuted: v === 0 });
+                      }}
+                      className="studio-slider w-full"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="flex items-center gap-1.5 font-medium text-amber-200">
+                        <Headphones className="h-3.5 w-3.5 text-amber-400" />
+                        {broadcastMode === 'playlist' ? 'Écoute locale Vidéo' : 'Écoute locale (Casque)'}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="w-10 text-right font-mono text-[10px] text-[#CBD5E1]">
+                          {(broadcastMode === 'playlist' ? audioBuses.tvMonitorMuted : audioBuses.monitorMuted)
+                            ? '0%'
+                            : `${Math.round((broadcastMode === 'playlist' ? audioBuses.tvMonitorGain : audioBuses.monitorGain) * 100)}%`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            broadcastMode === 'playlist'
+                              ? onUpdateAudioBuses({ tvMonitorMuted: !audioBuses.tvMonitorMuted })
+                              : onUpdateAudioBuses({ monitorMuted: !audioBuses.monitorMuted })
+                          }
+                          className={`rounded p-1 ${(broadcastMode === 'playlist' ? audioBuses.tvMonitorMuted : audioBuses.monitorMuted) ? 'bg-[#E53935]/20 text-[#F87171]' : 'text-[#94A3B8] hover:text-white'}`}
+                          title="Couper / réactiver l’écoute locale"
+                        >
+                          {(broadcastMode === 'playlist' ? audioBuses.tvMonitorMuted : audioBuses.monitorMuted) ? (
+                            <VolumeX className="h-3.5 w-3.5" />
+                          ) : (
+                            <Volume2 className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={2}
+                      step={0.05}
+                      value={
+                        broadcastMode === 'playlist'
+                          ? audioBuses.tvMonitorMuted
+                            ? 0
+                            : audioBuses.tvMonitorGain
+                          : audioBuses.monitorMuted
+                            ? 0
+                            : audioBuses.monitorGain
+                      }
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        if (broadcastMode === 'playlist') {
+                          onUpdateAudioBuses({ tvMonitorGain: v, tvMonitorMuted: v === 0 });
+                        } else {
+                          onUpdateAudioBuses({ monitorGain: v, monitorMuted: v === 0 });
+                        }
+                      }}
+                      className="studio-slider w-full"
+                    />
+                  </div>
+                  <p className="text-[10px] text-[#64748B]">
+                    Baissez ou coupez votre écoute locale sans diminuer le son envoyé aux téléspectateurs.
+                  </p>
+                </div>
+              )}
 
               {!isOnAir ? (
                 <button
