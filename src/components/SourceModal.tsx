@@ -16,6 +16,7 @@ import {
   Presentation,
   RefreshCw,
   RotateCw,
+  Search,
   Smartphone,
   Sparkles,
   Type,
@@ -44,6 +45,7 @@ import {
   ANIMATION_OPTIONS,
   FONT_OPTIONS,
   STYLE_VARIANT_OPTIONS,
+  TEMPLATE_CATEGORIES,
   TEXT_TEMPLATES,
 } from '../data/textTemplates';
 import {
@@ -69,6 +71,38 @@ interface SourceModalProps {
   onOpenTemplatesGallery?: () => void;
   onSave: (source: SceneSource) => void;
   onClose: () => void;
+}
+
+function isLightHexColor(hex: string): boolean {
+  const clean = (hex || '').replace('#', '');
+  if (clean.length < 6) return false;
+  const r = parseInt(clean.slice(0, 2), 16) || 0;
+  const g = parseInt(clean.slice(2, 4), 16) || 0;
+  const b = parseInt(clean.slice(4, 6), 16) || 0;
+  return (0.299 * r + 0.587 * g + 0.114 * b) > 165;
+}
+
+function getPreviewFontCss(family: string): string {
+  if (family === 'JetBrains Mono') return '"JetBrains Mono", monospace';
+  if (family === 'Georgia') return 'Georgia, serif';
+  if (family === 'Plus Jakarta Sans') return '"Plus Jakarta Sans", sans-serif';
+  return '"Manrope", sans-serif';
+}
+
+function getPreviewAnimClass(
+  anim: TextAnimationType,
+  isTicker: boolean,
+  animate: boolean
+): string {
+  if (!animate || anim === 'none') return '';
+  if (isTicker || anim === 'marquee') return 'tpl-anim-ticker';
+  if (anim === 'slideLeft') return 'tpl-anim-slide-left';
+  if (anim === 'slideUp') return 'tpl-anim-slide-up';
+  if (anim === 'fade') return 'tpl-anim-fade';
+  if (anim === 'pop') return 'tpl-anim-pop';
+  if (anim === 'typewriter') return 'tpl-anim-typewriter';
+  if (anim === 'pulse') return 'tpl-anim-pulse';
+  return '';
 }
 
 const SOURCE_TYPES: {
@@ -360,6 +394,12 @@ export const SourceModal: React.FC<SourceModalProps> = ({
   const [templateId, setTemplateId] = useState<string | undefined>(
     initialSource?.templateId
   );
+  const [tplCategory, setTplCategory] = useState<string>('Tous');
+  const [tplSearch, setTplSearch] = useState<string>('');
+  const [tplAnimate, setTplAnimate] = useState<boolean>(true);
+  const [tplLargeCards, setTplLargeCards] = useState<boolean>(false);
+  const [tplVisibleCount, setTplVisibleCount] = useState<number>(12);
+  const [previewReplayKey, setPreviewReplayKey] = useState<number>(0);
   const selectableScenes = scenes.filter((sc) => sc.id !== currentSceneId);
   const [nestedSceneId, setNestedSceneId] = useState<string>(
     initialSource?.nestedSceneId || selectableScenes[0]?.id || ''
@@ -416,8 +456,9 @@ export const SourceModal: React.FC<SourceModalProps> = ({
     setType(tpl.sourceType);
     if (mode === 'create') setName(tpl.name);
     setText(tpl.defaults.text);
-    if (tpl.defaults.subText) setSubText(tpl.defaults.subText);
+    setSubText(tpl.defaults.subText || '');
     setFontSize(tpl.defaults.fontSize);
+    setPreviewReplayKey((k) => k + 1);
     setFontFamily(tpl.defaults.fontFamily);
     setLetterSpacing(tpl.defaults.letterSpacing);
     setTextColor(tpl.defaults.textColor);
@@ -553,10 +594,10 @@ export const SourceModal: React.FC<SourceModalProps> = ({
       type,
       visible: initialSource?.visible ?? true,
       locked: initialSource?.locked ?? false,
-      x: initialSource?.x ?? defaultSize.x,
-      y: initialSource?.y ?? defaultSize.y,
-      width: initialSource?.width ?? defaultSize.width,
-      height: initialSource?.height ?? defaultSize.height,
+      x: mode === 'create' && tpl ? defaultSize.x : (initialSource?.x ?? defaultSize.x),
+      y: mode === 'create' && tpl ? defaultSize.y : (initialSource?.y ?? defaultSize.y),
+      width: mode === 'create' && tpl ? defaultSize.width : (initialSource?.width ?? defaultSize.width),
+      height: mode === 'create' && tpl ? defaultSize.height : (initialSource?.height ?? defaultSize.height),
       opacity,
       flipX,
       maskShape,
@@ -656,12 +697,25 @@ export const SourceModal: React.FC<SourceModalProps> = ({
   const relevantTemplates = TEXT_TEMPLATES.filter((t) =>
     mode === 'create' ? true : t.sourceType === type
   );
+  const filteredInlineTemplates = relevantTemplates.filter((t) => {
+    if (tplCategory !== 'Tous' && t.category !== tplCategory) return false;
+    const q = tplSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      t.name.toLowerCase().includes(q) ||
+      t.defaults.text.toLowerCase().includes(q) ||
+      t.category.toLowerCase().includes(q)
+    );
+  });
+  const shownInlineTemplates = filteredInlineTemplates.slice(0, tplVisibleCount);
 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4">
       <form
         onSubmit={handleSubmit}
-        className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl border border-[#262B34] bg-[#13161B] text-[#F1F5F9] sm:rounded-xl"
+        className={`flex max-h-[94vh] w-full flex-col overflow-hidden rounded-t-2xl border border-[#262B34] bg-[#13161B] text-[#F1F5F9] sm:rounded-xl ${
+          isTextLike ? 'max-w-5xl' : 'max-w-2xl'
+        }`}
       >
         <div className="flex items-center justify-between gap-4 border-b border-[#232830] px-5 py-4">
           <h2 className="font-[Manrope] text-base font-semibold text-white">
@@ -711,45 +765,233 @@ export const SourceModal: React.FC<SourceModalProps> = ({
             </div>
           )}
 
-          {/* Quick template picker for text & lower-thirds */}
+          {/* Large visual animated template picker inside Ajout de source */}
           {isTextLike && (
-            <div className="space-y-2 rounded-lg border border-[#232830] bg-[#181C22] p-3">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-[#E2E8F0]">
-                  Appliquer un modèle modifiable
-                </span>
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] text-[#64748B]">
-                    {relevantTemplates.length} modèles
+            <div className="space-y-3 rounded-xl border border-[#232830] bg-[#161A20] p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="text-sm font-semibold text-white">
+                    Choisir un modèle de texte ({filteredInlineTemplates.length} / {relevantTemplates.length})
                   </span>
+                  <p className="text-[11px] text-[#94A3B8]">
+                    Prévisualisez en grand et animez ici avant d’envoyer votre texte adapté vers l’Aperçu
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setTplLargeCards((v) => !v)}
+                    className={`flex h-8 items-center gap-1 rounded-md border px-2.5 text-[11px] font-medium transition-colors ${
+                      tplLargeCards
+                        ? 'border-[#3B82F6]/60 bg-[#3B82F6]/20 text-[#93C5FD]'
+                        : 'border-[#2C333F] bg-[#13161B] text-[#CBD5E1] hover:text-white'
+                    }`}
+                  >
+                    <Maximize2 className="h-3 w-3" />
+                    <span>{tplLargeCards ? 'Grille 2×' : 'Très grand'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTplAnimate((v) => !v)}
+                    className={`flex h-8 items-center gap-1 rounded-md border px-2.5 text-[11px] font-medium transition-colors ${
+                      tplAnimate
+                        ? 'border-[#3B82F6]/60 bg-[#3B82F6]/20 text-[#93C5FD]'
+                        : 'border-[#2C333F] bg-[#13161B] text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    <Play className="h-3 w-3" />
+                    <span>{tplAnimate ? 'Animations ON' : 'Animations OFF'}</span>
+                  </button>
                   {onOpenTemplatesGallery && (
                     <button
                       type="button"
                       onClick={onOpenTemplatesGallery}
-                      className="flex items-center gap-1 rounded border border-[#3B82F6]/40 bg-[#3B82F6]/15 px-2 py-1 text-[11px] font-medium text-[#93C5FD] hover:bg-[#3B82F6]/25"
+                      className="flex h-8 items-center gap-1 rounded-md border border-[#3B82F6]/40 bg-[#3B82F6]/15 px-2.5 text-[11px] font-medium text-[#93C5FD] hover:bg-[#3B82F6]/25"
                     >
-                      <Maximize2 className="h-3 w-3" />
-                      <span>Ouvrir en grand</span>
+                      <Sparkles className="h-3 w-3" />
+                      <span>Galerie complète</span>
                     </button>
                   )}
                 </div>
               </div>
-              <div className="flex gap-1.5 overflow-x-auto pb-1">
-                {relevantTemplates.map((tpl) => (
-                  <button
-                    key={tpl.id}
-                    type="button"
-                    onClick={() => applyTemplate(tpl.id)}
-                    className={`min-h-[34px] shrink-0 rounded-md border px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                      templateId === tpl.id
-                        ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
-                        : 'border-[#2C333F] bg-[#13161B] text-[#CBD5E1] hover:border-[#3B82F6]/60'
-                    }`}
-                  >
-                    {tpl.name}
-                  </button>
-                ))}
+
+              {/* Search & category chips */}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative w-full sm:w-52">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B]" />
+                  <input
+                    type="text"
+                    value={tplSearch}
+                    onChange={(e) => {
+                      setTplSearch(e.target.value);
+                      setTplVisibleCount(16);
+                    }}
+                    placeholder="Rechercher un modèle…"
+                    className="h-8 w-full rounded-md border border-[#2C333F] bg-[#0D0F12] pl-8 pr-2.5 text-xs text-white placeholder:text-[#64748B] outline-none focus:border-[#3B82F6]"
+                  />
+                </div>
+                <div className="flex flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {TEMPLATE_CATEGORIES.map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => {
+                        setTplCategory(cat);
+                        setTplVisibleCount(12);
+                      }}
+                      className={`h-7 shrink-0 rounded-md px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        tplCategory === cat
+                          ? 'bg-[#3B82F6] text-white'
+                          : 'bg-[#13161B] text-[#94A3B8] hover:text-white border border-[#262B34]'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
               </div>
+
+              {/* Visual 16:9 animated template cards */}
+              <div
+                className={`grid max-h-[380px] gap-3 overflow-y-auto pr-1 ${
+                  tplLargeCards ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'
+                }`}
+              >
+                {shownInlineTemplates.map((tpl) => {
+                  const d = tpl.defaults;
+                  const active = templateId === tpl.id;
+                  const isTicker = d.styleVariant === 'ticker';
+                  const isLT = tpl.sourceType === 'lowerThird';
+                  const animClass = getPreviewAnimClass(d.animation, isTicker, tplAnimate);
+                  const textIsDark = isLightHexColor(d.textColor);
+                  const cardIsLight = d.bgOpacity >= 0.35 ? isLightHexColor(d.bgColor) : !textIsDark;
+                  const stageBg =
+                    d.bgOpacity < 0.35 && textIsDark
+                      ? 'linear-gradient(135deg,#CBD5E1 0%,#E2E8F0 55%,#94A3B8 100%)'
+                      : 'radial-gradient(circle at 30% 20%,#243248 0%,#0F172A 60%,#070B12 100%)';
+                  const alphaHex = Math.round(Math.max(0, Math.min(1, d.bgOpacity)) * 255)
+                    .toString(16)
+                    .padStart(2, '0');
+                  const animLabel =
+                    ANIMATION_OPTIONS.find((a) => a.id === d.animation)?.label || 'Statique';
+                  return (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => applyTemplate(tpl.id)}
+                      className={`group flex flex-col overflow-hidden rounded-lg border-2 text-left transition-all ${
+                        active
+                          ? 'border-[#3B82F6] ring-2 ring-[#3B82F6]/35 bg-[#1B2230]'
+                          : 'border-[#262B34] bg-[#13161B] hover:border-[#60A5FA]/70'
+                      }`}
+                    >
+                      <div
+                        className={`relative flex w-full overflow-hidden ${
+                          tplLargeCards ? 'min-h-[200px] aspect-video' : 'min-h-[145px] aspect-video'
+                        }`}
+                        style={{ background: stageBg }}
+                      >
+                        <div className="pointer-events-none absolute inset-[5%] rounded border border-white/10" />
+                        <div
+                          className={`relative z-10 flex w-full ${
+                            isTicker
+                              ? 'items-end justify-stretch px-0 pb-3'
+                              : isLT
+                                ? 'items-end justify-start p-3'
+                                : 'items-center justify-center p-4'
+                          }`}
+                        >
+                          <div
+                            className={`max-w-full overflow-hidden ${animClass} ${
+                              d.styleVariant === 'pill'
+                                ? 'rounded-full px-4 py-1.5'
+                                : isTicker
+                                  ? 'w-full px-4 py-2'
+                                  : 'rounded-md px-4 py-2.5'
+                            }`}
+                            style={{
+                              backgroundColor: d.bgOpacity > 0 ? `${d.bgColor}${alphaHex}` : 'transparent',
+                              borderTop:
+                                d.styleVariant === 'broadcast' ||
+                                d.styleVariant === 'ticker' ||
+                                d.styleVariant === 'glass'
+                                  ? `3px solid ${d.accentColor}`
+                                  : undefined,
+                              borderLeft:
+                                d.styleVariant === 'boxed'
+                                  ? `4px solid ${d.accentColor}`
+                                  : undefined,
+                              border:
+                                d.borderWidth > 0
+                                  ? `1px solid ${d.borderColor}`
+                                  : undefined,
+                              textAlign: d.textAlign,
+                              width: isTicker ? '100%' : undefined,
+                            }}
+                          >
+                            <div
+                              className={`font-bold leading-snug ${
+                                tplLargeCards
+                                  ? isTicker
+                                    ? 'text-lg whitespace-nowrap'
+                                    : 'text-2xl'
+                                  : isTicker
+                                    ? 'text-xs whitespace-nowrap'
+                                    : 'text-sm sm:text-base'
+                              }`}
+                              style={{
+                                color: d.textColor,
+                                fontFamily: getPreviewFontCss(d.fontFamily),
+                                letterSpacing: `${d.letterSpacing * 0.4}px`,
+                                textShadow:
+                                  d.bgOpacity < 0.25 && !textIsDark
+                                    ? '0 2px 8px rgba(0,0,0,0.85)'
+                                    : undefined,
+                              }}
+                            >
+                              {d.text}
+                            </div>
+                            {d.subText && (
+                              <div
+                                className={`mt-0.5 font-medium ${tplLargeCards ? 'text-sm' : 'text-[11px]'}`}
+                                style={{
+                                  color: cardIsLight ? '#1E293B' : '#E2E8F0',
+                                  fontFamily: getPreviewFontCss(d.fontFamily),
+                                }}
+                              >
+                                {d.subText}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                        <span className="truncate font-semibold text-white">{tpl.name}</span>
+                        <span className="shrink-0 rounded bg-[#1E2530] px-1.5 py-0.5 font-mono text-[10px] text-[#93C5FD]">
+                          {animLabel}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+                {filteredInlineTemplates.length === 0 && (
+                  <div className="col-span-full py-8 text-center text-xs text-[#94A3B8]">
+                    Aucun modèle trouvé pour « {tplSearch} ».
+                  </div>
+                )}
+              </div>
+
+              {shownInlineTemplates.length < filteredInlineTemplates.length && (
+                <div className="flex justify-center pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setTplVisibleCount((c) => c + 12)}
+                    className="rounded-md border border-[#3B82F6]/50 bg-[#13161B] px-4 py-1.5 text-xs font-semibold text-[#93C5FD] hover:bg-[#3B82F6] hover:text-white transition-colors"
+                  >
+                    Afficher plus ({filteredInlineTemplates.length - shownInlineTemplates.length} restants)
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -1413,98 +1655,189 @@ export const SourceModal: React.FC<SourceModalProps> = ({
 
           {isTextLike && (
             <div className="space-y-4">
-              {/* Live compact preview */}
-              <div className="flex min-h-[68px] items-center justify-center overflow-hidden rounded-lg border border-[#232830] bg-[#090B0E] px-4 py-3">
-                <div
-                  className={`max-w-full overflow-hidden px-3 py-1.5 ${
-                    styleVariant === 'pill'
-                      ? 'rounded-full'
-                      : styleVariant === 'ticker'
-                        ? 'w-full'
-                        : 'rounded-md'
-                  }`}
-                  style={{
-                    backgroundColor: bgOpacity > 0 ? bgColor : 'transparent',
-                    borderTop:
-                      styleVariant === 'broadcast' ||
-                      styleVariant === 'ticker' ||
-                      styleVariant === 'glass'
-                        ? `3px solid ${accentColor}`
-                        : undefined,
-                    border:
-                      borderWidth > 0 ? `1px solid ${borderColor}` : undefined,
-                    textAlign,
-                  }}
-                >
-                  <div
-                    className="truncate font-bold text-sm"
-                    style={{
-                      color: textColor,
-                      fontFamily:
-                        fontFamily === 'JetBrains Mono'
-                          ? '"JetBrains Mono", monospace'
-                          : fontFamily === 'Georgia'
-                            ? 'Georgia, serif'
-                            : `"${fontFamily}", sans-serif`,
-                      letterSpacing: `${letterSpacing * 0.5}px`,
-                    }}
-                  >
-                    {text || 'Aperçu du texte'}
-                  </div>
-                  {type === 'lowerThird' && subText && (
-                    <div className="truncate text-[11px] text-[#CBD5E1]/90">
-                      {subText}
+              {/* Large live 16:9 animated preview BEFORE sending to Aperçu */}
+              {(() => {
+                const isTicker = styleVariant === 'ticker';
+                const textIsDark = isLightHexColor(textColor);
+                const cardIsLight = bgOpacity >= 0.35 ? isLightHexColor(bgColor) : !textIsDark;
+                const stageBg =
+                  bgOpacity < 0.35 && textIsDark
+                    ? 'linear-gradient(135deg,#CBD5E1 0%,#E2E8F0 55%,#94A3B8 100%)'
+                    : 'radial-gradient(circle at 30% 20%,#243248 0%,#0F172A 60%,#070B12 100%)';
+                const alphaHex = Math.round(Math.max(0, Math.min(1, bgOpacity)) * 255)
+                  .toString(16)
+                  .padStart(2, '0');
+                const activeAnimClass = getPreviewAnimClass(animation, isTicker, true);
+                return (
+                  <div className="overflow-hidden rounded-xl border border-[#2C333F] bg-[#0B0E14] shadow-xl">
+                    <div className="flex items-center justify-between gap-2 border-b border-[#232830] bg-[#151921] px-3.5 py-2 text-[11px]">
+                      <span className="font-semibold text-[#E2E8F0]">
+                        Aperçu en grand de votre texte adapté (non envoyé à l’Aperçu tant que non validé)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewReplayKey((k) => k + 1)}
+                        className="flex items-center gap-1 rounded border border-[#3B82F6]/40 bg-[#3B82F6]/15 px-2.5 py-1 text-[11px] font-medium text-[#93C5FD] hover:bg-[#3B82F6]/25"
+                      >
+                        <Play className="h-3 w-3" />
+                        <span>Rejouer</span>
+                      </button>
                     </div>
-                  )}
-                </div>
-              </div>
+                    <div
+                      className="relative flex aspect-video min-h-[210px] max-h-[290px] w-full overflow-hidden"
+                      style={{ background: stageBg }}
+                    >
+                      <div className="pointer-events-none absolute inset-[5%] rounded border border-white/15" />
+                      <div
+                        className={`relative z-10 flex w-full ${
+                          isTicker
+                            ? 'items-end justify-stretch px-0 pb-5'
+                            : type === 'lowerThird'
+                              ? 'items-end justify-start p-5'
+                              : 'items-center justify-center p-6'
+                        }`}
+                      >
+                        <div
+                          key={`${previewReplayKey}-${animation}-${styleVariant}-${animationSpeed}`}
+                          className={`max-w-full overflow-hidden ${activeAnimClass} ${
+                            styleVariant === 'pill'
+                              ? 'rounded-full px-6 py-2.5'
+                              : isTicker
+                                ? 'w-full px-6 py-3'
+                                : 'rounded-lg px-6 py-3.5'
+                          } ${styleVariant === 'glass' ? 'backdrop-blur-md' : ''}`}
+                          style={{
+                            backgroundColor: bgOpacity > 0 ? `${bgColor}${alphaHex}` : 'transparent',
+                            borderTop:
+                              styleVariant === 'broadcast' ||
+                              styleVariant === 'ticker' ||
+                              styleVariant === 'glass'
+                                ? `4px solid ${accentColor}`
+                                : undefined,
+                            borderLeft:
+                              styleVariant === 'boxed'
+                                ? `5px solid ${accentColor}`
+                                : undefined,
+                            border:
+                              borderWidth > 0 ? `${Math.max(1, Math.min(3, borderWidth * 0.5))}px solid ${borderColor}` : undefined,
+                            boxShadow: bgOpacity > 0 ? '0 14px 36px rgba(0,0,0,0.5)' : undefined,
+                            textAlign,
+                            width: isTicker ? '100%' : undefined,
+                            animationDuration:
+                              animation === 'marquee' || isTicker
+                                ? `${Math.max(3, animationSpeed)}s`
+                                : animation === 'pulse'
+                                  ? `${Math.max(0.8, animationSpeed)}s`
+                                  : undefined,
+                          }}
+                        >
+                          <div
+                            className={`font-bold leading-snug ${
+                              isTicker ? 'text-xl whitespace-nowrap' : 'text-2xl sm:text-3xl'
+                            }`}
+                            style={{
+                              color: textColor,
+                              fontFamily: getPreviewFontCss(fontFamily),
+                              letterSpacing: `${letterSpacing * 0.65}px`,
+                              textShadow:
+                                bgOpacity < 0.25 && !textIsDark
+                                  ? '0 2px 10px rgba(0,0,0,0.85)'
+                                  : undefined,
+                            }}
+                          >
+                            {text || 'Votre texte ici'}
+                          </div>
+                          {subText && (
+                            <div
+                              className="mt-1 text-sm sm:text-base font-medium"
+                              style={{
+                                color: cardIsLight ? '#1E293B' : '#E2E8F0',
+                                fontFamily: getPreviewFontCss(fontFamily),
+                              }}
+                            >
+                              {subText}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
 
-              <div>
-                <label className="mb-1 block text-xs font-medium text-[#CBD5E1]">
-                  {type === 'lowerThird' ? 'Titre principal' : 'Texte affiché'}
-                </label>
-                <input
-                  type="text"
-                  value={text}
-                  onChange={(e) => setText(e.target.value)}
-                  className="w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 py-2 text-sm text-white outline-none focus:border-[#3B82F6]"
-                />
-              </div>
-
-              {type === 'lowerThird' && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-xs font-medium text-[#CBD5E1]">
-                    Sous-titre
+                    {type === 'lowerThird' ? 'Titre principal' : 'Texte affiché'}
+                  </label>
+                  <input
+                    type="text"
+                    value={text}
+                    onChange={(e) => setText(e.target.value)}
+                    placeholder="Modifiez le texte ici…"
+                    className="w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 py-2 text-sm text-white outline-none focus:border-[#3B82F6]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-[#CBD5E1]">
+                    Sous-titre (optionnel)
                   </label>
                   <input
                     type="text"
                     value={subText}
                     onChange={(e) => setSubText(e.target.value)}
+                    placeholder="Ex. Nom, rôle ou description…"
                     className="w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 py-2 text-sm text-white outline-none focus:border-[#3B82F6]"
                   />
                 </div>
-              )}
+              </div>
 
-              {/* Animation Controls */}
+              {/* Visual Live Animation Selector */}
               <div className="rounded-lg border border-[#232830] bg-[#181C22] p-3.5 space-y-3">
-                <div className="text-xs font-semibold text-white">
-                  Animation en temps réel
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-white">
+                    Choisir l’animation (aperçu en direct sur chaque carte)
+                  </div>
+                  <span className="text-[11px] text-[#94A3B8]">
+                    {ANIMATION_OPTIONS.find((a) => a.id === animation)?.desc}
+                  </span>
                 </div>
-                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
-                  {ANIMATION_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => setAnimation(opt.id)}
-                      className={`min-h-[34px] rounded-md border px-2 text-xs font-medium transition-colors ${
-                        animation === opt.id
-                          ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
-                          : 'border-[#2C333F] bg-[#13161B] text-[#94A3B8] hover:text-white'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
+                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                  {ANIMATION_OPTIONS.map((opt) => {
+                    const demoClass = getPreviewAnimClass(opt.id, opt.id === 'marquee', true);
+                    const isSelected = animation === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setAnimation(opt.id);
+                          setPreviewReplayKey((k) => k + 1);
+                        }}
+                        className={`flex flex-col overflow-hidden rounded-lg border-2 text-left transition-all ${
+                          isSelected
+                            ? 'border-[#3B82F6] bg-[#3B82F6]/15 ring-1 ring-[#3B82F6]/40'
+                            : 'border-[#2C333F] bg-[#13161B] hover:border-[#60A5FA]/70'
+                        }`}
+                      >
+                        <div className="relative flex h-16 w-full items-center justify-center overflow-hidden bg-gradient-to-br from-[#1E293B] to-[#0B0F17] px-2">
+                          <span
+                            className={`rounded bg-[#3B82F6]/90 px-2.5 py-1 text-[11px] font-bold text-white shadow whitespace-nowrap ${demoClass}`}
+                            style={{
+                              animationDuration:
+                                opt.id === 'marquee' ? '3.5s' : opt.id === 'pulse' ? '1.6s' : '2.4s',
+                            }}
+                          >
+                            JT 2026
+                          </span>
+                        </div>
+                        <div className="px-2.5 py-1.5">
+                          <div className="text-xs font-semibold text-white">{opt.label}</div>
+                          <div className="truncate text-[10px] text-[#94A3B8]">{opt.desc}</div>
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
                 {animation !== 'none' && (
                   <div>

@@ -5539,7 +5539,13 @@ export default function App() {
     }
   };
 
-  const handleInsertTemplate = (source: SceneSource, openEditor = false) => {
+  const handleInsertTemplate = (source: SceneSource, openEditor = true) => {
+    setShowTemplates(false);
+    if (openEditor) {
+      // Keep Aperçu clean: let the user adapt text, style & animation inside SourceModal first
+      setSourceModalState({ mode: 'create', source, defaultType: source.type });
+      return;
+    }
     setScenes((prev) =>
       prev.map((sc) =>
         sc.id === editableScene.id
@@ -5548,12 +5554,7 @@ export default function App() {
       )
     );
     setSelectedSourceId(source.id);
-    setShowTemplates(false);
-    if (openEditor) {
-      setSourceModalState({ mode: 'edit', source });
-    } else {
-      showToast(`Modèle « ${source.name} » ajouté à la scène`, 'success');
-    }
+    showToast(`Modèle « ${source.name} » ajouté à la scène`, 'success');
   };
 
   const handleDeleteSource = (sourceId: string) => {

@@ -145,9 +145,20 @@ input[type="range"].studio-slider-danger::-webkit-slider-thumb {
   0% { transform: translateX(65%); }
   100% { transform: translateX(-65%); }
 }
+@keyframes tpl-typewriter {
+  0%, 10% { clip-path: inset(0 100% 0 0); opacity: 1; }
+  55%, 85% { clip-path: inset(0 0% 0 0); opacity: 1; }
+  100% { clip-path: inset(0 0% 0 0); opacity: 0; }
+}
+@keyframes tpl-pulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.05); opacity: 0.78; }
+}
 .tpl-anim-slide-left { animation: tpl-slide-left 3.4s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
 .tpl-anim-slide-up { animation: tpl-slide-up 3.2s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
 .tpl-anim-fade { animation: tpl-fade 3.2s ease-in-out infinite; }
 .tpl-anim-pop { animation: tpl-pop 3s cubic-bezier(0.34, 1.56, 0.64, 1) infinite; }
 .tpl-anim-ticker { animation: tpl-ticker 6.5s linear infinite; }
+.tpl-anim-typewriter { animation: tpl-typewriter 3.4s steps(24, end) infinite; }
+.tpl-anim-pulse { animation: tpl-pulse 1.9s ease-in-out infinite; }
 

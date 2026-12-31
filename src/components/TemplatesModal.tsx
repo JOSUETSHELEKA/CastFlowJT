@@ -340,17 +340,17 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleUse(zoomTemplate, true)}
+                  onClick={() => handleUse(zoomTemplate, false)}
                   className="min-h-[42px] rounded-lg border border-[#2C333F] bg-[#13161B] px-4 text-xs font-medium text-[#E2E8F0] hover:bg-[#232830]"
                 >
-                  Ajouter et personnaliser
+                  Ajouter tel quel
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleUse(zoomTemplate, false)}
+                  onClick={() => handleUse(zoomTemplate, true)}
                   className="min-h-[42px] rounded-lg bg-[#3B82F6] px-5 text-xs font-semibold text-white hover:bg-[#2563EB]"
                 >
-                  Ajouter à l’aperçu
+                  Adapter avant d’ajouter
                 </button>
               </div>
             </div>
@@ -500,17 +500,17 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
                       <div className="grid grid-cols-2 gap-2">
                         <button
                           type="button"
-                          onClick={() => handleUse(tpl, false)}
+                          onClick={() => handleUse(tpl, true)}
                           className="min-h-[38px] rounded-md bg-[#3B82F6] px-3 text-xs font-semibold text-white transition-colors hover:bg-[#2563EB] whitespace-nowrap"
                         >
-                          Ajouter
+                          Adapter &amp; Ajouter
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleUse(tpl, true)}
+                          onClick={() => handleUse(tpl, false)}
                           className="min-h-[38px] rounded-md border border-[#2C333F] bg-[#13161B] px-3 text-xs font-medium text-[#E2E8F0] transition-colors hover:bg-[#232830] whitespace-nowrap"
                         >
-                          Personnaliser
+                          Ajouter direct
                         </button>
                       </div>
                     </div>
