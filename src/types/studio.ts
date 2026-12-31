@@ -570,6 +570,8 @@ export interface RadioTrack {
   title: string;
   artist: string;
   url: string;
+  mediaId?: string; // IndexedDB persistent blob ID so track survives closing the app
+  externalUrl?: string; // Direct http(s) link persisted across restarts
   durationSec?: number;
 }
 
@@ -579,6 +581,8 @@ export interface TvVideoItem {
   id: string;
   title: string;
   url: string;
+  mediaId?: string; // IndexedDB persistent blob ID so video survives closing the app
+  externalUrl?: string; // Direct http(s) link persisted across restarts
   durationSec?: number;
   category?: string;
 }
@@ -639,4 +643,13 @@ export interface AudioBusSettings {
   tvMonitorMuted: boolean;
 }
 
+export type RadioOutputFormat = 'mp3' | 'wav';
 
+export interface RadioStreamConfig {
+  streamId: string; // Custom slug for /?radio=<streamId> and /api/radio/stream/<streamId>
+  format: RadioOutputFormat;
+  sampleRate: 16000 | 24000 | 32000 | 44100 | 48000;
+  channels: 1 | 2;
+  bitrateKbps: number; // 32..320 kbps for MP3 stream quality
+  outputDeviceId?: string; // Optional local headphone/monitor output device (setSinkId)
+}

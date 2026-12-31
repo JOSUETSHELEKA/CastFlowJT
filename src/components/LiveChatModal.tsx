@@ -25,6 +25,7 @@ import {
 
 interface LiveChatModalProps {
   roomId: string;
+  radioRoomId?: string;
   connected: boolean;
   messages: LiveChatMessage[];
   initialTab?: 'live' | 'whatsapp';
@@ -75,6 +76,7 @@ const PLATFORM_COLORS: Record<LiveChatPlatform, string> = {
 
 export const LiveChatModal: React.FC<LiveChatModalProps> = ({
   roomId,
+  radioRoomId,
   connected,
   messages,
   initialTab = 'live',
@@ -100,6 +102,21 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
   const [manualText, setManualText] = useState('');
 
   // WhatsApp tab state
+  const [linkedWaPhone, setLinkedWaPhone] = useState<string>(() => {
+    try {
+      return localStorage.getItem('jtstudio-wa-studio-phone') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [waQrUrl, setWaQrUrl] = useState('');
+  const [waServerStatus, setWaServerStatus] = useState<{
+    configured: boolean;
+    webhookConfigured: boolean;
+    webhookPath: string;
+  } | null>(null);
+  const [waSendingApi, setWaSendingApi] = useState(false);
+  const [waSendFeedback, setWaSendFeedback] = useState<string | null>(null);
   const [waPhone, setWaPhone] = useState('');
   const [waName, setWaName] = useState('');
   const [waMessage, setWaMessage] = useState('');
@@ -124,6 +141,75 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
       // ignore
     }
   }, [waContacts]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('jtstudio-wa-studio-phone', linkedWaPhone);
+    } catch {
+      // ignore
+    }
+  }, [linkedWaPhone]);
+
+  const cleanLinkedWaPhone = linkedWaPhone.replace(/\D/g, '');
+
+  const radioUrl = useMemo(() => {
+    const u = new URL(window.location.href);
+    u.search = '';
+    u.searchParams.set('radio', radioRoomId || roomId);
+    return u.toString();
+  }, [radioRoomId, roomId]);
+
+  const tvUrl = useMemo(() => {
+    const u = new URL(window.location.href);
+    u.search = '';
+    u.searchParams.set('tv', roomId);
+    return u.toString();
+  }, [roomId]);
+
+  useEffect(() => {
+    if (activeTab !== 'whatsapp') return;
+    fetch('/api/whatsapp/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && typeof data.configured === 'boolean') setWaServerStatus(data);
+      })
+      .catch(() => {});
+  }, [activeTab]);
+
+  useEffect(() => {
+    if (cleanLinkedWaPhone.length < 6) {
+      setWaQrUrl('');
+      return;
+    }
+    const direct = `https://wa.me/${cleanLinkedWaPhone}?text=${encodeURIComponent(
+      'Bonjour JT STUDIO 2026 ! Voici mon message pour le direct :'
+    )}`;
+    void QRCode.toDataURL(direct, { width: 160, margin: 1 })
+      .then(setWaQrUrl)
+      .catch(() => setWaQrUrl(''));
+  }, [cleanLinkedWaPhone]);
+
+  const handleSendViaCloudApi = async () => {
+    const target = cleanWaPhone || cleanLinkedWaPhone;
+    if (target.length < 6 || !waMessage.trim()) return;
+    setWaSendingApi(true);
+    setWaSendFeedback(null);
+    try {
+      const res = await fetch('/api/whatsapp/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ to: target, text: waMessage.trim() }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      setWaSendFeedback(
+        data.ok ? `Envoyé directement à +${target} !` : data.error || 'Envoi impossible.'
+      );
+    } catch {
+      setWaSendFeedback('Erreur réseau lors de l’envoi.');
+    } finally {
+      setWaSendingApi(false);
+    }
+  };
 
   const chatUrl = useMemo(() => {
     const u = new URL(window.location.href);
@@ -301,29 +387,95 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
 
         {activeTab === 'whatsapp' ? (
           <div className="grid flex-1 min-h-0 grid-cols-1 divide-y divide-[#232830] overflow-y-auto lg:grid-cols-12 lg:divide-x lg:divide-y-0 lg:overflow-hidden">
-            {/* LEFT: WhatsApp Web launcher + Contacts */}
+            {/* LEFT: Direct WhatsApp link + QR + Launchers + Contacts */}
             <div className="flex flex-col gap-3 bg-[#101318] p-4 lg:col-span-5 lg:overflow-y-auto">
-              <div className="rounded-xl border border-[#25D366]/35 bg-[#0F1F16] p-3.5 space-y-2.5">
+              <div className="rounded-xl border border-[#25D366]/45 bg-[#0F1F16] p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-white">
-                    Ouvrir WhatsApp Web
+                  <span className="text-xs font-bold text-white">
+                    Relier mon compte WhatsApp
                   </span>
-                  <span className="rounded bg-[#25D366]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#4ADE80]">
-                    Officiel
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                      cleanLinkedWaPhone.length >= 6
+                        ? 'bg-[#25D366]/25 text-[#86EFAC]'
+                        : 'bg-white/10 text-[#CBD5E1]'
+                    }`}
+                  >
+                    {cleanLinkedWaPhone.length >= 6 ? 'Lié' : 'À configurer'}
                   </span>
                 </div>
-                <p className="text-[11px] leading-relaxed text-[#CBD5E1]">
-                  Par sécurité, WhatsApp interdit son intégration dans une fenêtre intégrée (iframe). Cliquez ci-dessous pour ouvrir votre session WhatsApp Web dans un onglet dédié juste à côté de la régie.
-                </p>
-                <a
-                  href="https://web.whatsapp.com/"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="flex min-h-[38px] w-full items-center justify-center gap-2 rounded-lg bg-[#25D366] px-4 text-xs font-bold text-[#052E16] hover:bg-[#22C55E] transition-colors"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  <span>Ouvrir l’onglet WhatsApp Web</span>
-                </a>
+                <input
+                  type="tel"
+                  value={linkedWaPhone}
+                  onChange={(e) => setLinkedWaPhone(e.target.value)}
+                  placeholder="Mon numéro WhatsApp (ex: 243810000000)"
+                  className="w-full rounded-lg border border-[#25D366]/40 bg-[#0A130E] px-3 py-2 font-mono text-xs text-white outline-none focus:border-[#25D366]"
+                />
+                {cleanLinkedWaPhone.length >= 6 && (
+                  <div className="flex items-center gap-3 rounded-lg border border-[#25D366]/25 bg-[#0A130E] p-2.5">
+                    {waQrUrl && (
+                      <img
+                        src={waQrUrl}
+                        alt="QR WhatsApp direct"
+                        className="h-16 w-16 shrink-0 rounded bg-white p-0.5"
+                      />
+                    )}
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="truncate font-mono text-[11px] font-semibold text-[#86EFAC]">
+                        +{cleanLinkedWaPhone}
+                      </div>
+                      <p className="text-[10px] text-[#CBD5E1]">
+                        Les spectateurs scannent ce QR pour écrire directement sur votre WhatsApp.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onStageMessageToPreview({
+                            id: `wa-contact-${Date.now()}`,
+                            author: 'WhatsApp Direct',
+                            text: `Écrivez-nous sur WhatsApp : +${cleanLinkedWaPhone}`,
+                            platform: 'whatsapp',
+                            timestamp: Date.now(),
+                          })
+                        }
+                        className="rounded bg-[#25D366]/25 px-2 py-1 text-[10px] font-bold text-[#86EFAC] hover:bg-[#25D366]/40"
+                      >
+                        Afficher mon numéro à l’antenne
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <div className="grid grid-cols-2 gap-1.5">
+                  <a
+                    href="https://web.whatsapp.com/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg bg-[#25D366] px-2.5 text-[11px] font-bold text-[#052E16] hover:bg-[#22C55E] transition-colors"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>WhatsApp Web</span>
+                  </a>
+                  <a
+                    href={`whatsapp://send${cleanLinkedWaPhone.length >= 6 ? `?phone=${cleanLinkedWaPhone}` : ''}`}
+                    className="flex min-h-[34px] items-center justify-center gap-1.5 rounded-lg border border-[#25D366]/50 bg-[#0A130E] px-2.5 text-[11px] font-semibold text-[#86EFAC] hover:bg-[#14301F] transition-colors"
+                  >
+                    <Phone className="h-3.5 w-3.5" />
+                    <span>App Bureau</span>
+                  </a>
+                </div>
+                {waServerStatus && (
+                  <div className="rounded-lg border border-white/10 bg-[#0A130E] px-2.5 py-1.5 text-[10px] text-[#CBD5E1]">
+                    {waServerStatus.configured ? (
+                      <span className="text-[#4ADE80] font-semibold">
+                        Passerelle serveur WhatsApp Cloud API active (réception &amp; envoi directs).
+                      </span>
+                    ) : (
+                      <span>
+                        Réception directe active via lien <span className="font-mono text-[#86EFAC]">wa.me</span> + QR Code. Webhook serveur : <span className="font-mono">{waServerStatus.webhookPath}</span>.
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="rounded-xl border border-[#232830] bg-[#161A20] p-3 space-y-2.5">
@@ -442,6 +594,28 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
                     type="button"
                     onClick={() =>
                       setWaMessage(
+                        `Écoutez notre Web Radio 24h/24 en direct ici : ${radioUrl}`
+                      )
+                    }
+                    className="rounded border border-pink-500/40 bg-pink-500/10 px-2 py-1 text-[10px] text-pink-200 hover:bg-pink-500/20"
+                  >
+                    Lien Radio 24h/24
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setWaMessage(
+                        `Regardez notre Chaîne TV 24h/24 en direct ici : ${tvUrl}`
+                      )
+                    }
+                    className="rounded border border-blue-500/40 bg-blue-500/10 px-2 py-1 text-[10px] text-blue-200 hover:bg-blue-500/20"
+                  >
+                    Lien TV 24h/24
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setWaMessage(
                         'Bonjour équipe technique, êtes-vous prêts pour la transition ?'
                       )
                     }
@@ -471,6 +645,17 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
                         : 'Ouvrir & choisir un contact/groupe'}
                     </span>
                   </a>
+                  {waServerStatus?.configured && (
+                    <button
+                      type="button"
+                      disabled={waSendingApi || !waMessage.trim() || (cleanWaPhone.length < 6 && cleanLinkedWaPhone.length < 6)}
+                      onClick={() => void handleSendViaCloudApi()}
+                      className="flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#25D366] bg-[#0F1F16] px-3 text-xs font-semibold text-[#86EFAC] hover:bg-[#163623] disabled:opacity-40"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      <span>{waSendingApi ? 'Envoi...' : 'Envoi direct API'}</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={!waMessage.trim()}
@@ -485,6 +670,9 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
                     <span>{waCopied ? 'Copié' : 'Copier'}</span>
                   </button>
                 </div>
+                {waSendFeedback && (
+                  <p className="text-[11px] font-medium text-[#86EFAC]">{waSendFeedback}</p>
+                )}
               </div>
 
               <form

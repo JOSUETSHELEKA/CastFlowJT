@@ -645,7 +645,7 @@ export const CameraHubModal: React.FC<CameraHubModalProps> = ({
                               className="flex min-h-[32px] items-center justify-center gap-1 rounded-md border border-[#2C333F] bg-[#13161B] text-[11px] font-medium text-[#E2E8F0] hover:border-[#3B82F6] hover:text-white whitespace-nowrap"
                             >
                               <Plus className="h-3 w-3" />
-                              <span>Calque</span>
+                              <span>Source</span>
                             </button>
                           </div>
                         </div>

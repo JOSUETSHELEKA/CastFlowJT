@@ -7,8 +7,12 @@ import {
   Copy,
   ExternalLink,
   Film,
+  GripVertical,
+  Headphones,
+  Link2,
   ListVideo,
   Monitor,
+  Pencil,
   Play,
   Radio,
   Share2,
@@ -19,7 +23,6 @@ import {
   Users,
   Volume2,
   VolumeX,
-  Headphones,
   X,
 } from 'lucide-react';
 import { AudioBusSettings, TvBroadcastMode, TvVideoItem } from '../types/studio';
@@ -37,6 +40,8 @@ interface TvChannelModalProps {
   nowPlaying: string;
   bitrateKbps: number;
   radioOnAir: boolean;
+  tvAudioToRadio?: boolean;
+  onToggleTvAudioToRadio?: (enabled: boolean) => void;
   audioBuses?: AudioBusSettings;
   onUpdateAudioBuses?: (patch: Partial<AudioBusSettings>) => void;
   broadcastMode: TvBroadcastMode;
@@ -46,8 +51,11 @@ interface TvChannelModalProps {
   onChangeMode: (mode: TvBroadcastMode) => void;
   onToggleLoop: () => void;
   onAddVideos: (files: FileList) => void;
+  onAddVideoLink?: (url: string, title?: string) => void;
   onRemoveVideo: (id: string) => void;
   onMoveVideo: (id: string, dir: -1 | 1) => void;
+  onReorderVideo?: (fromId: string, toId: string) => void;
+  onUpdateVideo?: (id: string, patch: { title?: string }) => void;
   onPlayVideoNow: (id: string) => void;
   onUpdateChannel: (patch: {
     channelName?: string;
@@ -83,6 +91,8 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
   nowPlaying,
   bitrateKbps,
   radioOnAir,
+  tvAudioToRadio = false,
+  onToggleTvAudioToRadio,
   audioBuses,
   onUpdateAudioBuses,
   broadcastMode,
@@ -92,8 +102,11 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
   onChangeMode,
   onToggleLoop,
   onAddVideos,
+  onAddVideoLink,
   onRemoveVideo,
   onMoveVideo,
+  onReorderVideo,
+  onUpdateVideo,
   onPlayVideoNow,
   onUpdateChannel,
   onStartTv,
@@ -103,6 +116,12 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
 }) => {
   const [copied, setCopied] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState('');
+  const [showLinkForm, setShowLinkForm] = useState(false);
+  const [linkUrl, setLinkUrl] = useState('');
+  const [linkTitle, setLinkTitle] = useState('');
+  const [editingVideoId, setEditingVideoId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [dragVideoId, setDragVideoId] = useState<string | null>(null);
   const miniPreviewRef = React.useRef<HTMLCanvasElement | null>(null);
 
   const watchUrl = `${window.location.origin}/?tv=${encodeURIComponent(roomId)}`;
@@ -227,6 +246,41 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                   </div>
                 </button>
               </div>
+
+              {onToggleTvAudioToRadio && (
+                <button
+                  type="button"
+                  onClick={() => onToggleTvAudioToRadio(!tvAudioToRadio)}
+                  className={`flex w-full items-center justify-between gap-3 rounded-lg border px-3 py-2.5 text-left transition-colors ${
+                    tvAudioToRadio
+                      ? 'border-pink-500 bg-pink-500/15 text-white'
+                      : 'border-[#2C333F] bg-[#11151B] text-[#CBD5E1] hover:border-pink-400/60'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Radio className={`h-4 w-4 shrink-0 ${tvAudioToRadio ? 'text-pink-400 animate-pulse' : 'text-[#94A3B8]'}`} />
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold truncate">
+                        Envoyer le son TV sur la Radio
+                      </div>
+                      <div className="text-[10px] opacity-80 truncate">
+                        {tvAudioToRadio
+                          ? 'Actif — les auditeurs Radio entendent la TV en direct'
+                          : 'Cliquez pour activer le relais audio TV → Radio'}
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
+                      tvAudioToRadio
+                        ? 'bg-pink-500 text-white'
+                        : 'bg-[#1E2530] text-[#94A3B8]'
+                    }`}
+                  >
+                    {tvAudioToRadio ? 'ACTIF' : 'ACTIVER'}
+                  </span>
+                </button>
+              )}
             </div>
 
             <div className="overflow-hidden rounded-xl border border-[#262B34] bg-black">
@@ -435,7 +489,7 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                     Programme TV — Vidéos ({videoPlaylist.length})
                   </span>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
                     onClick={onToggleLoop}
@@ -445,8 +499,19 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                         : 'border-[#2C333F] bg-[#141921] text-[#94A3B8]'
                     }`}
                   >
-                    Boucle 24h/24 : {playlistLoop ? 'ON' : 'OFF'}
+                    Boucle : {playlistLoop ? 'ON' : 'OFF'}
                   </button>
+                  {onAddVideoLink && (
+                    <button
+                      type="button"
+                      onClick={() => setShowLinkForm((v) => !v)}
+                      className="flex items-center gap-1 rounded-lg border border-[#2C333F] bg-[#1A1E24] px-2 py-1 text-[11px] font-semibold text-[#CBD5E1] hover:text-white"
+                      title="Ajouter un lien vidéo (URL)"
+                    >
+                      <Link2 className="h-3 w-3" />
+                      <span>Lien</span>
+                    </button>
+                  )}
                   <label className="flex cursor-pointer items-center gap-1 rounded-lg bg-[#16A34A] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#15803D]">
                     <Upload className="h-3.5 w-3.5" />
                     <span>Ajouter vidéos</span>
@@ -464,72 +529,179 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                 </div>
               </div>
 
+              {showLinkForm && onAddVideoLink && (
+                <div className="space-y-1.5 rounded-lg border border-[#22C55E]/30 bg-[#0B100E] p-2.5">
+                  <input
+                    type="url"
+                    value={linkUrl}
+                    onChange={(e) => setLinkUrl(e.target.value)}
+                    placeholder="https://.../emission.mp4"
+                    className="w-full rounded border border-[#2C333F] bg-[#11151B] px-2.5 py-1.5 text-[11px] text-white outline-none focus:border-[#22C55E]"
+                  />
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={linkTitle}
+                      onChange={(e) => setLinkTitle(e.target.value)}
+                      placeholder="Titre affiché (optionnel)"
+                      className="min-w-0 flex-1 rounded border border-[#2C333F] bg-[#11151B] px-2.5 py-1 text-[11px] text-white outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!linkUrl.trim()) return;
+                        onAddVideoLink(linkUrl, linkTitle);
+                        setLinkUrl('');
+                        setLinkTitle('');
+                        setShowLinkForm(false);
+                      }}
+                      className="shrink-0 rounded bg-[#16A34A] px-3 py-1 text-[11px] font-bold text-white hover:bg-[#15803D]"
+                    >
+                      Ajouter
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {videoPlaylist.length === 0 ? (
                 <div className="rounded-lg border border-dashed border-[#2C333F] bg-[#0B100E] p-5 text-center text-[11px] text-[#94A3B8]">
-                  Ajoutez vos fichiers vidéo (MP4, WebM, MOV) pour créer votre grille TV 24h/24. Vous pourrez passer à tout moment de vos vidéos à votre Écran Direct Régie.
+                  Ajoutez vos vidéos (MP4, WebM, MOV) ou liens URL : la liste et les fichiers sont enregistrés automatiquement même après fermeture du logiciel.
                 </div>
               ) : (
-                <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
+                <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
                   {videoPlaylist.map((item, idx) => {
                     const isPlaying = item.id === activeVideoId && broadcastMode === 'playlist';
+                    const isEditing = editingVideoId === item.id;
                     return (
                       <div
                         key={item.id}
-                        className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-xs transition-colors ${
+                        draggable={!isEditing && Boolean(onReorderVideo)}
+                        onDragStart={() => setDragVideoId(item.id)}
+                        onDragOver={(e) => {
+                          if (dragVideoId && dragVideoId !== item.id) e.preventDefault();
+                        }}
+                        onDrop={() => {
+                          if (dragVideoId && dragVideoId !== item.id) {
+                            onReorderVideo?.(dragVideoId, item.id);
+                          }
+                          setDragVideoId(null);
+                        }}
+                        onDragEnd={() => setDragVideoId(null)}
+                        className={`rounded-lg border px-2 py-2 text-xs transition-colors ${
                           isPlaying
                             ? 'border-[#22C55E]/70 bg-[#22C55E]/15 text-white'
-                            : 'border-[#232830] bg-[#11151B] text-[#CBD5E1]'
+                            : dragVideoId === item.id
+                              ? 'border-[#22C55E]/40 bg-[#1B222C] opacity-60'
+                              : 'border-[#232830] bg-[#11151B] text-[#CBD5E1]'
                         }`}
                       >
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span className="font-mono text-[10px] font-bold text-[#64748B]">
-                            #{idx + 1}
-                          </span>
-                          <div className="min-w-0">
-                            <div className="truncate font-semibold">{item.title}</div>
-                            {isPlaying && (
-                              <div className="text-[10px] text-[#4ADE80]">
-                                {isOnAir ? 'EN DIFFUSION TV' : 'SÉLECTIONNÉE'}
-                              </div>
-                            )}
+                        {isEditing ? (
+                          <div className="flex gap-1.5">
+                            <input
+                              type="text"
+                              value={editTitle}
+                              onChange={(e) => setEditTitle(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && editTitle.trim()) {
+                                  onUpdateVideo?.(item.id, { title: editTitle.trim() });
+                                  setEditingVideoId(null);
+                                }
+                              }}
+                              className="min-w-0 flex-1 rounded border border-[#22C55E]/50 bg-[#0D1015] px-2 py-1 text-[11px] text-white outline-none"
+                              autoFocus
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (editTitle.trim()) {
+                                  onUpdateVideo?.(item.id, { title: editTitle.trim() });
+                                }
+                                setEditingVideoId(null);
+                              }}
+                              className="rounded bg-[#16A34A] px-2.5 py-1 text-[10px] font-bold text-white"
+                            >
+                              OK
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingVideoId(null)}
+                              className="rounded bg-[#1E2530] px-2 py-1 text-[10px] text-[#94A3B8]"
+                            >
+                              Annuler
+                            </button>
                           </div>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => onPlayVideoNow(item.id)}
-                            className="flex h-6 w-6 items-center justify-center rounded bg-[#22C55E]/20 text-[#86EFAC] hover:bg-[#22C55E]/35"
-                            title="Passer cette vidéo maintenant"
-                          >
-                            <Play className="h-3 w-3" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => onMoveVideo(item.id, -1)}
-                            className="flex h-6 w-6 items-center justify-center rounded bg-[#1A2029] text-[#94A3B8] hover:text-white disabled:opacity-30"
-                            title="Monter"
-                          >
-                            <ArrowUp className="h-3 w-3" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === videoPlaylist.length - 1}
-                            onClick={() => onMoveVideo(item.id, 1)}
-                            className="flex h-6 w-6 items-center justify-center rounded bg-[#1A2029] text-[#94A3B8] hover:text-white disabled:opacity-30"
-                            title="Descendre"
-                          >
-                            <ArrowDown className="h-3 w-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onRemoveVideo(item.id)}
-                            className="flex h-6 w-6 items-center justify-center rounded bg-[#1A2029] text-[#94A3B8] hover:text-[#FCA5A5]"
-                            title="Retirer"
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </button>
-                        </div>
+                        ) : (
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-[#475569]" />
+                              <span className="font-mono text-[10px] font-bold text-[#64748B]">
+                                #{idx + 1}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="truncate font-semibold">{item.title}</div>
+                                <div className="flex items-center gap-1.5 text-[10px]">
+                                  <span className={item.externalUrl ? 'text-sky-400' : 'text-emerald-400'}>
+                                    {item.externalUrl ? 'Lien URL' : 'Sauvegardé'}
+                                  </span>
+                                  {isPlaying && (
+                                    <span className="text-[#4ADE80] font-semibold">
+                                      · {isOnAir ? 'EN DIFFUSION TV' : 'SÉLECTIONNÉE'}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => onPlayVideoNow(item.id)}
+                                className="flex h-6 w-6 items-center justify-center rounded bg-[#22C55E]/20 text-[#86EFAC] hover:bg-[#22C55E]/35"
+                                title="Passer cette vidéo maintenant"
+                              >
+                                <Play className="h-3 w-3" />
+                              </button>
+                              {onUpdateVideo && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingVideoId(item.id);
+                                    setEditTitle(item.title);
+                                  }}
+                                  className="flex h-6 w-6 items-center justify-center rounded bg-[#1A2029] text-[#94A3B8] hover:text-white"
+                                  title="Modifier le titre"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() => onMoveVideo(item.id, -1)}
+                                className="flex h-6 w-6 items-center justify-center rounded bg-[#1A2029] text-[#94A3B8] hover:text-white disabled:opacity-30"
+                                title="Monter"
+                              >
+                                <ArrowUp className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === videoPlaylist.length - 1}
+                                onClick={() => onMoveVideo(item.id, 1)}
+                                className="flex h-6 w-6 items-center justify-center rounded bg-[#1A2029] text-[#94A3B8] hover:text-white disabled:opacity-30"
+                                title="Descendre"
+                              >
+                                <ArrowDown className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onRemoveVideo(item.id)}
+                                className="flex h-6 w-6 items-center justify-center rounded bg-[#1A2029] text-[#94A3B8] hover:text-[#FCA5A5]"
+                                title="Retirer"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })}

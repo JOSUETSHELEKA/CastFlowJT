@@ -177,6 +177,28 @@ export function getLocalMedia(mediaId?: string): StoredLocalMedia | undefined {
   return registry.get(mediaId);
 }
 
+export function deleteLocalMedia(mediaId?: string): void {
+  if (!mediaId) return;
+  const existing = registry.get(mediaId);
+  if (existing?.url?.startsWith('blob:')) {
+    try {
+      URL.revokeObjectURL(existing.url);
+    } catch {
+      // ignore
+    }
+  }
+  registry.delete(mediaId);
+  void openMediaDb().then((db) => {
+    if (!db) return;
+    try {
+      const tx = db.transaction(STORE_FILES, 'readwrite');
+      tx.objectStore(STORE_FILES).delete(mediaId);
+    } catch {
+      // ignore
+    }
+  });
+}
+
 export function getPresentationSlides(
   mediaId?: string
 ): PresentationSlide[] | undefined {

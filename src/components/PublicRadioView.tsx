@@ -33,6 +33,9 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
   const gainNodeRef = useRef<GainNode | null>(null);
   const nextPlayTimeRef = useRef<number>(0);
   const sampleRateRef = useRef<number>(24000);
+  const channelsRef = useRef<1 | 2>(1);
+  const outputFormatRef = useRef<'wav' | 'mp3'>('wav');
+  const [streamInfoLabel, setStreamInfoLabel] = useState<string>('');
   const playingRef = useRef<boolean>(false);
   const useNativeStreamRef = useRef<boolean>(true);
   const [streamMode, setStreamMode] = useState<'native' | 'ws-fallback'>('native');
@@ -83,7 +86,8 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
     const el = nativeAudioRef.current;
     if (!el) return false;
     try {
-      const streamUrl = `/api/radio/stream/${encodeURIComponent(roomId)}?t=${Date.now()}`;
+      const fmt = outputFormatRef.current;
+      const streamUrl = `/api/radio/stream/${encodeURIComponent(roomId)}${fmt === 'mp3' ? '.mp3' : '.wav'}?t=${Date.now()}`;
       el.src = streamUrl;
       el.volume = muted ? 0 : volume;
       el.muted = muted;
@@ -138,12 +142,23 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
       return;
     }
 
-    const float32 = new Float32Array(int16.length);
-    for (let i = 0; i < int16.length; i++) {
-      float32[i] = int16[i] / 32768;
+    const ch = channelsRef.current;
+    const frames = Math.floor(int16.length / ch);
+    if (frames <= 0) return;
+    const audioBuffer = ctx.createBuffer(ch, frames, sampleRateRef.current);
+    if (ch === 2) {
+      const left = audioBuffer.getChannelData(0);
+      const right = audioBuffer.getChannelData(1);
+      for (let i = 0; i < frames; i++) {
+        left[i] = int16[i * 2] / 32768;
+        right[i] = int16[i * 2 + 1] / 32768;
+      }
+    } else {
+      const mono = audioBuffer.getChannelData(0);
+      for (let i = 0; i < frames; i++) {
+        mono[i] = int16[i] / 32768;
+      }
     }
-    const audioBuffer = ctx.createBuffer(1, float32.length, sampleRateRef.current);
-    audioBuffer.getChannelData(0).set(float32);
 
     const src = ctx.createBufferSource();
     src.buffer = audioBuffer;
@@ -200,6 +215,9 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
           stationSlogan?: string;
           nowPlaying?: string;
           sampleRate?: number;
+          channels?: number;
+          outputFormat?: 'wav' | 'mp3';
+          bitrateKbps?: number;
           listeners?: number;
         };
         if (data.stationName) setStationName(data.stationName);
@@ -207,6 +225,19 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
         if (data.nowPlaying) setNowPlaying(data.nowPlaying);
         if (typeof data.sampleRate === 'number' && data.sampleRate >= 8000) {
           sampleRateRef.current = data.sampleRate;
+        }
+        if (data.channels === 2 || data.channels === 1) {
+          channelsRef.current = data.channels;
+        }
+        if (data.outputFormat === 'mp3' || data.outputFormat === 'wav') {
+          outputFormatRef.current = data.outputFormat;
+          const sr = (data.sampleRate || sampleRateRef.current) / 1000;
+          const chLbl = (data.channels || channelsRef.current) === 2 ? 'Stéréo' : 'Mono';
+          setStreamInfoLabel(
+            data.outputFormat === 'mp3'
+              ? `MP3 ${data.bitrateKbps || 128} kbps · ${sr} kHz · ${chLbl}`
+              : `WAV · ${sr} kHz · ${chLbl}`
+          );
         }
         if (typeof data.listeners === 'number') setListeners(data.listeners);
         if (data.onAir) setStatus('live');
@@ -270,8 +301,31 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
             if (msg.stationName) setStationName(msg.stationName);
             if (msg.stationSlogan) setSlogan(msg.stationSlogan);
             if (msg.nowPlaying) setNowPlaying(msg.nowPlaying);
+            const prevRate = sampleRateRef.current;
+            const prevCh = channelsRef.current;
+            const prevFmt = outputFormatRef.current;
             if (typeof msg.sampleRate === 'number' && msg.sampleRate >= 8000) {
               sampleRateRef.current = msg.sampleRate;
+            }
+            if (msg.channels === 2 || msg.channels === 1) {
+              channelsRef.current = msg.channels;
+            }
+            if (msg.outputFormat === 'mp3' || msg.outputFormat === 'wav') {
+              outputFormatRef.current = msg.outputFormat;
+              const sr = sampleRateRef.current / 1000;
+              const chLbl = channelsRef.current === 2 ? 'Stéréo' : 'Mono';
+              setStreamInfoLabel(
+                msg.outputFormat === 'mp3'
+                  ? `MP3 ${msg.bitrateKbps || 128} kbps · ${sr} kHz · ${chLbl}`
+                  : `WAV · ${sr} kHz · ${chLbl}`
+              );
+            }
+            const streamChanged =
+              prevRate !== sampleRateRef.current ||
+              prevCh !== channelsRef.current ||
+              prevFmt !== outputFormatRef.current;
+            if (streamChanged && playingRef.current && useNativeStreamRef.current && msg.onAir) {
+              startNativeAudio();
             }
             if (typeof msg.listeners === 'number') setListeners(msg.listeners);
             setStatus(msg.onAir ? 'live' : 'offline');
@@ -485,6 +539,9 @@ export const PublicRadioView: React.FC<PublicRadioViewProps> = ({ roomId }) => {
               En cours d’écoute
             </div>
             <div className="mt-0.5 font-semibold text-white">{nowPlaying}</div>
+            {streamInfoLabel && (
+              <div className="mt-1 font-mono text-[10px] text-pink-200/80">{streamInfoLabel}</div>
+            )}
             {status === 'live' && packetCount === 0 && (
               <div className="mt-1 text-[10px] text-amber-300">
                 Réception du flux audio en cours…

@@ -1233,6 +1233,151 @@ async function startServer() {
     ws.on('error', leave);
   });
 
+  // === WhatsApp Business Cloud API bridge (server-side proxy only; no secrets in UI) ===
+  const getWaConfig = () => ({
+    accessToken: (process.env.WHATSAPP_ACCESS_TOKEN || '').trim(),
+    phoneNumberId: (process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim(),
+    verifyToken: (process.env.WHATSAPP_VERIFY_TOKEN || '').trim(),
+    defaultRoomId: (process.env.WHATSAPP_DEFAULT_ROOM_ID || '').trim(),
+  });
+
+  app.get('/api/whatsapp/status', (_req, res) => {
+    const cfg = getWaConfig();
+    res.json({
+      configured: Boolean(cfg.accessToken && cfg.phoneNumberId),
+      webhookConfigured: Boolean(cfg.verifyToken),
+      webhookPath: '/api/whatsapp/webhook',
+    });
+  });
+
+  app.get('/api/whatsapp/webhook', (req, res) => {
+    const cfg = getWaConfig();
+    const mode = String(req.query['hub.mode'] || '');
+    const token = String(req.query['hub.verify_token'] || '');
+    const challenge = String(req.query['hub.challenge'] || '');
+    if (mode === 'subscribe' && cfg.verifyToken && token === cfg.verifyToken) {
+      res.status(200).send(challenge);
+      return;
+    }
+    res.status(403).end();
+  });
+
+  app.post('/api/whatsapp/webhook', (req, res) => {
+    try {
+      const cfg = getWaConfig();
+      const body = req.body as {
+        entry?: Array<{
+          changes?: Array<{
+            value?: {
+              contacts?: Array<{ wa_id?: string; profile?: { name?: string } }>;
+              messages?: Array<{
+                from?: string;
+                text?: { body?: string };
+                type?: string;
+              }>;
+            };
+          }>;
+        }>;
+      };
+      const entries = Array.isArray(body?.entry) ? body.entry : [];
+      const targetRooms: string[] = [];
+      if (cfg.defaultRoomId && ROOM_ID_RE.test(cfg.defaultRoomId)) {
+        targetRooms.push(cfg.defaultRoomId);
+      } else {
+        chatRooms.forEach((_room, rid) => {
+          targetRooms.push(rid);
+        });
+      }
+
+      for (const entry of entries) {
+        const changes = Array.isArray(entry?.changes) ? entry.changes : [];
+        for (const ch of changes) {
+          const val = ch?.value;
+          const contacts = Array.isArray(val?.contacts) ? val.contacts : [];
+          const messages = Array.isArray(val?.messages) ? val.messages : [];
+          for (const m of messages) {
+            const text = sanitizeText(m?.text?.body, 400);
+            if (!text) continue;
+            const from = sanitizeText(m?.from, 24);
+            const matchedContact = contacts.find((c) => c.wa_id === m.from);
+            const author =
+              sanitizeText(matchedContact?.profile?.name, 32) ||
+              (from ? `+${from}` : 'WhatsApp');
+            const chatEntry: ChatRoomMessage = {
+              id: `wa-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+              author,
+              text,
+              platform: 'whatsapp',
+              timestamp: Date.now(),
+            };
+            const payload = JSON.stringify({ type: 'chat:message', message: chatEntry });
+            for (const rid of targetRooms) {
+              let room = chatRooms.get(rid);
+              if (!room) {
+                room = { messages: [], clients: new Set() };
+                chatRooms.set(rid, room);
+              }
+              room.messages.push(chatEntry);
+              if (room.messages.length > 200) {
+                room.messages.splice(0, room.messages.length - 200);
+              }
+              room.clients.forEach((client) => {
+                if (client.readyState === WebSocket.OPEN) {
+                  client.send(payload);
+                }
+              });
+            }
+          }
+        }
+      }
+      res.status(200).json({ ok: true });
+    } catch {
+      res.status(200).json({ ok: false });
+    }
+  });
+
+  app.post('/api/whatsapp/send', async (req, res) => {
+    const cfg = getWaConfig();
+    if (!cfg.accessToken || !cfg.phoneNumberId) {
+      res.status(503).json({
+        ok: false,
+        error: 'Passerelle WhatsApp Cloud API non configurée sur le serveur.',
+      });
+      return;
+    }
+    const rawTo = String((req.body as { to?: unknown })?.to || '').replace(/\D/g, '');
+    const text = sanitizeText((req.body as { text?: unknown })?.text, 1000);
+    if (rawTo.length < 6 || rawTo.length > 20 || !text) {
+      res.status(400).json({ ok: false, error: 'Numéro ou message invalide.' });
+      return;
+    }
+    try {
+      const apiRes = await fetch(
+        `https://graph.facebook.com/v21.0/${encodeURIComponent(cfg.phoneNumberId)}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${cfg.accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            messaging_product: 'whatsapp',
+            to: rawTo,
+            type: 'text',
+            text: { body: text },
+          }),
+        }
+      );
+      if (!apiRes.ok) {
+        res.status(502).json({ ok: false, error: 'Refus de l’API WhatsApp.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch {
+      res.status(502).json({ ok: false, error: 'Erreur réseau WhatsApp Cloud API.' });
+    }
+  });
+
   // Attach WebSocket live projector relay server on /ws/projector
   interface ProjectorRoomState {
     host: WebSocket | null;
@@ -2008,16 +2153,28 @@ async function startServer() {
   // Uses tagged binary frames:
   //   0x01 + Int16LE PCM payload (universal playback on ALL browsers including iOS Safari)
   //   0x02 + WebM/Opus payload (legacy/fallback)
+  interface HttpRadioListener {
+    res: import('express').Response;
+    lastWriteAt: number;
+    alive: boolean;
+  }
   interface RadioRoomState {
     hostWs: WebSocket | null;
     hostDisconnectTimer: ReturnType<typeof setTimeout> | null;
     listeners: Set<WebSocket>;
-    httpListeners: Set<{ res: import('express').Response; lastWriteAt: number; alive: boolean }>;
+    httpListeners: Set<HttpRadioListener>;
+    mp3Listeners: Set<HttpRadioListener>;
+    mp3Ffmpeg: ReturnType<typeof spawn> | null;
+    mp3FfmpegKey: string;
+    mp3RecentChunks: Buffer[];
     onAir: boolean;
     stationName: string;
     stationSlogan: string;
     nowPlaying: string;
     sampleRate: number;
+    channels: 1 | 2;
+    outputFormat: 'wav' | 'mp3';
+    bitrateKbps: number;
     audioMode: 'pcm' | 'webm';
     lastAudioAt: number;
     lastChunks: Buffer[];
@@ -2029,8 +2186,8 @@ async function startServer() {
     maxPayload: 512 * 1024,
   });
 
-  const buildStreamingWavHeader = (sampleRate: number): Buffer => {
-    const numChannels = 1;
+  const buildStreamingWavHeader = (sampleRate: number, channels: 1 | 2 = 1): Buffer => {
+    const numChannels = channels;
     const bitsPerSample = 16;
     const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
     const blockAlign = numChannels * (bitsPerSample / 8);
@@ -2052,6 +2209,124 @@ async function startServer() {
     return buf;
   };
 
+  const clampRadioRate = (val: unknown, fallback = 24000): number => {
+    const allowed = [16000, 24000, 32000, 44100, 48000];
+    if (typeof val === 'number' && allowed.includes(Math.round(val))) return Math.round(val);
+    if (typeof val === 'number' && val >= 8000 && val <= 48000) return Math.round(val);
+    return fallback;
+  };
+
+  const clampRadioChannels = (val: unknown, fallback: 1 | 2 = 1): 1 | 2 =>
+    val === 2 ? 2 : val === 1 ? 1 : fallback;
+
+  const clampRadioBitrate = (val: unknown, fallback = 128): number => {
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return Math.max(32, Math.min(320, Math.round(val)));
+    }
+    return fallback;
+  };
+
+  const stopRadioMp3Encoder = (room: RadioRoomState) => {
+    if (room.mp3Ffmpeg) {
+      const proc = room.mp3Ffmpeg;
+      room.mp3Ffmpeg = null;
+      room.mp3FfmpegKey = '';
+      try {
+        proc.stdin?.end();
+      } catch {
+        // ignore
+      }
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+    room.mp3RecentChunks = [];
+  };
+
+  const ensureRadioMp3Encoder = (room: RadioRoomState) => {
+    if (!room.onAir || room.audioMode !== 'pcm' || room.mp3Listeners.size === 0) {
+      stopRadioMp3Encoder(room);
+      return null;
+    }
+    const desiredKey = `${room.sampleRate}:${room.channels}:${room.bitrateKbps}`;
+    if (room.mp3Ffmpeg && room.mp3FfmpegKey === desiredKey && !room.mp3Ffmpeg.killed) {
+      return room.mp3Ffmpeg;
+    }
+    stopRadioMp3Encoder(room);
+    const ffmpegBin = resolveFfmpegBin();
+    try {
+      const proc = spawn(
+        ffmpegBin,
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-f',
+          's16le',
+          '-ar',
+          String(room.sampleRate),
+          '-ac',
+          String(room.channels),
+          '-i',
+          'pipe:0',
+          '-c:a',
+          'libmp3lame',
+          '-b:a',
+          `${room.bitrateKbps}k`,
+          '-write_xing',
+          '0',
+          '-flush_packets',
+          '1',
+          '-f',
+          'mp3',
+          'pipe:1',
+        ],
+        { stdio: ['pipe', 'pipe', 'ignore'] }
+      );
+      room.mp3Ffmpeg = proc;
+      room.mp3FfmpegKey = desiredKey;
+      proc.stdin?.on('error', () => {
+        // ignore broken pipe during shutdown/reconfigure
+      });
+      proc.stdout?.on('data', (chunk: Buffer) => {
+        if (!chunk || chunk.length === 0) return;
+        room.mp3RecentChunks.push(chunk);
+        if (room.mp3RecentChunks.length > 6) room.mp3RecentChunks.shift();
+        const now = Date.now();
+        room.mp3Listeners.forEach((h) => {
+          if (!h.alive || h.res.writableEnded || h.res.destroyed) {
+            room.mp3Listeners.delete(h);
+            return;
+          }
+          try {
+            h.res.write(chunk);
+            h.lastWriteAt = now;
+          } catch {
+            h.alive = false;
+            room.mp3Listeners.delete(h);
+          }
+        });
+      });
+      proc.on('close', () => {
+        if (room.mp3Ffmpeg === proc) {
+          room.mp3Ffmpeg = null;
+          room.mp3FfmpegKey = '';
+        }
+      });
+      proc.on('error', () => {
+        if (room.mp3Ffmpeg === proc) {
+          room.mp3Ffmpeg = null;
+          room.mp3FfmpegKey = '';
+        }
+      });
+      return proc;
+    } catch {
+      return null;
+    }
+  };
+
   const getOrCreateRadioRoom = (rid: string): RadioRoomState => {
     let room = radioRooms.get(rid);
     if (!room) {
@@ -2060,11 +2335,18 @@ async function startServer() {
         hostDisconnectTimer: null,
         listeners: new Set(),
         httpListeners: new Set(),
+        mp3Listeners: new Set(),
+        mp3Ffmpeg: null,
+        mp3FfmpegKey: '',
+        mp3RecentChunks: [],
         onAir: false,
         stationName: 'JT STUDIO 2026 Radio',
         stationSlogan: '24h/24 en direct',
         nowPlaying: 'En attente de la mise en onde...',
         sampleRate: 24000,
+        channels: 1,
+        outputFormat: 'wav',
+        bitrateKbps: 128,
         audioMode: 'pcm',
         lastAudioAt: 0,
         lastChunks: [],
@@ -2076,7 +2358,14 @@ async function startServer() {
   };
 
   const getRadioListenerCount = (room: RadioRoomState): number =>
-    room.listeners.size + room.httpListeners.size;
+    room.listeners.size + room.httpListeners.size + room.mp3Listeners.size;
+
+  const isRadioRoomIdle = (room: RadioRoomState): boolean =>
+    !room.hostWs &&
+    !room.hostDisconnectTimer &&
+    room.listeners.size === 0 &&
+    room.httpListeners.size === 0 &&
+    room.mp3Listeners.size === 0;
 
   const broadcastRadioMeta = (room: RadioRoomState) => {
     const audioActive = room.onAir && Date.now() - room.lastAudioAt < 4000;
@@ -2088,6 +2377,9 @@ async function startServer() {
       stationSlogan: room.stationSlogan,
       nowPlaying: room.nowPlaying,
       sampleRate: room.sampleRate,
+      channels: room.channels,
+      outputFormat: room.outputFormat,
+      bitrateKbps: room.bitrateKbps,
       audioMode: room.audioMode,
       listeners: getRadioListenerCount(room),
     });
@@ -2117,22 +2409,33 @@ async function startServer() {
       stationSlogan: room.stationSlogan,
       nowPlaying: room.nowPlaying,
       sampleRate: room.sampleRate,
+      channels: room.channels,
+      outputFormat: room.outputFormat,
+      bitrateKbps: room.bitrateKbps,
       listeners: getRadioListenerCount(room),
     });
   });
 
-  // Native HTTP continuous audio/wav stream for locked-screen / background mobile listening
-  app.get('/api/radio/stream/:roomId', (req, res) => {
+  const handleRadioHttpStream = (
+    req: import('express').Request,
+    res: import('express').Response,
+    forcedFormat?: 'wav' | 'mp3'
+  ) => {
     const rid = req.params.roomId;
     if (!ROOM_ID_RE.test(rid)) {
       res.status(400).end('Invalid roomId');
       return;
     }
     const room = getOrCreateRadioRoom(rid);
+    const queryFmt = String(req.query.format || '').toLowerCase();
+    const fmt: 'wav' | 'mp3' =
+      forcedFormat ||
+      (queryFmt === 'mp3' ? 'mp3' : queryFmt === 'wav' ? 'wav' : room.outputFormat);
     const rate = room.sampleRate || 24000;
+    const ch = room.channels || 1;
 
     res.status(200);
-    res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Content-Type', fmt === 'mp3' ? 'audio/mpeg' : 'audio/wav');
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -2140,19 +2443,70 @@ async function startServer() {
     res.setHeader('Accept-Ranges', 'none');
     res.flushHeaders();
 
-    // Write streaming RIFF/WAVE header immediately
-    res.write(buildStreamingWavHeader(rate));
+    if (fmt === 'mp3') {
+      const entry: HttpRadioListener = { res, lastWriteAt: Date.now(), alive: true };
+      room.mp3Listeners.add(entry);
+      ensureRadioMp3Encoder(room);
+      broadcastRadioMeta(room);
 
-    const entry = { res, lastWriteAt: Date.now(), alive: true };
+      if (room.mp3RecentChunks.length > 0) {
+        for (const c of room.mp3RecentChunks.slice(-3)) {
+          try {
+            res.write(c);
+            entry.lastWriteAt = Date.now();
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      const silenceBytes = Math.max(1600, Math.floor((rate * ch * 2) / 10));
+      const silenceBuf = Buffer.alloc(silenceBytes);
+      const keepaliveTimer = setInterval(() => {
+        if (!entry.alive || res.writableEnded || res.destroyed) return;
+        if (room.onAir && room.audioMode === 'pcm' && Date.now() - room.lastAudioAt > 260) {
+          const proc = ensureRadioMp3Encoder(room);
+          if (proc?.stdin && !proc.stdin.destroyed && proc.stdin.writable) {
+            try {
+              proc.stdin.write(silenceBuf);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }, 220);
+
+      const cleanup = () => {
+        if (!entry.alive) return;
+        entry.alive = false;
+        clearInterval(keepaliveTimer);
+        room.mp3Listeners.delete(entry);
+        if (room.mp3Listeners.size === 0) stopRadioMp3Encoder(room);
+        broadcastRadioMeta(room);
+        if (isRadioRoomIdle(room)) {
+          stopRadioMp3Encoder(room);
+          radioRooms.delete(rid);
+        }
+      };
+      req.on('close', cleanup);
+      req.on('aborted', cleanup);
+      res.on('error', cleanup);
+      return;
+    }
+
+    // Native HTTP continuous audio/wav stream for locked-screen / background mobile listening
+    res.write(buildStreamingWavHeader(rate, ch));
+
+    const entry: HttpRadioListener = { res, lastWriteAt: Date.now(), alive: true };
     room.httpListeners.add(entry);
     broadcastRadioMeta(room);
 
     // Warm-start with recent PCM chunks so sound starts instantly
     if (room.onAir && room.audioMode === 'pcm' && room.lastChunks.length > 0) {
-      for (const ch of room.lastChunks.slice(-4)) {
-        if (ch.length > 1) {
+      for (const chBuf of room.lastChunks.slice(-4)) {
+        if (chBuf.length > 1) {
           try {
-            res.write(ch.subarray(1));
+            res.write(chBuf.subarray(1));
             entry.lastWriteAt = Date.now();
           } catch {
             // ignore
@@ -2162,7 +2516,7 @@ async function startServer() {
     }
 
     // Keepalive silence packets prevent iOS Safari / Android Chrome from stalling during brief silences
-    const silenceBytes = Math.max(1600, Math.floor((rate * 2) / 10)); // 100ms mono 16-bit silence
+    const silenceBytes = Math.max(1600, Math.floor((rate * ch * 2) / 10)); // 100ms 16-bit silence
     const silenceBuf = Buffer.alloc(silenceBytes);
     const keepaliveTimer = setInterval(() => {
       if (!entry.alive || res.writableEnded || res.destroyed) return;
@@ -2182,18 +2536,26 @@ async function startServer() {
       clearInterval(keepaliveTimer);
       room.httpListeners.delete(entry);
       broadcastRadioMeta(room);
-      if (
-        !room.hostWs &&
-        !room.hostDisconnectTimer &&
-        room.listeners.size === 0 &&
-        room.httpListeners.size === 0
-      ) {
+      if (isRadioRoomIdle(room)) {
+        stopRadioMp3Encoder(room);
         radioRooms.delete(rid);
       }
     };
     req.on('close', cleanup);
     req.on('aborted', cleanup);
     res.on('error', cleanup);
+  };
+
+  app.get('/api/radio/stream/:roomId.mp3', (req, res) => {
+    handleRadioHttpStream(req, res, 'mp3');
+  });
+
+  app.get('/api/radio/stream/:roomId.wav', (req, res) => {
+    handleRadioHttpStream(req, res, 'wav');
+  });
+
+  app.get('/api/radio/stream/:roomId', (req, res) => {
+    handleRadioHttpStream(req, res);
   });
 
   radioWss.on('connection', (rawWs: WebSocket) => {
@@ -2222,7 +2584,7 @@ async function startServer() {
         if (buf[0] === 0x01) {
           room.lastChunks.push(buf);
           if (room.lastChunks.length > 8) room.lastChunks.shift();
-          // Stream raw PCM straight to native HTTP <audio> listeners (locked-screen phones)
+          // Stream raw PCM straight to native HTTP WAV <audio> listeners (locked-screen phones)
           const pcmPayload = buf.subarray(1);
           const now = Date.now();
           room.httpListeners.forEach((h) => {
@@ -2238,6 +2600,17 @@ async function startServer() {
               room.httpListeners.delete(h);
             }
           });
+          // Feed shared MP3 transcoder only when MP3 listeners are connected
+          if (room.mp3Listeners.size > 0) {
+            const proc = ensureRadioMp3Encoder(room);
+            if (proc?.stdin && !proc.stdin.destroyed && proc.stdin.writable) {
+              try {
+                proc.stdin.write(pcmPayload);
+              } catch {
+                // ignore
+              }
+            }
+          }
         } else if (buf[0] === 0x02 && !room.initChunk) {
           room.initChunk = buf;
         }
@@ -2266,10 +2639,10 @@ async function startServer() {
       if (msg.type === 'radio:host-start' && rid) {
         role = 'host';
         roomId = rid;
-        const sampleRate =
-          typeof msg.sampleRate === 'number' && msg.sampleRate >= 8000 && msg.sampleRate <= 48000
-            ? Math.round(msg.sampleRate)
-            : 24000;
+        const sampleRate = clampRadioRate(msg.sampleRate, 24000);
+        const channels = clampRadioChannels(msg.channels, 1);
+        const outputFormat: 'wav' | 'mp3' = msg.outputFormat === 'mp3' ? 'mp3' : 'wav';
+        const bitrateKbps = clampRadioBitrate(msg.bitrateKbps, 128);
         const audioMode: 'pcm' | 'webm' = msg.audioMode === 'webm' ? 'webm' : 'pcm';
         const room = getOrCreateRadioRoom(rid);
         if (room.hostDisconnectTimer) {
@@ -2282,10 +2655,32 @@ async function startServer() {
         room.lastChunks = [];
         room.lastAudioAt = Date.now();
         room.sampleRate = sampleRate;
+        room.channels = channels;
+        room.outputFormat = outputFormat;
+        room.bitrateKbps = bitrateKbps;
         room.audioMode = audioMode;
         if (msg.stationName) room.stationName = sanitizeText(msg.stationName, 80);
         if (msg.stationSlogan) room.stationSlogan = sanitizeText(msg.stationSlogan, 120);
         if (msg.nowPlaying) room.nowPlaying = sanitizeText(msg.nowPlaying, 120);
+        if (room.mp3Listeners.size > 0) ensureRadioMp3Encoder(room);
+        broadcastRadioMeta(room);
+      } else if (msg.type === 'radio:host-config' && roomId) {
+        const room = radioRooms.get(roomId);
+        if (!room || role !== 'host') return;
+        const nextRate = clampRadioRate(msg.sampleRate, room.sampleRate);
+        const nextCh = clampRadioChannels(msg.channels, room.channels);
+        const nextFmt: 'wav' | 'mp3' =
+          msg.outputFormat === 'mp3' ? 'mp3' : msg.outputFormat === 'wav' ? 'wav' : room.outputFormat;
+        const nextBitrate = clampRadioBitrate(msg.bitrateKbps, room.bitrateKbps);
+        const pcmChanged = nextRate !== room.sampleRate || nextCh !== room.channels;
+        room.sampleRate = nextRate;
+        room.channels = nextCh;
+        room.outputFormat = nextFmt;
+        room.bitrateKbps = nextBitrate;
+        if (pcmChanged) {
+          room.lastChunks = [];
+        }
+        if (room.mp3Listeners.size > 0) ensureRadioMp3Encoder(room);
         broadcastRadioMeta(room);
       } else if (msg.type === 'radio:host-meta' && roomId) {
         const room = radioRooms.get(roomId);
@@ -2304,6 +2699,7 @@ async function startServer() {
         room.onAir = false;
         room.initChunk = null;
         room.lastChunks = [];
+        stopRadioMp3Encoder(room);
         broadcastRadioMeta(room);
       } else if (msg.type === 'radio:listen' && rid) {
         role = 'listener';
@@ -2339,20 +2735,17 @@ async function startServer() {
           r.onAir = false;
           r.initChunk = null;
           r.lastChunks = [];
+          stopRadioMp3Encoder(r);
           broadcastRadioMeta(r);
-          if (!r.hostWs && r.listeners.size === 0 && r.httpListeners.size === 0) {
+          if (isRadioRoomIdle(r)) {
             radioRooms.delete(targetRid);
           }
         }, 6000);
       } else if (role === 'listener') {
         room.listeners.delete(ws);
         broadcastRadioMeta(room);
-        if (
-          !room.hostWs &&
-          !room.hostDisconnectTimer &&
-          room.listeners.size === 0 &&
-          room.httpListeners.size === 0
-        ) {
+        if (isRadioRoomIdle(room)) {
+          stopRadioMp3Encoder(room);
           radioRooms.delete(roomId);
         }
       }

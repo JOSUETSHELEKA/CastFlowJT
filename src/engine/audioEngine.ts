@@ -428,8 +428,9 @@ export class StudioAudioEngine {
   public startMasterPcmTap(
     onChunk: (pcmInt16: Int16Array, level: number) => void,
     targetSampleRate = 24000,
-    getOutputGain?: () => number
-  ): { stop: () => void; sampleRate: number } | null {
+    getOutputGain?: () => number,
+    channels: 1 | 2 = 1
+  ): { stop: () => void; sampleRate: number; channels: 1 | 2 } | null {
     const ctx = this.ensureContext();
     const stream = this.rawBroadcastDest ? this.rawBroadcastDest.stream : this.masterDest?.stream;
     if (!stream || !ctx || stream.getAudioTracks().length === 0) {
@@ -443,31 +444,47 @@ export class StudioAudioEngine {
 
     const srcRate = ctx.sampleRate;
     const ratio = srcRate / targetSampleRate;
+    const outChannels: 1 | 2 = channels === 2 ? 2 : 1;
 
     processor.onaudioprocess = (ev) => {
       const left = ev.inputBuffer.getChannelData(0);
       const right = ev.inputBuffer.numberOfChannels > 1 ? ev.inputBuffer.getChannelData(1) : left;
-      const outLen = Math.max(1, Math.floor(left.length / ratio));
-      const pcm = new Int16Array(outLen);
+      const frames = Math.max(1, Math.floor(left.length / ratio));
+      const pcm = new Int16Array(frames * outChannels);
       const busGain = getOutputGain ? Math.max(0, Math.min(2.5, getOutputGain())) : 1.0;
       let sumSq = 0;
-      for (let i = 0; i < outLen; i++) {
+      const softClip = (v: number) => {
+        let s = v * busGain;
+        if (s > 0.9 || s < -0.9) s = Math.tanh(s);
+        return Math.max(-1, Math.min(1, s));
+      };
+      for (let i = 0; i < frames; i++) {
         const start = Math.floor(i * ratio);
         const end = Math.min(left.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
-        let acc = 0;
-        for (let j = start; j < end; j++) {
-          acc += 0.5 * (left[j] + right[j]);
+        const count = end - start;
+        if (outChannels === 2) {
+          let accL = 0;
+          let accR = 0;
+          for (let j = start; j < end; j++) {
+            accL += left[j];
+            accR += right[j];
+          }
+          const sL = softClip(accL / count);
+          const sR = softClip(accR / count);
+          sumSq += 0.5 * (sL * sL + sR * sR);
+          pcm[i * 2] = sL < 0 ? Math.round(sL * 32768) : Math.round(sL * 32767);
+          pcm[i * 2 + 1] = sR < 0 ? Math.round(sR * 32768) : Math.round(sR * 32767);
+        } else {
+          let acc = 0;
+          for (let j = start; j < end; j++) {
+            acc += 0.5 * (left[j] + right[j]);
+          }
+          const sample = softClip(acc / count);
+          sumSq += sample * sample;
+          pcm[i] = sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767);
         }
-        let sample = (acc / (end - start)) * busGain;
-        // Soft limiter prevents harsh clipping when operator boosts listener output > 100%
-        if (sample > 0.9 || sample < -0.9) {
-          sample = Math.tanh(sample);
-        }
-        sample = Math.max(-1, Math.min(1, sample));
-        sumSq += sample * sample;
-        pcm[i] = sample < 0 ? Math.round(sample * 32768) : Math.round(sample * 32767);
       }
-      const rms = Math.min(1, Math.sqrt(sumSq / outLen) * 3.2);
+      const rms = Math.min(1, Math.sqrt(sumSq / frames) * 3.2);
       onChunk(pcm, rms);
     };
 
@@ -477,6 +494,7 @@ export class StudioAudioEngine {
 
     return {
       sampleRate: targetSampleRate,
+      channels: outChannels,
       stop: () => {
         try {
           processor.onaudioprocess = null;
