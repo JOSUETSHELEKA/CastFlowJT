@@ -270,13 +270,18 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     return counts;
   }, [hymns]);
 
-  // Manual box position & resize for Bible/Hymn projection
+  // Manual box position, resize & 4-side crop for Bible/Hymn projection
   const initialRect = liveScripture?.customRect || previewScripture?.customRect;
+  const initialCrop = liveScripture?.crop || previewScripture?.crop;
   const [useCustomRect, setUseCustomRect] = useState<boolean>(Boolean(initialRect));
   const [rectX, setRectX] = useState<number>(initialRect?.x ?? 0.06);
   const [rectY, setRectY] = useState<number>(initialRect?.y ?? 0.62);
   const [rectW, setRectW] = useState<number>(initialRect?.width ?? 0.88);
   const [rectH, setRectH] = useState<number>(initialRect?.height ?? 0.30);
+  const [cropTop, setCropTop] = useState<number>(initialCrop?.top ?? 0);
+  const [cropRight, setCropRight] = useState<number>(initialCrop?.right ?? 0);
+  const [cropBottom, setCropBottom] = useState<number>(initialCrop?.bottom ?? 0);
+  const [cropLeft, setCropLeft] = useState<number>(initialCrop?.left ?? 0);
   const [editingHymn, setEditingHymn] = useState<{
     id?: string;
     number: string;
@@ -769,6 +774,10 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
       customRect: useCustomRect
         ? { x: rectX, y: rectY, width: rectW, height: rectH }
         : undefined,
+      crop:
+        cropTop > 0 || cropRight > 0 || cropBottom > 0 || cropLeft > 0
+          ? { top: cropTop, right: cropRight, bottom: cropBottom, left: cropLeft }
+          : undefined,
       bibleMeta: {
         translationSlug: activeVersion.apiSlug || 'ls1910',
         translationName: activeVersion.name,
@@ -800,6 +809,10 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     rectY,
     rectW,
     rectH,
+    cropTop,
+    cropRight,
+    cropBottom,
+    cropLeft,
   ]);
 
   const filteredHymns = useMemo(() => {
@@ -854,6 +867,10 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
       customRect: useCustomRect
         ? { x: rectX, y: rectY, width: rectW, height: rectH }
         : undefined,
+      crop:
+        cropTop > 0 || cropRight > 0 || cropBottom > 0 || cropLeft > 0
+          ? { top: cropTop, right: cropRight, bottom: cropBottom, left: cropLeft }
+          : undefined,
       hymnId: activeHymn.id,
     };
   }, [
@@ -872,6 +889,10 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     rectY,
     rectW,
     rectH,
+    cropTop,
+    cropRight,
+    cropBottom,
+    cropLeft,
   ]);
 
   const stagedOverlay = tab === 'bible' ? stagedBibleOverlay : stagedHymnOverlay;
@@ -898,6 +919,10 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     rectY,
     rectW,
     rectH,
+    cropTop,
+    cropRight,
+    cropBottom,
+    cropLeft,
   ]);
 
   const handleQuickRefSubmit = (e: React.FormEvent) => {
@@ -2366,7 +2391,7 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                   </label>
                   <input
                     type="range"
-                    min={0.35}
+                    min={0.15}
                     max={1}
                     step={0.05}
                     value={bgOpacity}
@@ -2376,8 +2401,8 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                 </div>
               </div>
 
-              {/* Manual resize & positioning */}
-              <div className="rounded-lg border border-[#232830] bg-[#0F131A] p-2.5 space-y-2">
+              {/* Manual resize, position & 4-side crop */}
+              <div className="rounded-lg border border-[#232830] bg-[#0F131A] p-2.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <label className="flex items-center gap-1.5 text-[11px] font-semibold text-[#E2E8F0] cursor-pointer">
                     <input
@@ -2386,23 +2411,53 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                       onChange={(e) => setUseCustomRect(e.target.checked)}
                       className="rounded border-[#2C333F] accent-[#3B82F6]"
                     />
-                    <span>Taille &amp; position manuelles</span>
+                    <span>Réajuster la Bible / Cantique</span>
                   </label>
-                  {useCustomRect && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRectX(0.06);
+                      setRectY(0.62);
+                      setRectW(0.88);
+                      setRectH(0.30);
+                      setCropTop(0);
+                      setCropRight(0);
+                      setCropBottom(0);
+                      setCropLeft(0);
+                    }}
+                    className="text-[10px] text-[#60A5FA] hover:underline"
+                  >
+                    Réinitialiser
+                  </button>
+                </div>
+
+                {/* Quick position & size presets */}
+                <div className="flex flex-wrap gap-1">
+                  {[
+                    { label: 'Bas', x: 0.04, y: 0.66, w: 0.92, h: 0.28 },
+                    { label: 'Haut', x: 0.04, y: 0.05, w: 0.92, h: 0.26 },
+                    { label: 'Centre', x: 0.10, y: 0.25, w: 0.80, h: 0.50 },
+                    { label: 'Col. G', x: 0.03, y: 0.08, w: 0.42, h: 0.84 },
+                    { label: 'Col. D', x: 0.55, y: 0.08, w: 0.42, h: 0.84 },
+                    { label: 'Plein', x: 0.0, y: 0.0, w: 1.0, h: 1.0 },
+                  ].map((p) => (
                     <button
+                      key={p.label}
                       type="button"
                       onClick={() => {
-                        setRectX(0.06);
-                        setRectY(0.62);
-                        setRectW(0.88);
-                        setRectH(0.30);
+                        setUseCustomRect(true);
+                        setRectX(p.x);
+                        setRectY(p.y);
+                        setRectW(p.w);
+                        setRectH(p.h);
                       }}
-                      className="text-[10px] text-[#60A5FA] hover:underline"
+                      className="rounded border border-[#2C333F] bg-[#161B24] px-2 py-0.5 text-[10px] font-medium text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white"
                     >
-                      Réinitialiser
+                      {p.label}
                     </button>
-                  )}
+                  ))}
                 </div>
+
                 {useCustomRect && (
                   <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[10px] text-[#94A3B8]">
                     <div>
@@ -2435,6 +2490,57 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                     </div>
                   </div>
                 )}
+
+                {/* 4-side crop controls */}
+                <div className="border-t border-[#232830] pt-2 space-y-1.5">
+                  <div className="flex items-center justify-between text-[10px] font-semibold text-[#CBD5E1]">
+                    <span>Recadrage (Rogner les bords)</span>
+                    {(cropTop > 0 || cropRight > 0 || cropBottom > 0 || cropLeft > 0) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCropTop(0);
+                          setCropRight(0);
+                          setCropBottom(0);
+                          setCropLeft(0);
+                        }}
+                        className="text-[10px] font-normal text-[#60A5FA] hover:underline"
+                      >
+                        Annuler
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[10px] text-[#94A3B8]">
+                    <div>
+                      <div className="flex justify-between">
+                        <span>Haut</span>
+                        <span className="font-mono text-white">{Math.round(cropTop * 100)}%</span>
+                      </div>
+                      <input type="range" min={0} max={0.45} step={0.01} value={cropTop} onChange={(e) => setCropTop(Number(e.target.value))} className="studio-slider w-full" />
+                    </div>
+                    <div>
+                      <div className="flex justify-between">
+                        <span>Bas</span>
+                        <span className="font-mono text-white">{Math.round(cropBottom * 100)}%</span>
+                      </div>
+                      <input type="range" min={0} max={0.45} step={0.01} value={cropBottom} onChange={(e) => setCropBottom(Number(e.target.value))} className="studio-slider w-full" />
+                    </div>
+                    <div>
+                      <div className="flex justify-between">
+                        <span>Gauche</span>
+                        <span className="font-mono text-white">{Math.round(cropLeft * 100)}%</span>
+                      </div>
+                      <input type="range" min={0} max={0.45} step={0.01} value={cropLeft} onChange={(e) => setCropLeft(Number(e.target.value))} className="studio-slider w-full" />
+                    </div>
+                    <div>
+                      <div className="flex justify-between">
+                        <span>Droite</span>
+                        <span className="font-mono text-white">{Math.round(cropRight * 100)}%</span>
+                      </div>
+                      <input type="range" min={0} max={0.45} step={0.01} value={cropRight} onChange={(e) => setCropRight(Number(e.target.value))} className="studio-slider w-full" />
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
 

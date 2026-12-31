@@ -502,6 +502,8 @@ export interface ScriptureOverlayState {
   activeIndex?: number;
   /** Optional manual normalized bounding box (0..1) when resized/moved by operator */
   customRect?: { x: number; y: number; width: number; height: number };
+  /** Optional 4-side crop margins (0..0.45) applied to trim the scripture/hymn frame */
+  crop?: { top: number; right: number; bottom: number; left: number };
   /** Optional metadata for switching chapters or hymns directly from Preview */
   bibleMeta?: {
     translationSlug: string;

@@ -56,6 +56,15 @@ function getAnimClass(animation: string, isTicker: boolean, animate: boolean): s
   return 'tpl-anim-slide-up';
 }
 
+function isLightHex(hex: string): boolean {
+  const clean = hex.replace('#', '');
+  if (clean.length < 6) return false;
+  const r = parseInt(clean.slice(0, 2), 16) || 0;
+  const g = parseInt(clean.slice(2, 4), 16) || 0;
+  const b = parseInt(clean.slice(4, 6), 16) || 0;
+  return (0.299 * r + 0.587 * g + 0.114 * b) > 165;
+}
+
 function renderTemplateStage(
   tpl: TextTemplate,
   size: 'card' | 'large',
@@ -72,31 +81,54 @@ function renderTemplateStage(
     .padStart(2, '0');
   const computedBg = d.bgOpacity > 0 ? `${d.bgColor}${bgAlphaHex}` : 'transparent';
 
+  const textIsDark = isLightHex(d.textColor);
+  const cardIsLight = d.bgOpacity >= 0.35 ? isLightHex(d.bgColor) : !textIsDark;
+  const stageBg =
+    d.bgOpacity < 0.35 && textIsDark
+      ? 'linear-gradient(135deg, #CBD5E1 0%, #E2E8F0 50%, #94A3B8 100%)'
+      : 'radial-gradient(circle at 30% 20%, #243248 0%, #0F172A 58%, #070B12 100%)';
+
+  const subtitleColor = cardIsLight ? '#1E293B' : '#E2E8F0';
+  const frameGuideBorder =
+    d.bgOpacity < 0.35 && textIsDark ? 'border-slate-900/15' : 'border-white/15';
+
   return (
     <div
       className={`relative flex w-full overflow-hidden ${
-        isLarge ? 'aspect-video min-h-[260px]' : 'aspect-video'
+        isLarge ? 'aspect-video min-h-[300px]' : 'aspect-video min-h-[190px]'
       }`}
-      style={{
-        background:
-          'radial-gradient(circle at 30% 25%, #1E293B 0%, #0B0F17 58%, #07090E 100%)',
-      }}
+      style={{ background: stageBg }}
     >
-      {/* Subtle broadcast frame guide */}
-      <div className="pointer-events-none absolute inset-[6%] rounded border border-white/10" />
-      <div className="pointer-events-none absolute left-3 top-2.5 flex items-center gap-1.5 text-[10px] font-mono text-white/45">
-        <span className="h-1.5 w-1.5 rounded-full bg-red-500/80" />
-        <span>APERÇU 16:9</span>
+      {/* Subtle simulated broadcast background silhouette so templates read like real TV screens */}
+      <div
+        className="pointer-events-none absolute inset-0 opacity-20"
+        style={{
+          backgroundImage:
+            'radial-gradient(circle at 72% 38%, rgba(96,165,250,0.45), transparent 45%), linear-gradient(to right, rgba(255,255,255,0.06) 1px, transparent 1px), linear-gradient(to bottom, rgba(255,255,255,0.06) 1px, transparent 1px)',
+          backgroundSize: '100% 100%, 40px 40px, 40px 40px',
+        }}
+      />
+      {/* Broadcast safe frame guide */}
+      <div className={`pointer-events-none absolute inset-[5%] rounded border ${frameGuideBorder}`} />
+      <div
+        className={`pointer-events-none absolute left-3 top-2.5 flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[10px] font-mono ${
+          d.bgOpacity < 0.35 && textIsDark
+            ? 'bg-slate-900/15 text-slate-900'
+            : 'bg-black/40 text-white/75'
+        }`}
+      >
+        <span className="h-1.5 w-1.5 rounded-full bg-red-500" />
+        <span>ÉCRAN 16:9</span>
       </div>
 
       {/* Placement matching actual broadcast composition */}
       <div
-        className={`relative z-10 flex w-full p-4 ${
+        className={`relative z-10 flex w-full ${
           isTicker
-            ? 'items-end justify-stretch px-0 pb-4'
+            ? 'items-end justify-stretch px-0 pb-5'
             : isLowerThird
-              ? 'items-end justify-start pb-5 pl-5'
-              : 'items-center justify-center'
+              ? 'items-end justify-start p-4 sm:p-5'
+              : 'items-center justify-center p-5 sm:p-6'
         }`}
       >
         <div
@@ -104,10 +136,10 @@ function renderTemplateStage(
             d.styleVariant === 'pill'
               ? 'rounded-full px-6 py-2.5'
               : isTicker
-                ? 'w-full rounded-none px-5 py-2.5'
+                ? 'w-full rounded-none px-5 py-3'
                 : d.styleVariant === 'cinema'
-                  ? 'rounded-sm px-6 py-3'
-                  : 'rounded-lg px-5 py-3'
+                  ? 'rounded-md px-6 py-3.5'
+                  : 'rounded-lg px-5 py-3.5'
           } ${d.styleVariant === 'glass' ? 'backdrop-blur-md' : ''}`}
           style={{
             backgroundColor: computedBg,
@@ -125,34 +157,40 @@ function renderTemplateStage(
               d.borderWidth > 0
                 ? `${Math.max(1, Math.min(3, d.borderWidth * 0.5))}px solid ${d.borderColor}`
                 : undefined,
-            boxShadow: d.bgOpacity > 0 ? '0 12px 32px rgba(0,0,0,0.45)' : undefined,
+            boxShadow: d.bgOpacity > 0 ? '0 14px 36px rgba(0,0,0,0.48)' : undefined,
             textAlign: d.textAlign,
+            width: isTicker ? '100%' : undefined,
           }}
         >
           <div
-            className={`font-bold leading-tight ${
+            className={`font-bold leading-snug ${
               isLarge
                 ? isTicker
                   ? 'text-xl sm:text-2xl'
-                  : 'text-2xl sm:text-3xl'
+                  : 'text-2xl sm:text-4xl'
                 : isTicker
-                  ? 'text-xs sm:text-sm truncate'
-                  : 'text-base sm:text-lg line-clamp-2'
+                  ? 'text-sm sm:text-base whitespace-nowrap overflow-hidden text-ellipsis'
+                  : 'text-lg sm:text-xl leading-tight'
             }`}
             style={{
               color: d.textColor,
               fontFamily: getFontFamilyCss(d.fontFamily),
               letterSpacing: `${d.letterSpacing * (isLarge ? 0.8 : 0.45)}px`,
+              textShadow:
+                d.bgOpacity < 0.25 && !textIsDark
+                  ? '0 2px 10px rgba(0,0,0,0.85)'
+                  : undefined,
             }}
           >
             {d.text}
           </div>
           {d.subText && (
             <div
-              className={`mt-1 text-[#E2E8F0]/90 ${
-                isLarge ? 'text-sm sm:text-base' : 'text-xs truncate'
+              className={`mt-1.5 font-medium ${
+                isLarge ? 'text-sm sm:text-lg' : 'text-xs sm:text-sm'
               }`}
               style={{
+                color: subtitleColor,
                 fontFamily: getFontFamilyCss(d.fontFamily),
               }}
             >
@@ -172,6 +210,7 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
   const [category, setCategory] = useState<string>('Tous');
   const [search, setSearch] = useState('');
   const [animatePreviews, setAnimatePreviews] = useState(true);
+  const [largeGrid, setLargeGrid] = useState<boolean>(false);
   const [zoomTemplate, setZoomTemplate] = useState<TextTemplate | null>(null);
   const [visibleCount, setVisibleCount] = useState(24);
   const [favorites, setFavorites] = useState<string[]>(() => loadFavoriteIds());
@@ -371,6 +410,19 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
                 </div>
                 <button
                   type="button"
+                  onClick={() => setLargeGrid((v) => !v)}
+                  className={`flex h-9 items-center gap-1.5 rounded-md border px-3 text-xs font-medium whitespace-nowrap ${
+                    largeGrid
+                      ? 'border-[#3B82F6]/60 bg-[#3B82F6]/15 text-[#93C5FD]'
+                      : 'border-[#2C333F] bg-[#1A1E24] text-[#94A3B8] hover:text-white'
+                  }`}
+                  title="Afficher les modèles en très grand format"
+                >
+                  <Maximize2 className="h-3 w-3" />
+                  <span className="hidden sm:inline">{largeGrid ? 'Grille 2×' : 'Grand écran'}</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setAnimatePreviews((v) => !v)}
                   className={`flex h-9 items-center gap-1.5 rounded-md border px-3 text-xs font-medium whitespace-nowrap ${
                     animatePreviews
@@ -385,7 +437,7 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
             </div>
 
             {/* Large 16:9 animated visual gallery */}
-            <div className="grid flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 lg:grid-cols-2">
+            <div className={`grid flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 ${largeGrid ? 'max-w-5xl mx-auto w-full' : 'lg:grid-cols-2'}`}>
               {displayed.map((tpl) => {
                 const animLabel =
                   ANIMATION_OPTIONS.find((a) => a.id === tpl.defaults.animation)
@@ -409,7 +461,7 @@ export const TemplatesModal: React.FC<TemplatesModalProps> = ({
                       className="relative cursor-pointer overflow-hidden border-b border-[#232830]"
                       title="Cliquer pour voir ce modèle en plein écran"
                     >
-                      {renderTemplateStage(tpl, 'card', animatePreviews)}
+                      {renderTemplateStage(tpl, largeGrid ? 'large' : 'card', animatePreviews)}
                       <button
                         type="button"
                         onClick={(e) => toggleFavorite(tpl.id, e)}

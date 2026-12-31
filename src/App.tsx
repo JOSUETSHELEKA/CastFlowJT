@@ -450,6 +450,13 @@ export default function App() {
   const [showTvChannel, setShowTvChannel] = useState(false);
   const [showConference, setShowConference] = useState(false);
   const [showQuickLyricsBar, setShowQuickLyricsBar] = useState(false);
+  const [bottomStripLarge, setBottomStripLarge] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('jtstudio-bottom-strip-large') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [quickLyricsDraft, setQuickLyricsDraft] = useState('');
   const [quickLyricsIndex, setQuickLyricsIndex] = useState(0);
   const [videoStudioRecId, setVideoStudioRecId] = useState<string | null>(null);
@@ -1448,12 +1455,18 @@ export default function App() {
     for (const [srcId, el] of programMediaElsRef.current.entries()) {
       if (!activeProgIds.has(srcId)) {
         el.pause();
+        try {
+          el.muted = true;
+        } catch {
+          // ignore
+        }
+        engine?.setMediaElementVolume(srcId, 0, true);
         engine?.detachMediaElement(srcId);
         programMediaElsRef.current.delete(srcId);
       }
     }
 
-    // Create / update active program media sources (auto-play on Transition entry!)
+    // Create / update active program media sources (auto-play on Transition entry, instant stop when audio disabled!)
     const nextPrevIds = new Set<string>();
     for (const src of progMediaSources) {
       const mediaId = src.mediaId!;
@@ -1477,27 +1490,47 @@ export default function App() {
       }
 
       el.loop = !!src.mediaLoop;
+      const isMuted = !!src.mediaMuted;
       engine?.attachMediaElement(
         src.id,
         el,
         src.mediaVolume ?? 0.9,
-        !!src.mediaMuted
+        isMuted
       );
 
       if (src.type === 'video' && el instanceof HTMLVideoElement) {
         videoMap.set(mediaId, el);
       }
 
-      // Auto-start cleanly when entering Programme via Transition
-      if (!prevProgramMediaIdsRef.current.has(src.id)) {
+      // Immediately stop standalone audio when audio is disabled/muted
+      if (src.type === 'audio' && isMuted) {
+        if (!el.paused) el.pause();
+        engine?.setMediaElementVolume(src.id, 0, true);
+        continue;
+      }
+
+      // Auto-start cleanly when entering Programme via Transition OR when unmuted while live
+      const enteringProgram = !prevProgramMediaIdsRef.current.has(src.id);
+      if (enteringProgram) {
         const previewEl = previewMediaElsRef.current.get(mediaId);
         if (previewEl && !previewEl.paused) {
           previewEl.pause();
         }
+        if (isMuted && src.type === 'video') {
+          engine?.setMediaElementVolume(src.id, 0, true);
+        } else {
+          engine?.resume();
+        }
+        void el.play().catch(() => {
+          // ignore autoplay rejections
+        });
+      } else if (!isMuted && el.paused) {
         engine?.resume();
         void el.play().catch(() => {
           // ignore autoplay rejections
         });
+      } else if (isMuted) {
+        engine?.setMediaElementVolume(src.id, 0, true);
       }
     }
     prevProgramMediaIdsRef.current = nextPrevIds;
@@ -2262,7 +2295,12 @@ export default function App() {
               }
             },
             TARGET_RATE,
-            () => (audioBusesRef.current.radioOutMuted ? 0 : audioBusesRef.current.radioOutGain)
+            () => {
+              const b = audioBusesRef.current;
+              const studioFactor = b.studioOutMuted ? 0 : b.studioOutGain;
+              const radioFactor = b.radioOutMuted ? 0 : b.radioOutGain;
+              return studioFactor * radioFactor;
+            }
           );
           if (!tap) {
             showToast('Impossible de capter le mixeur audio.', 'error');
@@ -2542,7 +2580,12 @@ export default function App() {
             }
           },
           TARGET_RATE,
-          () => (audioBusesRef.current.tvOutMuted ? 0 : audioBusesRef.current.tvOutGain)
+          () => {
+            const b = audioBusesRef.current;
+            const studioFactor = b.studioOutMuted ? 0 : b.studioOutGain;
+            const tvFactor = b.tvOutMuted ? 0 : b.tvOutGain;
+            return studioFactor * tvFactor;
+          }
         );
         if (tap) tvPcmStopRef.current = tap.stop;
         return;
@@ -4950,7 +4993,32 @@ export default function App() {
     // Instant scene transitions with zero confirmation dialog
     void bypassLock;
 
+    // Synchronously unlock Web Audio inside user gesture so new live audio starts immediately
+    audioEngineRef.current?.resume();
+
     if (sceneChanged) {
+      // Stop any preview audio/video playback immediately when transitioning
+      for (const [, pEl] of previewMediaElsRef.current.entries()) {
+        if (!pEl.paused) pEl.pause();
+      }
+      // Pause & silence outgoing program media sources that are removed, hidden, or audio-disabled
+      const nextActiveIds = new Set(
+        next.sources
+          .filter(
+            (s) =>
+              (s.type === 'video' || s.type === 'audio') &&
+              s.visible &&
+              !!s.mediaId &&
+              !(s.type === 'audio' && s.mediaMuted)
+          )
+          .map((s) => s.id)
+      );
+      for (const [srcId, el] of programMediaElsRef.current.entries()) {
+        if (!nextActiveIds.has(srcId)) {
+          el.pause();
+          audioEngineRef.current?.setMediaElementVolume(srcId, 0, true);
+        }
+      }
       const now = performance.now();
       programActivatedAtRef.current = now;
       const chosenType = overrideType || settings.transitionType;
@@ -4993,9 +5061,30 @@ export default function App() {
     void bypassLock;
     transitionRef.current = null;
     if (progress >= 0.5) {
+      audioEngineRef.current?.resume();
       const next = cloneScene(previewScene);
       const sceneChanged = !areScenesEqual(next, programScene);
       if (sceneChanged) {
+        for (const [, pEl] of previewMediaElsRef.current.entries()) {
+          if (!pEl.paused) pEl.pause();
+        }
+        const nextActiveIds = new Set(
+          next.sources
+            .filter(
+              (s) =>
+                (s.type === 'video' || s.type === 'audio') &&
+                s.visible &&
+                !!s.mediaId &&
+                !(s.type === 'audio' && s.mediaMuted)
+            )
+            .map((s) => s.id)
+        );
+        for (const [srcId, el] of programMediaElsRef.current.entries()) {
+          if (!nextActiveIds.has(srcId)) {
+            el.pause();
+            audioEngineRef.current?.setMediaElementVolume(srcId, 0, true);
+          }
+        }
         programActivatedAtRef.current = performance.now();
         setProgramScene(next);
       }
@@ -9565,50 +9654,96 @@ export default function App() {
         renderMainViewport()
       )}
 
-      {/* BOTTOM SCREEN THUMBNAIL STRIP — Click any screen to send straight to Aperçu */}
-      <div className="flex shrink-0 items-center gap-2 overflow-x-auto border-t border-[#232830] bg-[#0F1216] px-2.5 py-1.5 sm:px-4">
-        <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wider text-[#64748B] hidden sm:inline">
-          Écrans
-        </span>
-        <div className="flex flex-1 items-center gap-1.5 overflow-x-auto">
+      {/* BOTTOM SCREEN & CAMERA INPUT THUMBNAIL STRIP — Large clear cards to click straight to Aperçu */}
+      <div className="flex shrink-0 items-center gap-2.5 border-t border-[#232830] bg-[#0F1216] px-2.5 py-2 sm:px-4">
+        <div className="hidden sm:flex flex-col items-start gap-1 shrink-0 pr-1">
+          <span className="text-[10px] font-bold uppercase tracking-wider text-[#94A3B8]">
+            Entrées &amp; Écrans
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setBottomStripLarge((v) => {
+                const next = !v;
+                try {
+                  localStorage.setItem('jtstudio-bottom-strip-large', next ? '1' : '0');
+                } catch {
+                  // ignore
+                }
+                return next;
+              });
+            }}
+            className="rounded border border-[#2C333F] bg-[#181C22] px-2 py-0.5 text-[10px] font-medium text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white transition-colors"
+            title="Agrandir ou réduire la taille des miniatures"
+          >
+            {bottomStripLarge ? 'Taille normale' : 'Agrandir +'}
+          </button>
+        </div>
+        <div className="flex flex-1 items-center gap-2.5 overflow-x-auto pb-0.5">
           {scenes.map((sc) => {
             const isPrev = sc.id === previewSceneId;
             const isProg = sc.id === programScene.id;
             const bgSrc = sc.sources.find(
               (s) => s.visible && (s.type === 'image' || s.type === 'video' || s.type === 'color')
             );
+            const camCount = sc.sources.filter(
+              (s) => s.visible && (s.type === 'camera' || s.type === 'screen' || s.type === 'phoneCam' || s.type === 'video')
+            ).length;
+            const audioOn = sc.sources.some(
+              (s) => s.visible && (s.type === 'video' || s.type === 'audio') && !s.mediaMuted
+            );
             return (
               <button
                 key={sc.id}
                 type="button"
                 onClick={() => handleSelectScene(sc.id)}
-                className={`group relative flex h-11 w-24 shrink-0 flex-col justify-end overflow-hidden rounded-md border text-left transition-all ${
+                className={`group relative flex shrink-0 flex-col justify-between overflow-hidden rounded-lg border-2 text-left transition-all shadow-md ${
+                  bottomStripLarge
+                    ? 'h-28 w-52 sm:h-32 sm:w-56'
+                    : 'h-20 w-36 sm:h-24 sm:w-44'
+                } ${
                   isProg
-                    ? 'border-[#E53935] ring-1 ring-[#E53935]/60'
+                    ? 'border-[#E53935] ring-2 ring-[#E53935]/40'
                     : isPrev
-                      ? 'border-[#3B82F6] ring-1 ring-[#3B82F6]/60'
-                      : 'border-[#262B34] hover:border-[#60A5FA]/70'
+                      ? 'border-[#3B82F6] ring-2 ring-[#3B82F6]/40'
+                      : 'border-[#2B313C] hover:border-[#60A5FA]'
                 }`}
                 style={{
                   background: bgSrc?.imageUrl
                     ? `url(${bgSrc.imageUrl}) center/cover no-repeat`
-                    : bgSrc?.color || 'linear-gradient(135deg,#1E293B,#0F172A)',
+                    : bgSrc?.color || 'linear-gradient(135deg,#1E293B 0%,#0F172A 100%)',
                 }}
                 title={`Envoyer « ${sc.name} » en aperçu`}
               >
-                <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/25 to-transparent" />
-                {(isProg || isPrev) && (
-                  <span
-                    className={`absolute left-1 top-1 rounded px-1 py-0.5 text-[8px] font-bold leading-none text-white ${
-                      isProg ? 'bg-[#E53935]' : 'bg-[#3B82F6]'
-                    }`}
-                  >
-                    {isProg ? 'DIRECT' : 'APERÇU'}
+                <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/25 to-black/30" />
+                <div className="relative z-10 flex items-center justify-between gap-1 px-2 pt-1.5">
+                  {isProg || isPrev ? (
+                    <span
+                      className={`rounded px-1.5 py-0.5 text-[9px] font-bold tracking-wide leading-none text-white shadow ${
+                        isProg ? 'bg-[#E53935]' : 'bg-[#3B82F6]'
+                      }`}
+                    >
+                      {isProg ? 'DIRECT' : 'APERÇU'}
+                    </span>
+                  ) : (
+                    <span className="rounded bg-black/55 px-1.5 py-0.5 text-[9px] font-medium text-[#CBD5E1]">
+                      {camCount > 0 ? `${camCount} source${camCount > 1 ? 's' : ''}` : 'Scène'}
+                    </span>
+                  )}
+                  {audioOn && (
+                    <span
+                      className="rounded bg-emerald-500/85 px-1 py-0.5 text-[8px] font-bold text-black"
+                      title="Audio actif"
+                    >
+                      SON
+                    </span>
+                  )}
+                </div>
+                <div className="relative z-10 flex items-center justify-between gap-1.5 px-2 pb-1.5">
+                  <span className={`truncate font-semibold text-white drop-shadow ${bottomStripLarge ? 'text-xs' : 'text-[11px]'}`}>
+                    {sc.name}
                   </span>
-                )}
-                <span className="relative z-10 truncate px-1.5 pb-1 text-[10px] font-semibold text-white">
-                  {sc.name}
-                </span>
+                </div>
               </button>
             );
           })}
@@ -9616,14 +9751,14 @@ export default function App() {
         <button
           type="button"
           onClick={() => setShowQuickLyricsBar((v) => !v)}
-          className={`flex h-9 shrink-0 items-center gap-1 rounded-md border px-2.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+          className={`flex h-11 shrink-0 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap ${
             showQuickLyricsBar
               ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-[#93C5FD]'
               : 'border-[#262B34] bg-[#181C22] text-[#CBD5E1] hover:text-white'
           }`}
           title="Saisir directement les paroles en bas de l’écran"
         >
-          <FileText className="h-3.5 w-3.5" />
+          <FileText className="h-4 w-4" />
           <span className="hidden sm:inline">Paroles</span>
         </button>
       </div>

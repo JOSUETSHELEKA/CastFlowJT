@@ -125,7 +125,7 @@ export class StudioAudioEngine {
     el.muted = false;
     el.volume = 1;
     const target = muted ? 0 : Math.max(0, Math.min(1, volume));
-    gain.gain.setTargetAtTime(target, ctx.currentTime, 0.02);
+    gain.gain.setTargetAtTime(target, ctx.currentTime, muted ? 0.005 : 0.02);
   }
 
   public setMediaElementVolume(
@@ -136,7 +136,7 @@ export class StudioAudioEngine {
     const gain = this.mediaElementGains.get(key);
     if (!gain || !this.ctx) return;
     const target = muted ? 0 : Math.max(0, Math.min(1, volume));
-    gain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.02);
+    gain.gain.setTargetAtTime(target, this.ctx.currentTime, muted ? 0.005 : 0.02);
   }
 
   public detachMediaElement(key: string): void {

@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
-import { MonitorPlay, Sparkles, X } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { MonitorPlay, Search, Sparkles, X } from 'lucide-react';
 import {
   VIRTUAL_SETS,
+  VirtualSetCategory,
   VirtualSetPreset,
   buildVirtualSetScene,
 } from '../data/virtualSets';
@@ -13,42 +14,53 @@ interface VirtualSetsModalProps {
   onClose: () => void;
 }
 
-const CATEGORIES = [
+const CATEGORIES: ('Tous' | VirtualSetCategory)[] = [
   'Tous',
   'Journal TV',
   'Église',
   'Talk-show',
   'Conférence',
   'Studio',
-] as const;
+  'Nature & Ciel',
+  'Lumière & Or',
+  'Minimaliste',
+];
 
 export const VirtualSetsModal: React.FC<VirtualSetsModalProps> = ({
   onCreateVirtualScene,
   onApplyBackgroundToPreview,
   onClose,
 }) => {
-  const [category, setCategory] =
-    useState<(typeof CATEGORIES)[number]>('Tous');
+  const [category, setCategory] = useState<'Tous' | VirtualSetCategory>('Tous');
+  const [search, setSearch] = useState('');
   const [withChromaKey, setWithChromaKey] = useState(true);
   const [failedImages, setFailedImages] = useState<Set<string>>(new Set());
 
-  const filtered =
-    category === 'Tous'
-      ? VIRTUAL_SETS
-      : VIRTUAL_SETS.filter((v) => v.category === category);
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return VIRTUAL_SETS.filter((v) => {
+      if (category !== 'Tous' && v.category !== category) return false;
+      if (!q) return true;
+      return (
+        v.name.toLowerCase().includes(q) ||
+        v.category.toLowerCase().includes(q) ||
+        v.description.toLowerCase().includes(q)
+      );
+    });
+  }, [category, search]);
 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 backdrop-blur-sm sm:items-center sm:p-4">
-      <div className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-t-2xl border border-[#262B34] bg-[#13161B] text-[#F1F5F9] sm:rounded-xl">
+      <div className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-t-2xl border border-[#262B34] bg-[#13161B] text-[#F1F5F9] sm:rounded-xl">
         <div className="flex items-center justify-between gap-4 border-b border-[#232830] px-5 py-4">
           <div className="flex items-center gap-2.5 min-w-0">
             <MonitorPlay className="h-4 w-4 text-[#60A5FA] shrink-0" />
             <div className="min-w-0">
               <h2 className="font-[Manrope] text-base font-semibold text-white truncate">
-                Plateaux virtuels
+                Plateaux virtuels &amp; Fonds ({filtered.length} / {VIRTUAL_SETS.length})
               </h2>
               <p className="text-xs text-[#94A3B8]">
-                Décors prêts pour fond vert, église, journal TV, podcast et conférences
+                Plus de 60 fonds prêts hors-ligne pour cultes, journal TV, podcast, nature, or et conférences
               </p>
             </div>
           </div>
@@ -80,24 +92,36 @@ export const VirtualSetsModal: React.FC<VirtualSetsModalProps> = ({
             ))}
           </div>
 
-          <label className="flex cursor-pointer items-center gap-2 text-xs text-[#CBD5E1] shrink-0">
-            <input
-              type="checkbox"
-              checked={withChromaKey}
-              onChange={(e) => setWithChromaKey(e.target.checked)}
-              className="h-4 w-4 accent-[#22C55E]"
-            />
-            <span>Activer l’incrustation fond vert sur la caméra</span>
-          </label>
+          <div className="flex flex-wrap items-center gap-3 w-full sm:w-auto">
+            <div className="relative flex-1 sm:w-48">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748B]" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Rechercher un fond..."
+                className="h-8 w-full rounded-md border border-[#2C333F] bg-[#0D0F12] pl-8 pr-2.5 text-xs text-white placeholder:text-[#64748B] outline-none focus:border-[#3B82F6]"
+              />
+            </div>
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-[#CBD5E1] shrink-0">
+              <input
+                type="checkbox"
+                checked={withChromaKey}
+                onChange={(e) => setWithChromaKey(e.target.checked)}
+                className="h-4 w-4 accent-[#22C55E]"
+              />
+              <span>Fond vert caméra</span>
+            </label>
+          </div>
         </div>
 
-        <div className="grid flex-1 grid-cols-1 gap-3.5 overflow-y-auto p-5 sm:grid-cols-2">
+        <div className="grid flex-1 grid-cols-1 gap-3.5 overflow-y-auto p-5 sm:grid-cols-2 lg:grid-cols-3">
           {filtered.map((preset) => {
             const imgFailed = failedImages.has(preset.id);
             return (
               <div
                 key={preset.id}
-                className="flex flex-col overflow-hidden rounded-lg border border-[#262B34] bg-[#181C22]"
+                className="flex flex-col overflow-hidden rounded-lg border border-[#262B34] bg-[#181C22] hover:border-[#3B82F6]/60 transition-colors"
               >
                 <div
                   className="relative aspect-video w-full overflow-hidden bg-[#0A0C10]"

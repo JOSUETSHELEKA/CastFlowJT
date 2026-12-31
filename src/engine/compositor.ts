@@ -1158,7 +1158,7 @@ function drawSource(
       }
 
       if (variant === 'cinema' || bgAlpha === 0) {
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
         ctx.shadowBlur = 16 * scaleFactor;
         ctx.shadowOffsetY = 4 * scaleFactor;
       }
@@ -1172,15 +1172,41 @@ function drawSource(
         ctx.textBaseline = 'middle';
         ctx.fillText(fullText + fullText, startX, y + h / 2);
       } else {
+        const hasSub = Boolean(src.subText && src.subText.trim().length > 0);
+        const mainCenterY = hasSub ? y + h * 0.41 : y + h / 2;
         drawWrappedText(
           ctx,
           shownText + (anim && anim.visibleCharsRatio < 1 ? '▌' : ''),
           x + 20 * scaleFactor,
-          y + h / 2,
+          mainCenterY,
           Math.max(40, w - 40 * scaleFactor),
           fSize * 1.18,
           src.textAlign || 'center'
         );
+        if (hasSub && src.subText) {
+          const isBgLight =
+            bgAlpha > 0.35 &&
+            (() => {
+              const hex = (src.bgColor || '#0D0F12').replace('#', '');
+              if (hex.length < 6) return false;
+              const r = parseInt(hex.slice(0, 2), 16) || 0;
+              const g = parseInt(hex.slice(2, 4), 16) || 0;
+              const b = parseInt(hex.slice(4, 6), 16) || 0;
+              return (0.299 * r + 0.587 * g + 0.114 * b) > 165;
+            })();
+          const subSize = Math.max(13, Math.min(34, fSize * 0.44));
+          ctx.font = `500 ${subSize}px "Plus Jakarta Sans", sans-serif`;
+          ctx.fillStyle = isBgLight ? 'rgba(30, 41, 59, 0.9)' : 'rgba(226, 232, 240, 0.92)';
+          drawWrappedText(
+            ctx,
+            src.subText,
+            x + 20 * scaleFactor,
+            y + h * 0.72,
+            Math.max(40, w - 40 * scaleFactor),
+            subSize * 1.25,
+            src.textAlign || 'center'
+          );
+        }
       }
 
       if ('letterSpacing' in ctx) {
@@ -1217,7 +1243,7 @@ function drawSource(
               Math.max(0, Math.ceil(rawTitle.length * anim.visibleCharsRatio))
             )
           : rawTitle;
-      const titleSize = Math.max(16, (src.fontSize ?? 34) * scaleFactor);
+      const titleSize = Math.max(16, Math.min(h * 0.44, (src.fontSize ?? 34) * scaleFactor));
       ctx.fillStyle = src.textColor || '#F8FAFC';
       ctx.font = `700 ${titleSize}px ${fontStackFor(src.fontFamily)}`;
 
@@ -1226,11 +1252,14 @@ function drawSource(
           `${(src.letterSpacing ?? 0) * scaleFactor}px`;
       }
 
-      ctx.textAlign = 'left';
+      const align = src.textAlign || 'left';
+      ctx.textAlign = align;
       ctx.textBaseline = 'middle';
+      const anchorX =
+        align === 'center' ? x + w / 2 : align === 'right' ? x + w - padX : x + padX;
       ctx.fillText(
         titleText,
-        x + padX,
+        anchorX,
         src.subText ? y + h * 0.41 : y + h * 0.53,
         w - padX * 2
       );
@@ -1240,10 +1269,20 @@ function drawSource(
       }
 
       if (src.subText) {
-        const subSize = Math.max(12, titleSize * 0.54);
-        ctx.fillStyle = 'rgba(203, 213, 225, 0.92)';
+        const isLightBg =
+          bgAlpha > 0.35 &&
+          (() => {
+            const hex = (src.bgColor || '#0F131A').replace('#', '');
+            if (hex.length < 6) return false;
+            const r = parseInt(hex.slice(0, 2), 16) || 0;
+            const g = parseInt(hex.slice(2, 4), 16) || 0;
+            const b = parseInt(hex.slice(4, 6), 16) || 0;
+            return (0.299 * r + 0.587 * g + 0.114 * b) > 165;
+          })();
+        const subSize = Math.max(12, Math.min(h * 0.25, titleSize * 0.54));
+        ctx.fillStyle = isLightBg ? 'rgba(30, 41, 59, 0.9)' : 'rgba(226, 232, 240, 0.92)';
         ctx.font = `500 ${subSize}px "Plus Jakarta Sans", sans-serif`;
-        ctx.fillText(src.subText, x + padX, y + h * 0.72, w - padX * 2);
+        ctx.fillText(src.subText, anchorX, y + h * 0.72, w - padX * 2);
       }
       break;
     }
@@ -1986,12 +2025,27 @@ export function drawScriptureOverlay(
   const isPortrait = ch > cw;
   const family = fontStackFor(overlay.fontFamily);
   const accent = overlay.accentColor || '#22C55E';
-  const alpha = Math.max(0.25, Math.min(1, overlay.bgOpacity ?? 0.88));
+  const alpha = Math.max(0.15, Math.min(1, overlay.bgOpacity ?? 0.88));
   const baseScale = (overlay.fontSize || 42) / 42;
   const hlColor = overlay.highlightColor || '#FACC15';
   const hlIntervals = getHighlightIntervals(body, overlay.highlightText);
 
   ctx.save();
+
+  // Apply operator 4-side crop mask (top / right / bottom / left trimmed cleanly)
+  if (overlay.crop) {
+    const cTop = Math.max(0, Math.min(0.45, overlay.crop.top || 0)) * ch;
+    const cRight = Math.max(0, Math.min(0.45, overlay.crop.right || 0)) * cw;
+    const cBottom = Math.max(0, Math.min(0.45, overlay.crop.bottom || 0)) * ch;
+    const cLeft = Math.max(0, Math.min(0.45, overlay.crop.left || 0)) * cw;
+    if (cTop > 0 || cRight > 0 || cBottom > 0 || cLeft > 0) {
+      const clipW = Math.max(16, cw - cLeft - cRight);
+      const clipH = Math.max(16, ch - cTop - cBottom);
+      ctx.beginPath();
+      ctx.rect(cLeft, cTop, clipW, clipH);
+      ctx.clip();
+    }
+  }
 
   // Manual drag & resize override for Bible & Hymn overlays
   if (overlay.customRect) {
