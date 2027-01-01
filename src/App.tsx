@@ -104,6 +104,7 @@ import { TvChannelModal } from './components/TvChannelModal';
 import { ScheduleModal } from './components/ScheduleModal';
 import { useStudioOwnerAuth } from './components/StudioOwnerGate';
 import { TemplatesModal } from './components/TemplatesModal';
+import { UserManagementModal } from './components/UserManagementModal';
 import { VideoStudioModal } from './components/VideoStudioModal';
 import { VirtualSetsModal } from './components/VirtualSetsModal';
 import { WorshipPresetsModal } from './components/WorshipPresetsModal';
@@ -477,7 +478,13 @@ export default function App() {
   const [showHeaderMenu, setShowHeaderMenu] = useState(false);
   const ownerAuth = useStudioOwnerAuth();
   const [showOwnerMenu, setShowOwnerMenu] = useState(false);
+  const [showUsersModal, setShowUsersModal] = useState(false);
+  const [ownerMenuTab, setOwnerMenuTab] = useState<'members' | 'devices'>('members');
   const [revokingOthers, setRevokingOthers] = useState(false);
+  const [newMemberEmail, setNewMemberEmail] = useState('');
+  const [newMemberLabel, setNewMemberLabel] = useState('');
+  const [newMemberPassword, setNewMemberPassword] = useState('');
+  const [memberActionBusy, setMemberActionBusy] = useState(false);
   const [intercomMessages, setIntercomMessages] = useState<IntercomMessage[]>([]);
   const [unreadIntercomCount, setUnreadIntercomCount] = useState(0);
   const showCameraHubRef = useRef(false);
@@ -891,6 +898,7 @@ export default function App() {
     name: string;
     url: string;
     muted: boolean;
+    expanded?: boolean;
   } | null>(null);
   const [duplexRoomId, setDuplexRoomId] = useState<string>(() => {
     try {
@@ -2858,6 +2866,20 @@ export default function App() {
         showToast('Veuillez saisir une URL audio http(s):// valide.', 'error');
         return;
       }
+      const parsedStream = parseStreamLink(trimmed);
+      if (parsedStream && !parsedStream.canvasDirect && parsedStream.embedUrl) {
+        setActiveEmbedPreview({
+          name: title?.trim() || `${parsedStream.providerLabel} (Audio/Vidéo)`,
+          url: trimmed,
+          muted: false,
+          expanded: true,
+        });
+        showToast(
+          `Lien ${parsedStream.providerLabel} ouvert dans le lecteur intégré. Pour diffuser son audio en radio 24h/24, utilisez un fichier MP3/WAV ou partagez l’onglet audio.`,
+          'info'
+        );
+        return;
+      }
       const fallbackTitle =
         title?.trim() ||
         trimmed.split('/').pop()?.split('?')[0]?.replace(/\.[^/.]+$/, '') ||
@@ -3798,6 +3820,20 @@ export default function App() {
       const trimmed = url.trim();
       if (!/^https?:\/\//i.test(trimmed)) {
         showToast('Veuillez saisir une URL vidéo http(s):// valide.', 'error');
+        return;
+      }
+      const parsedStream = parseStreamLink(trimmed);
+      if (parsedStream && !parsedStream.canvasDirect && parsedStream.embedUrl) {
+        setActiveEmbedPreview({
+          name: title?.trim() || `${parsedStream.providerLabel}`,
+          url: trimmed,
+          muted: false,
+          expanded: true,
+        });
+        showToast(
+          `Lien ${parsedStream.providerLabel} ouvert dans le lecteur intégré. Pour l’inclure directement dans le programme TV, utilisez un fichier MP4/WebM ou la capture d’écran.`,
+          'info'
+        );
         return;
       }
       const fallbackTitle =
@@ -9888,6 +9924,14 @@ export default function App() {
           label: `Projecteur${projectorConfig.active ? ' (Actif)' : ''}`,
           action: () => setShowProjector(true),
         },
+        ...(ownerAuth.isPrimaryAdmin
+          ? [
+              {
+                label: `Utilisateurs & accès (${ownerAuth.members.length + 1})`,
+                action: () => setShowUsersModal(true),
+              },
+            ]
+          : []),
         {
           label: `CPU/GPU · ${perfStats.cpuPct}% / ${perfStats.gpuPct}%`,
           action: () => setShowPerformance(true),
@@ -10061,8 +10105,14 @@ export default function App() {
 
         {/* Floating Integrated Player Preview for External Shared Links */}
         {activeEmbedPreview && (
-          <div className="absolute bottom-3 right-3 z-30 flex w-[280px] sm:w-[340px] flex-col overflow-hidden rounded-lg border border-[#3B82F6]/60 bg-[#0D0F12] shadow-2xl">
-            <div className="flex items-center justify-between gap-2 border-b border-[#232830] bg-[#13161B] px-2.5 py-1.5 text-xs">
+          <div
+            className={`absolute bottom-3 right-3 z-30 flex flex-col overflow-hidden rounded-xl border border-[#3B82F6]/60 bg-[#0D0F12] shadow-2xl transition-all ${
+              activeEmbedPreview.expanded
+                ? 'w-[340px] sm:w-[560px]'
+                : 'w-[300px] sm:w-[380px]'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-[#232830] bg-[#13161B] px-3 py-1.5 text-xs">
               <div className="flex items-center gap-1.5 min-w-0">
                 <Tv className="h-3.5 w-3.5 text-[#60A5FA] shrink-0" />
                 <span className="truncate font-semibold text-white">
@@ -10070,6 +10120,22 @@ export default function App() {
                 </span>
               </div>
               <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setActiveEmbedPreview((prev) =>
+                      prev ? { ...prev, expanded: !prev.expanded } : null
+                    )
+                  }
+                  className="flex h-6 w-6 items-center justify-center rounded text-[#94A3B8] hover:bg-[#232830] hover:text-white"
+                  title={
+                    activeEmbedPreview.expanded
+                      ? 'Réduire le lecteur'
+                      : 'Agrandir le lecteur'
+                  }
+                >
+                  <Maximize2 className="h-3 w-3" />
+                </button>
                 <button
                   type="button"
                   onClick={() =>
@@ -10299,6 +10365,17 @@ export default function App() {
             <Keyboard className="h-3.5 w-3.5" />
             <span>Raccourcis</span>
           </button>
+          {ownerAuth.isPrimaryAdmin && (
+            <button
+              type="button"
+              onClick={() => setShowUsersModal(true)}
+              className="flex items-center gap-1.5 hover:text-white transition-colors whitespace-nowrap shrink-0 text-[#86EFAC]"
+              title="Gérer les utilisateurs autorisés, leurs accès et leurs appareils"
+            >
+              <Users className="h-3.5 w-3.5" />
+              <span>Utilisateurs</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setShowLayout(true)}
@@ -10371,19 +10448,28 @@ export default function App() {
               onClick={() => {
                 const next = !showOwnerMenu;
                 setShowOwnerMenu(next);
-                if (next) void ownerAuth.refreshSessions();
+                if (next && ownerAuth.isPrimaryAdmin) {
+                  void ownerAuth.refreshSessions();
+                  void ownerAuth.refreshMembers();
+                }
               }}
               className={`flex h-8 items-center gap-1 rounded-md border px-2 text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                ownerAuth.activeSessionsCount > 1
+                ownerAuth.isPrimaryAdmin && ownerAuth.activeSessionsCount > 1
                   ? 'border-[#F59E0B]/50 bg-[#78350F]/30 text-[#FCD34D] hover:bg-[#78350F]/50'
                   : 'border-[#2C333F] bg-[#1A1E24] text-[#93C5FD] hover:text-white'
               }`}
-              title="Sécurité propriétaire et appareils connectés"
+              title={
+                ownerAuth.isPrimaryAdmin
+                  ? 'Administrateur principal — Gérer les accès e-mails et appareils'
+                  : 'Votre session autorisée'
+              }
               aria-expanded={showOwnerMenu}
             >
               <ShieldCheck className="h-3.5 w-3.5" />
-              <span className="hidden xl:inline">Sécurité</span>
-              {ownerAuth.activeSessionsCount > 0 && (
+              <span className="hidden xl:inline">
+                {ownerAuth.isPrimaryAdmin ? 'Sécurité' : 'Compte'}
+              </span>
+              {ownerAuth.isPrimaryAdmin && ownerAuth.activeSessionsCount > 0 && (
                 <span className="rounded bg-[#0D0F12]/80 px-1 py-0.5 font-mono text-[9px] leading-none">
                   {ownerAuth.activeSessionsCount}
                 </span>
@@ -10397,104 +10483,415 @@ export default function App() {
                   onClick={() => setShowOwnerMenu(false)}
                   aria-label="Fermer le menu sécurité"
                 />
-                <div className="absolute right-0 top-10 z-50 w-72 rounded-xl border border-[#2C333F] bg-[#13161B] p-3.5 shadow-2xl">
+                <div className="absolute right-0 top-10 z-50 w-80 sm:w-96 max-h-[82vh] overflow-y-auto rounded-xl border border-[#2C333F] bg-[#13161B] p-3.5 shadow-2xl">
                   <div className="flex items-center justify-between gap-2 border-b border-[#232830] pb-2.5">
                     <div className="min-w-0">
                       <p className="text-xs font-semibold text-white">
-                        Accès propriétaire
+                        {ownerAuth.isPrimaryAdmin
+                          ? 'Administrateur principal'
+                          : 'Accès autorisé'}
                       </p>
                       <p className="truncate text-[10px] text-[#94A3B8]">
-                        {ownerAuth.ownerEmail || 'Propriétaire connecté'}
+                        {ownerAuth.ownerEmail || 'Connecté'}
                       </p>
                     </div>
-                    <span className="shrink-0 rounded border border-[#22C55E]/40 bg-[#14532D]/40 px-1.5 py-0.5 text-[9px] font-bold text-[#86EFAC]">
-                      Actif
+                    <span
+                      className={`shrink-0 rounded border px-1.5 py-0.5 text-[9px] font-bold ${
+                        ownerAuth.isPrimaryAdmin
+                          ? 'border-[#3B82F6]/40 bg-[#1D4ED8]/25 text-[#93C5FD]'
+                          : 'border-[#22C55E]/40 bg-[#14532D]/40 text-[#86EFAC]'
+                      }`}
+                    >
+                      {ownerAuth.isPrimaryAdmin ? 'Admin principal' : 'Autorisé'}
                     </span>
                   </div>
 
-                  <div className="mt-2.5">
-                    <p className="text-[10px] font-medium uppercase tracking-wide text-[#64748B]">
-                      Appareils connectés ({ownerAuth.sessions.length || ownerAuth.activeSessionsCount})
-                    </p>
-                    <div className="mt-1.5 max-h-36 space-y-1 overflow-y-auto">
-                      {ownerAuth.sessions.length === 0 ? (
-                        <p className="text-[11px] text-[#94A3B8]">
-                          Cet appareil uniquement.
-                        </p>
-                      ) : (
-                        ownerAuth.sessions.map((s) => (
-                          <div
-                            key={s.id}
-                            className="flex items-center justify-between gap-2 rounded-md border border-[#232830] bg-[#0D0F12] px-2.5 py-1.5 text-[11px]"
+                      {ownerAuth.isPrimaryAdmin ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowOwnerMenu(false);
+                          setShowUsersModal(true);
+                        }}
+                        className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#3B82F6]/40 bg-[#1D4ED8]/20 px-2.5 py-2 text-[11px] font-semibold text-[#BFDBFE] hover:bg-[#1D4ED8]/35"
+                      >
+                        <Users className="h-3.5 w-3.5" />
+                        <span>Ouvrir la gestion des utilisateurs</span>
+                      </button>
+                      <div className="mt-2 grid grid-cols-2 gap-1 rounded-lg bg-[#0D0F12] p-1 border border-[#232830]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOwnerMenuTab('members');
+                            void ownerAuth.refreshMembers();
+                          }}
+                          className={`flex items-center justify-center gap-1 rounded-md py-1.5 text-[11px] font-semibold transition-colors ${
+                            ownerMenuTab === 'members'
+                              ? 'bg-[#2563EB] text-white'
+                              : 'text-[#94A3B8] hover:text-white'
+                          }`}
+                        >
+                          <Users className="h-3 w-3" />
+                          <span>Accès e-mails ({ownerAuth.members.length + 1})</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOwnerMenuTab('devices');
+                            void ownerAuth.refreshSessions();
+                          }}
+                          className={`flex items-center justify-center gap-1 rounded-md py-1.5 text-[11px] font-semibold transition-colors ${
+                            ownerMenuTab === 'devices'
+                              ? 'bg-[#2563EB] text-white'
+                              : 'text-[#94A3B8] hover:text-white'
+                          }`}
+                        >
+                          <ShieldCheck className="h-3 w-3" />
+                          <span>
+                            Appareils ({ownerAuth.sessions.length || ownerAuth.activeSessionsCount})
+                          </span>
+                        </button>
+                      </div>
+
+                      {ownerMenuTab === 'members' ? (
+                        <div className="mt-3 space-y-3">
+                          <form
+                            onSubmit={async (e) => {
+                              e.preventDefault();
+                              if (!newMemberEmail.trim()) return;
+                              setMemberActionBusy(true);
+                              const result = await ownerAuth.grantMemberAccess(
+                                newMemberEmail,
+                                newMemberLabel,
+                                newMemberPassword
+                              );
+                              setMemberActionBusy(false);
+                              if (result.ok) {
+                                setNewMemberEmail('');
+                                setNewMemberLabel('');
+                                setNewMemberPassword('');
+                                showToast(
+                                  'Accès accordé à cette adresse e-mail',
+                                  'success'
+                                );
+                              } else {
+                                showToast(
+                                  result.error || 'Impossible d’ajouter cet e-mail',
+                                  'error'
+                                );
+                              }
+                            }}
+                            className="space-y-2 rounded-lg border border-[#232830] bg-[#0D0F12] p-2.5"
                           >
-                            <span className="truncate text-[#E2E8F0]">
-                              {s.deviceLabel}
-                            </span>
-                            {s.current ? (
-                              <span className="shrink-0 text-[9px] font-semibold text-[#4ADE80]">
-                                Cet appareil
+                            <p className="text-[10px] font-semibold uppercase tracking-wide text-[#93C5FD]">
+                              Donner accès à une adresse e-mail
+                            </p>
+                            <input
+                              type="email"
+                              required
+                              value={newMemberEmail}
+                              onChange={(e) => setNewMemberEmail(e.target.value)}
+                              placeholder="collaborateur@gmail.com"
+                              className="w-full rounded-md border border-[#2C333F] bg-[#13161B] px-2.5 py-1.5 text-xs text-white placeholder-[#475569] focus:border-[#3B82F6] focus:outline-none"
+                            />
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <input
+                                type="text"
+                                value={newMemberLabel}
+                                onChange={(e) => setNewMemberLabel(e.target.value)}
+                                placeholder="Nom (optionnel)"
+                                className="w-full rounded-md border border-[#2C333F] bg-[#13161B] px-2 py-1.5 text-[11px] text-white placeholder-[#475569] focus:border-[#3B82F6] focus:outline-none"
+                              />
+                              <input
+                                type="password"
+                                minLength={8}
+                                value={newMemberPassword}
+                                onChange={(e) => setNewMemberPassword(e.target.value)}
+                                placeholder="Mot de passe (opt.)"
+                                className="w-full rounded-md border border-[#2C333F] bg-[#13161B] px-2 py-1.5 text-[11px] text-white placeholder-[#475569] focus:border-[#3B82F6] focus:outline-none"
+                              />
+                            </div>
+                            <p className="text-[10px] leading-snug text-[#64748B]">
+                              Laissez le mot de passe vide pour laisser la
+                              personne créer le sien à sa première connexion
+                              (8 caractères min.).
+                            </p>
+                            <button
+                              type="submit"
+                              disabled={memberActionBusy}
+                              className="flex w-full items-center justify-center gap-1.5 rounded-md bg-[#2563EB] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-60"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              <span>
+                                {memberActionBusy ? 'Ajout…' : 'Autoriser cet e-mail'}
                               </span>
+                            </button>
+                          </form>
+
+                          <div className="space-y-1.5 max-h-52 overflow-y-auto pr-0.5">
+                            <div className="flex items-center justify-between gap-2 rounded-md border border-[#3B82F6]/35 bg-[#1E3A8A]/20 px-2.5 py-2 text-[11px]">
+                              <div className="min-w-0">
+                                <p className="truncate font-semibold text-white">
+                                  {ownerAuth.primaryAdminEmail || ownerAuth.ownerEmail}
+                                </p>
+                                <p className="text-[10px] text-[#93C5FD]">
+                                  Administrateur principal (protégé)
+                                </p>
+                              </div>
+                              <Lock className="h-3.5 w-3.5 shrink-0 text-[#60A5FA]" />
+                            </div>
+
+                            {ownerAuth.members.length === 0 ? (
+                              <p className="py-2 text-center text-[11px] text-[#64748B]">
+                                Aucune autre adresse e-mail autorisée.
+                              </p>
                             ) : (
-                              <span className="shrink-0 text-[9px] text-[#FBBF24]">
-                                Autre
-                              </span>
+                              ownerAuth.members.map((m) => (
+                                <div
+                                  key={m.email}
+                                  className="rounded-md border border-[#232830] bg-[#0D0F12] p-2 space-y-1.5"
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="min-w-0">
+                                      <p className="truncate text-[11px] font-semibold text-[#E2E8F0]">
+                                        {m.label ? `${m.label} · ` : ''}
+                                        {m.email}
+                                      </p>
+                                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[9px]">
+                                        {m.active ? (
+                                          <span className="rounded bg-[#14532D]/50 px-1.5 py-0.5 font-semibold text-[#86EFAC]">
+                                            Actif
+                                          </span>
+                                        ) : (
+                                          <span className="rounded bg-[#7F1D1D]/50 px-1.5 py-0.5 font-semibold text-[#FCA5A5]">
+                                            Suspendu
+                                          </span>
+                                        )}
+                                        {m.activeSessions > 0 && (
+                                          <span className="rounded bg-[#78350F]/60 px-1.5 py-0.5 font-semibold text-[#FCD34D]">
+                                            En ligne ({m.activeSessions})
+                                          </span>
+                                        )}
+                                        {!m.hasPassword && (
+                                          <span className="rounded bg-[#1E293B] px-1.5 py-0.5 text-[#94A3B8]">
+                                            Mot de passe à créer
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      disabled={memberActionBusy}
+                                      title="Retirer définitivement cet accès"
+                                      onClick={async () => {
+                                        setMemberActionBusy(true);
+                                        const r = await ownerAuth.removeMember(m.email);
+                                        setMemberActionBusy(false);
+                                        if (r.ok) {
+                                          showToast(
+                                            `Accès retiré et déconnecté : ${m.email}`,
+                                            'success'
+                                          );
+                                        } else {
+                                          showToast(r.error || 'Erreur', 'error');
+                                        }
+                                      }}
+                                      className="shrink-0 rounded p-1 text-[#94A3B8] hover:bg-[#7F1D1D]/40 hover:text-[#FCA5A5]"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={memberActionBusy}
+                                      onClick={async () => {
+                                        setMemberActionBusy(true);
+                                        const r = await ownerAuth.disconnectMember(
+                                          m.email,
+                                          false
+                                        );
+                                        setMemberActionBusy(false);
+                                        if (r.ok) {
+                                          showToast(
+                                            `Sessions déconnectées : ${m.email}`,
+                                            'success'
+                                          );
+                                        } else {
+                                          showToast(r.error || 'Erreur', 'error');
+                                        }
+                                      }}
+                                      className="flex-1 rounded border border-[#D97706]/40 bg-[#78350F]/30 px-2 py-1 text-[10px] font-semibold text-[#FCD34D] hover:bg-[#78350F]/50 disabled:opacity-50"
+                                    >
+                                      Déconnecter
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={memberActionBusy}
+                                      onClick={async () => {
+                                        setMemberActionBusy(true);
+                                        const r = await ownerAuth.setMemberActive(
+                                          m.email,
+                                          !m.active
+                                        );
+                                        setMemberActionBusy(false);
+                                        if (r.ok) {
+                                          showToast(
+                                            m.active
+                                              ? `Accès suspendu : ${m.email}`
+                                              : `Accès réactivé : ${m.email}`,
+                                            'success'
+                                          );
+                                        } else {
+                                          showToast(r.error || 'Erreur', 'error');
+                                        }
+                                      }}
+                                      className="flex-1 rounded border border-[#2C333F] bg-[#1A1E24] px-2 py-1 text-[10px] font-medium text-[#E2E8F0] hover:bg-[#232830] disabled:opacity-50"
+                                    >
+                                      {m.active ? 'Suspendre' : 'Réactiver'}
+                                    </button>
+                                  </div>
+                                </div>
+                              ))
                             )}
                           </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
+                        </div>
+                      ) : (
+                        <div className="mt-3">
+                          <div className="max-h-44 space-y-1.5 overflow-y-auto">
+                            {ownerAuth.sessions.length === 0 ? (
+                              <p className="text-[11px] text-[#94A3B8]">
+                                Cet appareil uniquement.
+                              </p>
+                            ) : (
+                              ownerAuth.sessions.map((s) => (
+                                <div
+                                  key={s.id}
+                                  className="flex items-center justify-between gap-2 rounded-md border border-[#232830] bg-[#0D0F12] px-2.5 py-1.5 text-[11px]"
+                                >
+                                  <div className="min-w-0">
+                                    <p className="truncate text-[#E2E8F0] font-medium">
+                                      {s.deviceLabel}
+                                    </p>
+                                    <p className="truncate text-[10px] text-[#94A3B8]">
+                                      {s.email} ·{' '}
+                                      <span
+                                        className={
+                                          s.role === 'owner'
+                                            ? 'text-[#60A5FA]'
+                                            : 'text-[#86EFAC]'
+                                        }
+                                      >
+                                        {s.role === 'owner' ? 'Admin' : 'Autorisé'}
+                                      </span>
+                                    </p>
+                                  </div>
+                                  {s.current ? (
+                                    <span className="shrink-0 text-[9px] font-semibold text-[#4ADE80]">
+                                      Cet appareil
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        const ok =
+                                          await ownerAuth.revokeSessionById(s.id);
+                                        if (ok) {
+                                          showToast(
+                                            `Appareil déconnecté : ${s.deviceLabel}`,
+                                            'success'
+                                          );
+                                        }
+                                      }}
+                                      className="shrink-0 rounded border border-[#7F1D1D]/60 bg-[#450A0A]/50 px-1.5 py-0.5 text-[9px] font-semibold text-[#FCA5A5] hover:bg-[#7F1D1D]/60"
+                                    >
+                                      Déconnecter
+                                    </button>
+                                  )}
+                                </div>
+                              ))
+                            )}
+                          </div>
 
-                  <div className="mt-3 space-y-1.5 border-t border-[#232830] pt-2.5">
-                    <button
-                      type="button"
-                      disabled={revokingOthers}
-                      onClick={async () => {
-                        setRevokingOthers(true);
-                        const ok = await ownerAuth.revokeAllOtherDevices();
-                        setRevokingOthers(false);
-                        if (ok) {
-                          void ownerAuth.refreshSessions();
-                          showToast(
-                            'Tous les autres téléphones et PC ont été déconnectés',
-                            'success'
-                          );
-                        } else {
-                          showToast('Impossible de révoquer les autres sessions', 'error');
-                        }
-                      }}
-                      className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#D97706] px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-[#B45309] disabled:opacity-60"
-                    >
-                      <ShieldCheck className="h-3.5 w-3.5" />
-                      <span>
-                        {revokingOthers
-                          ? 'Déconnexion…'
-                          : 'Déconnecter tous les autres'}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowOwnerMenu(false);
-                        void ownerAuth.lockNow(false);
-                      }}
-                      className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#2C333F] bg-[#1A1E24] px-2.5 py-1.5 text-[11px] font-medium text-[#E2E8F0] hover:bg-[#232830]"
-                    >
-                      <Lock className="h-3 w-3" />
-                      <span>Verrouiller cet appareil</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowOwnerMenu(false);
-                        void ownerAuth.lockNow(true);
-                      }}
-                      className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#7F1D1D]/60 bg-[#450A0A]/40 px-2.5 py-1.5 text-[11px] font-medium text-[#FCA5A5] hover:bg-[#7F1D1D]/50"
-                    >
-                      <Lock className="h-3 w-3" />
-                      <span>Tout déconnecter et verrouiller</span>
-                    </button>
-                  </div>
+                          <div className="mt-3 space-y-1.5 border-t border-[#232830] pt-2.5">
+                            <button
+                              type="button"
+                              disabled={revokingOthers}
+                              onClick={async () => {
+                                setRevokingOthers(true);
+                                const ok =
+                                  await ownerAuth.revokeAllOtherDevices();
+                                setRevokingOthers(false);
+                                if (ok) {
+                                  void ownerAuth.refreshSessions();
+                                  void ownerAuth.refreshMembers();
+                                  showToast(
+                                    'Tous les autres téléphones et PC ont été déconnectés',
+                                    'success'
+                                  );
+                                } else {
+                                  showToast(
+                                    'Impossible de révoquer les autres sessions',
+                                    'error'
+                                  );
+                                }
+                              }}
+                              className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#D97706] px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-[#B45309] disabled:opacity-60"
+                            >
+                              <ShieldCheck className="h-3.5 w-3.5" />
+                              <span>
+                                {revokingOthers
+                                  ? 'Déconnexion…'
+                                  : 'Déconnecter tous les autres'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setShowOwnerMenu(false);
+                                void ownerAuth.lockNow(true);
+                              }}
+                              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#7F1D1D]/60 bg-[#450A0A]/40 px-2.5 py-1.5 text-[11px] font-medium text-[#FCA5A5] hover:bg-[#7F1D1D]/50"
+                            >
+                              <Lock className="h-3 w-3" />
+                              <span>Tout déconnecter et verrouiller</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowOwnerMenu(false);
+                          void ownerAuth.lockNow(false);
+                        }}
+                        className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#2C333F] bg-[#1A1E24] px-2.5 py-1.5 text-[11px] font-medium text-[#E2E8F0] hover:bg-[#232830]"
+                      >
+                        <Lock className="h-3 w-3" />
+                        <span>Verrouiller cet appareil</span>
+                      </button>
+                    </>
+                  ) : (
+                    <div className="mt-3 space-y-2.5">
+                      <p className="text-[11px] leading-relaxed text-[#94A3B8]">
+                        Votre compte est autorisé par l’administrateur principal.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowOwnerMenu(false);
+                          void ownerAuth.lockNow(false);
+                        }}
+                        className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#7F1D1D]/60 bg-[#450A0A]/40 px-2.5 py-2 text-[11px] font-semibold text-[#FCA5A5] hover:bg-[#7F1D1D]/50"
+                      >
+                        <Lock className="h-3.5 w-3.5" />
+                        <span>Se déconnecter</span>
+                      </button>
+                    </div>
+                  )}
+
                   <p className="mt-2 text-[10px] leading-snug text-[#64748B]">
                     La Radio, la TV et la Caméra restent accessibles aux autres
                     téléphones sans accès à la régie.
@@ -11525,6 +11922,16 @@ export default function App() {
 
       {showFeedback && (
         <FeedbackModal onClose={() => setShowFeedback(false)} />
+      )}
+
+      {showUsersModal && (
+        <UserManagementModal
+          radioRoomId={effectiveRadioRoomId}
+          tvRoomId={duplexRoomId}
+          camRoomId={duplexRoomId}
+          onNotify={showToast}
+          onClose={() => setShowUsersModal(false)}
+        />
       )}
 
       {showLicense && (

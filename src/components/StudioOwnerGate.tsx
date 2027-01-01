@@ -16,21 +16,60 @@ import {
   Tv,
 } from 'lucide-react';
 
+export type StudioAuthRole = 'owner' | 'member';
+
 export interface OwnerSessionInfo {
   id: string;
+  email: string;
+  role: StudioAuthRole;
   deviceLabel: string;
   createdAt: number;
   lastSeenAt: number;
   current: boolean;
 }
 
+export interface AuthorizedMemberInfo {
+  email: string;
+  label: string;
+  active: boolean;
+  hasPassword: boolean;
+  activeSessions: number;
+  addedAt: number;
+}
+
+interface ActionResult {
+  ok: boolean;
+  error?: string;
+}
+
 interface StudioOwnerAuthContextValue {
   token: string | null;
   ownerEmail: string | null;
+  userRole: StudioAuthRole;
+  isPrimaryAdmin: boolean;
+  primaryAdminEmail: string | null;
   sessionVersion: number;
   activeSessionsCount: number;
   sessions: OwnerSessionInfo[];
+  members: AuthorizedMemberInfo[];
   refreshSessions: () => Promise<void>;
+  refreshMembers: () => Promise<void>;
+  grantMemberAccess: (
+    email: string,
+    label: string,
+    passcode: string
+  ) => Promise<ActionResult>;
+  setMemberActive: (email: string, active: boolean) => Promise<ActionResult>;
+  disconnectMember: (
+    email: string,
+    suspend?: boolean
+  ) => Promise<ActionResult>;
+  resetMemberPassword: (
+    email: string,
+    passcode: string
+  ) => Promise<ActionResult>;
+  removeMember: (email: string) => Promise<ActionResult>;
+  revokeSessionById: (sid: string) => Promise<boolean>;
   revokeAllOtherDevices: () => Promise<boolean>;
   lockNow: (revokeEveryone?: boolean) => Promise<void>;
 }
@@ -38,10 +77,21 @@ interface StudioOwnerAuthContextValue {
 const StudioOwnerAuthContext = createContext<StudioOwnerAuthContextValue>({
   token: null,
   ownerEmail: null,
+  userRole: 'member',
+  isPrimaryAdmin: false,
+  primaryAdminEmail: null,
   sessionVersion: 1,
   activeSessionsCount: 0,
   sessions: [],
+  members: [],
   refreshSessions: async () => {},
+  refreshMembers: async () => {},
+  grantMemberAccess: async () => ({ ok: false }),
+  setMemberActive: async () => ({ ok: false }),
+  disconnectMember: async () => ({ ok: false }),
+  resetMemberPassword: async () => ({ ok: false }),
+  removeMember: async () => ({ ok: false }),
+  revokeSessionById: async () => false,
   revokeAllOtherDevices: async () => false,
   lockNow: async () => {},
 });
@@ -74,13 +124,17 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
 }) => {
   const [statusLoading, setStatusLoading] = useState(true);
   const [requiresSetup, setRequiresSetup] = useState(false);
+  const [memberSetupMode, setMemberSetupMode] = useState(false);
   const [sessionVersion, setSessionVersion] = useState(1);
 
   // Security: session token lives ONLY in React memory (never localStorage/sessionStorage).
   const [token, setToken] = useState<string | null>(null);
   const [ownerEmail, setOwnerEmail] = useState<string | null>(null);
+  const [userRole, setUserRole] = useState<StudioAuthRole>('member');
+  const [primaryAdminEmail, setPrimaryAdminEmail] = useState<string | null>(null);
   const [activeSessionsCount, setActiveSessionsCount] = useState(0);
   const [sessions, setSessions] = useState<OwnerSessionInfo[]>([]);
+  const [members, setMembers] = useState<AuthorizedMemberInfo[]>([]);
 
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
@@ -91,7 +145,11 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
 
   const tokenRef = useRef<string | null>(null);
   tokenRef.current = token;
+  const roleRef = useRef<StudioAuthRole>('member');
+  roleRef.current = userRole;
   const wsRef = useRef<WebSocket | null>(null);
+
+  const isPrimaryAdmin = userRole === 'owner';
 
   const loadStatus = useCallback(async () => {
     setStatusLoading(true);
@@ -128,8 +186,12 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
     }
     setToken(null);
     setOwnerEmail(null);
+    setUserRole('member');
+    setPrimaryAdminEmail(null);
     setActiveSessionsCount(0);
     setSessions([]);
+    setMembers([]);
+    setMemberSetupMode(false);
     setPasswordInput('');
     setConfirmPasswordInput('');
     if (reason) {
@@ -139,14 +201,16 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
 
   const refreshSessions = useCallback(async () => {
     const current = tokenRef.current;
-    if (!current) return;
+    if (!current || roleRef.current !== 'owner') return;
     try {
       const res = await fetch('/api/studio-auth/sessions', {
         cache: 'no-store',
         headers: { Authorization: `Bearer ${current}` },
       });
       if (res.status === 401) {
-        clearAuthLocal('Votre session a été déconnectée par le propriétaire.');
+        clearAuthLocal(
+          'Votre session a été déconnectée par l’administrateur principal.'
+        );
         return;
       }
       if (!res.ok) return;
@@ -162,6 +226,37 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
       }
       if (typeof data.sessionVersion === 'number') {
         setSessionVersion(data.sessionVersion);
+      }
+    } catch {
+      // transient offline error
+    }
+  }, [clearAuthLocal]);
+
+  const refreshMembers = useCallback(async () => {
+    const current = tokenRef.current;
+    if (!current || roleRef.current !== 'owner') return;
+    try {
+      const res = await fetch('/api/studio-auth/members', {
+        cache: 'no-store',
+        headers: { Authorization: `Bearer ${current}` },
+      });
+      if (res.status === 401) {
+        clearAuthLocal(
+          'Votre session a été déconnectée par l’administrateur principal.'
+        );
+        return;
+      }
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        ok?: boolean;
+        primaryAdminEmail?: string;
+        members?: AuthorizedMemberInfo[];
+      };
+      if (typeof data.primaryAdminEmail === 'string') {
+        setPrimaryAdminEmail(data.primaryAdminEmail);
+      }
+      if (Array.isArray(data.members)) {
+        setMembers(data.members);
       }
     } catch {
       // transient offline error
@@ -187,12 +282,14 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
         const msg = JSON.parse(String(event.data || '{}')) as {
           type?: string;
           reason?: string;
+          role?: StudioAuthRole;
           activeSessionsCount?: number;
           sessionVersion?: number;
         };
         if (msg.type === 'auth:revoked') {
           clearAuthLocal(
-            msg.reason || 'Votre session a été déconnectée par le propriétaire.'
+            msg.reason ||
+              'Votre session a été déconnectée par l’administrateur principal.'
           );
         } else if (msg.type === 'auth:ok') {
           if (typeof msg.activeSessionsCount === 'number') {
@@ -215,11 +312,14 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
           headers: { Authorization: `Bearer ${tokenRef.current}` },
         });
         if (res.status === 401) {
-          clearAuthLocal('Votre session a été déconnectée par le propriétaire.');
+          clearAuthLocal(
+            'Votre session a été déconnectée par l’administrateur principal.'
+          );
           return;
         }
         if (res.ok) {
           const data = (await res.json()) as {
+            role?: StudioAuthRole;
             activeSessionsCount?: number;
             sessionVersion?: number;
           };
@@ -264,6 +364,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
     setErrorMsg(null);
     setNoticeMsg(null);
 
+    const isCreatingPassword = requiresSetup || memberSetupMode;
     const cleanEmail = emailInput.trim().toLowerCase();
     const cleanPass = passwordInput.trim();
 
@@ -272,7 +373,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
       return;
     }
 
-    if (requiresSetup) {
+    if (isCreatingPassword) {
       if (cleanPass.length < 8) {
         setErrorMsg('Le mot de passe doit contenir au moins 8 caractères.');
         return;
@@ -287,7 +388,9 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
     try {
       const endpoint = requiresSetup
         ? '/api/studio-auth/claim'
-        : '/api/studio-auth/login';
+        : memberSetupMode
+          ? '/api/studio-auth/member-setup'
+          : '/api/studio-auth/login';
       const res = await fetch(endpoint, {
         method: 'POST',
         cache: 'no-store',
@@ -301,24 +404,43 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
       const data = (await res.json()) as {
         ok?: boolean;
         token?: string;
+        userEmail?: string;
         ownerEmail?: string;
+        role?: StudioAuthRole;
+        needsMemberSetup?: boolean;
         sessionVersion?: number;
         activeSessionsCount?: number;
         error?: string;
       };
       if (!res.ok || !data.ok || !data.token) {
+        if (data.needsMemberSetup) {
+          setMemberSetupMode(true);
+          setPasswordInput('');
+          setConfirmPasswordInput('');
+          setNoticeMsg(
+            data.error ||
+              'Première connexion : créez votre mot de passe (8 caractères min.).'
+          );
+          return;
+        }
         setErrorMsg(
           data.error ||
             'Accès refusé. Cet appareil n’est pas autorisé à gérer le studio.'
         );
-        if (res.status === 409) {
+        if (res.status === 409 && !data.needsMemberSetup) {
           void loadStatus();
         }
         return;
       }
+      const nextRole: StudioAuthRole = data.role === 'owner' ? 'owner' : 'member';
       setRequiresSetup(false);
+      setMemberSetupMode(false);
       setToken(data.token);
-      setOwnerEmail(data.ownerEmail || cleanEmail);
+      setUserRole(nextRole);
+      setOwnerEmail(data.userEmail || data.ownerEmail || cleanEmail);
+      if (nextRole === 'owner') {
+        setPrimaryAdminEmail(data.userEmail || data.ownerEmail || cleanEmail);
+      }
       setSessionVersion(data.sessionVersion || 1);
       setActiveSessionsCount(data.activeSessionsCount || 1);
       setPasswordInput('');
@@ -330,9 +452,227 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
     }
   };
 
+  const grantMemberAccess = useCallback(
+    async (
+      email: string,
+      label: string,
+      passcode: string
+    ): Promise<ActionResult> => {
+      const current = tokenRef.current;
+      if (!current || roleRef.current !== 'owner') {
+        return { ok: false, error: 'Action réservée à l’administrateur principal.' };
+      }
+      try {
+        const res = await fetch('/api/studio-auth/members', {
+          method: 'POST',
+          cache: 'no-store',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${current}`,
+          },
+          body: JSON.stringify({
+            email: email.trim().toLowerCase(),
+            label: label.trim(),
+            passcode: passcode.trim(),
+          }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          members?: AuthorizedMemberInfo[];
+          error?: string;
+        };
+        if (res.ok && data.ok) {
+          if (Array.isArray(data.members)) setMembers(data.members);
+          return { ok: true };
+        }
+        return { ok: false, error: data.error || 'Ajout impossible.' };
+      } catch {
+        return { ok: false, error: 'Erreur réseau.' };
+      }
+    },
+    []
+  );
+
+  const setMemberActive = useCallback(
+    async (email: string, active: boolean): Promise<ActionResult> => {
+      const current = tokenRef.current;
+      if (!current || roleRef.current !== 'owner') {
+        return { ok: false, error: 'Action réservée à l’administrateur principal.' };
+      }
+      try {
+        const res = await fetch('/api/studio-auth/members', {
+          method: 'PATCH',
+          cache: 'no-store',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${current}`,
+          },
+          body: JSON.stringify({ email, active }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          members?: AuthorizedMemberInfo[];
+          activeSessionsCount?: number;
+          error?: string;
+        };
+        if (res.ok && data.ok) {
+          if (Array.isArray(data.members)) setMembers(data.members);
+          if (typeof data.activeSessionsCount === 'number') {
+            setActiveSessionsCount(data.activeSessionsCount);
+          }
+          void refreshSessions();
+          return { ok: true };
+        }
+        return { ok: false, error: data.error || 'Modification impossible.' };
+      } catch {
+        return { ok: false, error: 'Erreur réseau.' };
+      }
+    },
+    [refreshSessions]
+  );
+
+  const resetMemberPassword = useCallback(
+    async (email: string, passcode: string): Promise<ActionResult> => {
+      const current = tokenRef.current;
+      if (!current || roleRef.current !== 'owner') {
+        return { ok: false, error: 'Action réservée à l’administrateur principal.' };
+      }
+      try {
+        const res = await fetch('/api/studio-auth/members', {
+          method: 'PATCH',
+          cache: 'no-store',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${current}`,
+          },
+          body: JSON.stringify({ email, passcode: passcode.trim() }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          members?: AuthorizedMemberInfo[];
+          activeSessionsCount?: number;
+          error?: string;
+        };
+        if (res.ok && data.ok) {
+          if (Array.isArray(data.members)) setMembers(data.members);
+          if (typeof data.activeSessionsCount === 'number') {
+            setActiveSessionsCount(data.activeSessionsCount);
+          }
+          void refreshSessions();
+          return { ok: true };
+        }
+        return { ok: false, error: data.error || 'Réinitialisation impossible.' };
+      } catch {
+        return { ok: false, error: 'Erreur réseau.' };
+      }
+    },
+    [refreshSessions]
+  );
+
+  const disconnectMember = useCallback(
+    async (email: string, suspend = false): Promise<ActionResult> => {
+      const current = tokenRef.current;
+      if (!current || roleRef.current !== 'owner') {
+        return { ok: false, error: 'Action réservée à l’administrateur principal.' };
+      }
+      try {
+        const res = await fetch('/api/studio-auth/members/disconnect', {
+          method: 'POST',
+          cache: 'no-store',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${current}`,
+          },
+          body: JSON.stringify({ email, suspend }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          members?: AuthorizedMemberInfo[];
+          activeSessionsCount?: number;
+          error?: string;
+        };
+        if (res.ok && data.ok) {
+          if (Array.isArray(data.members)) setMembers(data.members);
+          if (typeof data.activeSessionsCount === 'number') {
+            setActiveSessionsCount(data.activeSessionsCount);
+          }
+          void refreshSessions();
+          return { ok: true };
+        }
+        return { ok: false, error: data.error || 'Déconnexion impossible.' };
+      } catch {
+        return { ok: false, error: 'Erreur réseau.' };
+      }
+    },
+    [refreshSessions]
+  );
+
+  const removeMember = useCallback(
+    async (email: string): Promise<ActionResult> => {
+      const current = tokenRef.current;
+      if (!current || roleRef.current !== 'owner') {
+        return { ok: false, error: 'Action réservée à l’administrateur principal.' };
+      }
+      try {
+        const res = await fetch('/api/studio-auth/members', {
+          method: 'DELETE',
+          cache: 'no-store',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${current}`,
+          },
+          body: JSON.stringify({ email }),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          members?: AuthorizedMemberInfo[];
+          activeSessionsCount?: number;
+          error?: string;
+        };
+        if (res.ok && data.ok) {
+          if (Array.isArray(data.members)) setMembers(data.members);
+          if (typeof data.activeSessionsCount === 'number') {
+            setActiveSessionsCount(data.activeSessionsCount);
+          }
+          void refreshSessions();
+          return { ok: true };
+        }
+        return { ok: false, error: data.error || 'Suppression impossible.' };
+      } catch {
+        return { ok: false, error: 'Erreur réseau.' };
+      }
+    },
+    [refreshSessions]
+  );
+
+  const revokeSessionById = useCallback(
+    async (sid: string): Promise<boolean> => {
+      const current = tokenRef.current;
+      if (!current || roleRef.current !== 'owner') return false;
+      try {
+        const res = await fetch(
+          `/api/studio-auth/sessions/${encodeURIComponent(sid)}/revoke`,
+          {
+            method: 'POST',
+            cache: 'no-store',
+            headers: { Authorization: `Bearer ${current}` },
+          }
+        );
+        if (res.ok) {
+          await Promise.all([refreshSessions(), refreshMembers()]);
+          return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    },
+    [refreshSessions, refreshMembers]
+  );
+
   const revokeAllOtherDevices = useCallback(async (): Promise<boolean> => {
     const current = tokenRef.current;
-    if (!current) return false;
+    if (!current || roleRef.current !== 'owner') return false;
     try {
       const res = await fetch('/api/studio-auth/revoke-all', {
         method: 'POST',
@@ -375,7 +715,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
       const current = tokenRef.current;
       if (current) {
         try {
-          if (revokeEveryone) {
+          if (revokeEveryone && roleRef.current === 'owner') {
             await fetch('/api/studio-auth/revoke-all', {
               method: 'POST',
               cache: 'no-store',
@@ -399,7 +739,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
       clearAuthLocal(
         revokeEveryone
           ? 'Tous les appareils ont été déconnectés.'
-          : 'Régie verrouillée.'
+          : 'Session déconnectée.'
       );
       void loadStatus();
     },
@@ -407,10 +747,11 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
   );
 
   useEffect(() => {
-    if (token) {
+    if (token && userRole === 'owner') {
       void refreshSessions();
+      void refreshMembers();
     }
-  }, [token, refreshSessions]);
+  }, [token, userRole, refreshSessions, refreshMembers]);
 
   if (token) {
     return (
@@ -418,10 +759,21 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
         value={{
           token,
           ownerEmail,
+          userRole,
+          isPrimaryAdmin,
+          primaryAdminEmail,
           sessionVersion,
           activeSessionsCount,
           sessions,
+          members,
           refreshSessions,
+          refreshMembers,
+          grantMemberAccess,
+          setMemberActive,
+          disconnectMember,
+          resetMemberPassword,
+          removeMember,
+          revokeSessionById,
           revokeAllOtherDevices,
           lockNow,
         }}
@@ -430,6 +782,8 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
       </StudioOwnerAuthContext.Provider>
     );
   }
+
+  const isCreatingPassword = requiresSetup || memberSetupMode;
 
   return (
     <div className="flex min-h-dvh w-full items-center justify-center bg-[#0B0D11] px-4 py-8 text-[#F1F5F9]">
@@ -443,7 +797,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
               JT STUDIO 2026
             </h1>
             <p className="text-xs text-[#94A3B8]">
-              Accès privé propriétaire — Licence requise
+              Accès privé sécurisé — Licence requise
             </p>
           </div>
         </div>
@@ -454,9 +808,8 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
             <span>Gestion de la régie verrouillée</span>
           </div>
           <p className="mt-1 text-[#FEF3C7]/90">
-            Tous les autres téléphones et PC sont déconnectés. Seul le compte
-            propriétaire peut ouvrir et gérer ce logiciel pendant la phase de
-            conception et d’essais (revente avec licence).
+            Seuls l’administrateur principal et les adresses e-mail autorisées
+            peuvent ouvrir la régie.
           </p>
         </div>
 
@@ -482,10 +835,18 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
               {requiresSetup ? (
                 <span className="flex items-center gap-1.5 text-[#60A5FA]">
                   <KeyRound className="h-3.5 w-3.5" />
-                  Première activation : définissez votre mot de passe privé
+                  Première activation : définissez le mot de passe de
+                  l’administrateur principal
+                </span>
+              ) : memberSetupMode ? (
+                <span className="flex items-center gap-1.5 text-[#60A5FA]">
+                  <KeyRound className="h-3.5 w-3.5" />
+                  Activation de votre accès autorisé
                 </span>
               ) : (
-                <span>Connectez-vous avec votre e-mail propriétaire</span>
+                <span>
+                  Connectez-vous avec votre adresse e-mail autorisée
+                </span>
               )}
             </div>
 
@@ -494,17 +855,20 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
                 htmlFor="owner-email"
                 className="block text-[11px] font-medium text-[#94A3B8] mb-1"
               >
-                Adresse e-mail propriétaire
+                {requiresSetup
+                  ? 'Adresse e-mail administrateur principal'
+                  : 'Adresse e-mail autorisée'}
               </label>
               <input
                 id="owner-email"
                 type="email"
                 autoComplete="email"
                 required
+                readOnly={memberSetupMode}
                 value={emailInput}
                 onChange={(e) => setEmailInput(e.target.value)}
                 placeholder="votre@email.com"
-                className="w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 py-2.5 text-sm text-white placeholder-[#475569] focus:border-[#3B82F6] focus:outline-none"
+                className="w-full rounded-lg border border-[#2C333F] bg-[#0D0F12] px-3 py-2.5 text-sm text-white placeholder-[#475569] focus:border-[#3B82F6] focus:outline-none read-only:opacity-80"
               />
             </div>
 
@@ -513,16 +877,18 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
                 htmlFor="owner-password"
                 className="block text-[11px] font-medium text-[#94A3B8] mb-1"
               >
-                {requiresSetup
+                {isCreatingPassword
                   ? 'Créer un mot de passe privé (8 caractères min.)'
-                  : 'Mot de passe propriétaire'}
+                  : 'Mot de passe'}
               </label>
               <input
                 id="owner-password"
                 type="password"
-                autoComplete={requiresSetup ? 'new-password' : 'current-password'}
+                autoComplete={
+                  isCreatingPassword ? 'new-password' : 'current-password'
+                }
                 required
-                minLength={requiresSetup ? 8 : 1}
+                minLength={isCreatingPassword ? 8 : 1}
                 value={passwordInput}
                 onChange={(e) => setPasswordInput(e.target.value)}
                 placeholder="••••••••"
@@ -530,7 +896,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
               />
             </div>
 
-            {requiresSetup && (
+            {isCreatingPassword && (
               <div>
                 <label
                   htmlFor="owner-password-confirm"
@@ -552,31 +918,48 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
               </div>
             )}
 
-            <button
-              type="submit"
-              disabled={submitting}
-              className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#1D4ED8] disabled:opacity-60"
-            >
-              {requiresSetup ? (
-                <>
-                  <KeyRound className="h-4 w-4" />
-                  <span>
-                    {submitting
-                      ? 'Activation…'
-                      : 'Activer et ouvrir mon studio'}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <LogOut className="h-4 w-4 rotate-180" />
-                  <span>
-                    {submitting
-                      ? 'Vérification…'
-                      : 'Déverrouiller ma régie'}
-                  </span>
-                </>
+            <div className="space-y-2">
+              <button
+                type="submit"
+                disabled={submitting}
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#1D4ED8] disabled:opacity-60"
+              >
+                {isCreatingPassword ? (
+                  <>
+                    <KeyRound className="h-4 w-4" />
+                    <span>
+                      {submitting
+                        ? 'Activation…'
+                        : 'Activer et ouvrir la régie'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <LogOut className="h-4 w-4 rotate-180" />
+                    <span>
+                      {submitting
+                        ? 'Vérification…'
+                        : 'Déverrouiller la régie'}
+                    </span>
+                  </>
+                )}
+              </button>
+              {memberSetupMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMemberSetupMode(false);
+                    setErrorMsg(null);
+                    setNoticeMsg(null);
+                    setPasswordInput('');
+                    setConfirmPasswordInput('');
+                  }}
+                  className="w-full text-center text-[11px] text-[#94A3B8] hover:text-white"
+                >
+                  Utiliser une autre adresse e-mail
+                </button>
               )}
-            </button>
+            </div>
           </form>
         )}
 

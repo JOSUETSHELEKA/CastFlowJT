@@ -14,6 +14,8 @@ export interface ParsedStreamLink {
   originalUrl: string;
   embedUrl?: string;
   mediaUrl?: string;
+  videoId?: string;
+  playlistId?: string;
   providerLabel: string;
   /** True if pixels can be composited directly into the HTML5 canvas output */
   canvasDirect: boolean;
@@ -22,6 +24,48 @@ export interface ParsedStreamLink {
 function getTwitchParentHost(): string {
   if (typeof window === 'undefined') return 'localhost';
   return window.location.hostname || 'localhost';
+}
+
+function getEmbedOrigin(): string {
+  if (typeof window === 'undefined') return '';
+  return window.location.origin && window.location.origin !== 'null'
+    ? window.location.origin
+    : '';
+}
+
+function parseStartSeconds(raw: string | null): number | null {
+  if (!raw) return null;
+  if (/^\d+$/.test(raw)) return Number.parseInt(raw, 10);
+  const match = raw.match(/(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/i);
+  if (!match) return null;
+  const h = Number.parseInt(match[1] || '0', 10);
+  const m = Number.parseInt(match[2] || '0', 10);
+  const s = Number.parseInt(match[3] || '0', 10);
+  const total = h * 3600 + m * 60 + s;
+  return total > 0 ? total : null;
+}
+
+function buildYouTubeEmbedUrl(
+  videoId: string | null,
+  playlistId: string | null,
+  startSec: number | null,
+  muted = false
+): string {
+  const params = new URLSearchParams();
+  params.set('autoplay', '1');
+  params.set('playsinline', '1');
+  params.set('rel', '0');
+  params.set('enablejsapi', '1');
+  if (muted) params.set('mute', '1');
+  const origin = getEmbedOrigin();
+  if (origin) params.set('origin', origin);
+  if (startSec && startSec > 0) params.set('start', String(startSec));
+  if (playlistId) params.set('list', playlistId);
+
+  if (videoId) {
+    return `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?${params.toString()}`;
+  }
+  return `https://www.youtube.com/embed/videoseries?${params.toString()}`;
 }
 
 export function parseStreamLink(rawInput: string): ParsedStreamLink | null {
@@ -65,26 +109,59 @@ export function parseStreamLink(rawInput: string): ParsedStreamLink | null {
     };
   }
 
-  // YouTube (watch, live, shorts, youtu.be, embed)
-  if (host === 'youtube.com' || host === 'm.youtube.com') {
+  // YouTube (watch, music.youtube.com, live, shorts, youtu.be, embed, v, playlist)
+  if (
+    host === 'youtube.com' ||
+    host === 'm.youtube.com' ||
+    host === 'music.youtube.com' ||
+    host === 'youtube-nocookie.com'
+  ) {
     const v = parsed.searchParams.get('v');
-    const liveMatch = pathname.match(/^\/(live|shorts|embed)\/([A-Za-z0-9_-]{6,20})/);
+    const listParam = parsed.searchParams.get('list');
+    const playlistId =
+      listParam && /^[A-Za-z0-9_-]{8,64}$/.test(listParam) ? listParam : null;
+    const startSec = parseStartSeconds(
+      parsed.searchParams.get('t') || parsed.searchParams.get('start')
+    );
+    const pathMatch = pathname.match(
+      /^\/(live|shorts|embed|v)\/([A-Za-z0-9_-]{6,20})/
+    );
     const channelLiveMatch = pathname.match(/^\/@([A-Za-z0-9._-]+)\/live/);
-    const videoId = v || liveMatch?.[2];
-    if (videoId && /^[A-Za-z0-9_-]{6,20}$/.test(videoId)) {
+    const videoId =
+      v && /^[A-Za-z0-9_-]{6,20}$/.test(v)
+        ? v
+        : pathMatch?.[2] && /^[A-Za-z0-9_-]{6,20}$/.test(pathMatch[2])
+          ? pathMatch[2]
+          : null;
+
+    if (videoId) {
       return {
         kind: 'youtube',
         originalUrl: parsed.toString(),
-        embedUrl: `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&rel=0&modestbranding=1`,
-        providerLabel: 'YouTube',
+        embedUrl: buildYouTubeEmbedUrl(videoId, playlistId, startSec),
+        videoId,
+        playlistId: playlistId || undefined,
+        providerLabel: host === 'music.youtube.com' ? 'YouTube Music' : 'YouTube',
+        canvasDirect: false,
+      };
+    }
+    if (playlistId) {
+      return {
+        kind: 'youtube',
+        originalUrl: parsed.toString(),
+        embedUrl: buildYouTubeEmbedUrl(null, playlistId, startSec),
+        playlistId,
+        providerLabel: 'Playlist YouTube',
         canvasDirect: false,
       };
     }
     if (channelLiveMatch) {
+      const origin = getEmbedOrigin();
+      const originPart = origin ? `&origin=${encodeURIComponent(origin)}` : '';
       return {
         kind: 'youtube',
         originalUrl: parsed.toString(),
-        embedUrl: `https://www.youtube.com/embed/live_stream?channel=${encodeURIComponent(channelLiveMatch[1])}&autoplay=1`,
+        embedUrl: `https://www.youtube.com/embed/live_stream?channel=${encodeURIComponent(channelLiveMatch[1])}&autoplay=1&playsinline=1&enablejsapi=1${originPart}`,
         providerLabel: 'YouTube Live',
         canvasDirect: false,
       };
@@ -92,11 +169,19 @@ export function parseStreamLink(rawInput: string): ParsedStreamLink | null {
   }
   if (host === 'youtu.be') {
     const id = pathname.replace(/^\//, '').split('/')[0];
+    const listParam = parsed.searchParams.get('list');
+    const playlistId =
+      listParam && /^[A-Za-z0-9_-]{8,64}$/.test(listParam) ? listParam : null;
+    const startSec = parseStartSeconds(
+      parsed.searchParams.get('t') || parsed.searchParams.get('start')
+    );
     if (id && /^[A-Za-z0-9_-]{6,20}$/.test(id)) {
       return {
         kind: 'youtube',
         originalUrl: parsed.toString(),
-        embedUrl: `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0&modestbranding=1`,
+        embedUrl: buildYouTubeEmbedUrl(id, playlistId, startSec),
+        videoId: id,
+        playlistId: playlistId || undefined,
         providerLabel: 'YouTube',
         canvasDirect: false,
       };

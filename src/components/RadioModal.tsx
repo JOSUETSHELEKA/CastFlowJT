@@ -837,7 +837,7 @@ export const RadioModal: React.FC<RadioModalProps> = ({
                     type="url"
                     value={linkUrl}
                     onChange={(e) => setLinkUrl(e.target.value)}
-                    placeholder="https://.../cantique.mp3"
+                    placeholder="https://.../cantique.mp3 ou lien YouTube"
                     className="w-full rounded border border-[#2C333F] bg-[#161B23] px-2.5 py-1.5 text-[11px] text-white outline-none focus:border-pink-400"
                   />
                   <div className="flex gap-1.5">

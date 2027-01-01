@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
-import { ExternalLink } from 'lucide-react';
+import { ExternalLink, Play } from 'lucide-react';
 import { parseStreamLink } from '../utils/streamLinks';
 
 interface ChannelPlayerProps {
@@ -17,12 +17,16 @@ export const ChannelPlayer: React.FC<ChannelPlayerProps> = ({
   className = 'h-full w-full',
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [needsInteractionHint, setNeedsInteractionHint] = useState(false);
 
   const parsed = parseStreamLink(url);
 
+  // Sync mute state cleanly for direct <video> streams
   useEffect(() => {
     setError(null);
+    setNeedsInteractionHint(false);
     if (!parsed || !parsed.mediaUrl) return;
     const video = videoRef.current;
     if (!video) return;
@@ -75,7 +79,48 @@ export const ChannelPlayer: React.FC<ChannelPlayerProps> = ({
     if (videoRef.current) {
       videoRef.current.muted = muted;
     }
-  }, [muted]);
+    // Live mute / unMute via YouTube IFrame API postMessage
+    if (parsed?.kind === 'youtube' && iframeRef.current?.contentWindow) {
+      try {
+        iframeRef.current.contentWindow.postMessage(
+          JSON.stringify({
+            event: 'command',
+            func: muted ? 'mute' : 'unMute',
+            args: '',
+          }),
+          'https://www.youtube.com'
+        );
+      } catch {
+        // ignore cross-origin race before player init
+      }
+    }
+  }, [muted, parsed?.kind]);
+
+  const handleForcePlayYouTube = () => {
+    setNeedsInteractionHint(false);
+    if (iframeRef.current?.contentWindow) {
+      try {
+        iframeRef.current.contentWindow.postMessage(
+          JSON.stringify({
+            event: 'command',
+            func: muted ? 'mute' : 'unMute',
+            args: '',
+          }),
+          'https://www.youtube.com'
+        );
+        iframeRef.current.contentWindow.postMessage(
+          JSON.stringify({
+            event: 'command',
+            func: 'playVideo',
+            args: '',
+          }),
+          'https://www.youtube.com'
+        );
+      } catch {
+        // ignore
+      }
+    }
+  };
 
   if (!parsed) {
     return (
@@ -112,16 +157,77 @@ export const ChannelPlayer: React.FC<ChannelPlayerProps> = ({
   }
 
   if (parsed.embedUrl) {
+    // YouTube requires strict-origin-when-cross-origin and no restrictive sandbox
+    // to prevent Error 153 / blocked music playback in embedded iframes.
+    if (parsed.kind === 'youtube') {
+      const iframeSrc = parsed.embedUrl + (muted ? '&mute=1' : '');
+      return (
+        <div className={`relative flex flex-col bg-black ${className}`}>
+          <iframe
+            ref={iframeRef}
+            key={parsed.originalUrl}
+            src={iframeSrc}
+            title={title}
+            className="h-full w-full flex-1 border-0 bg-black"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+            allowFullScreen
+            referrerPolicy="strict-origin-when-cross-origin"
+            onLoad={() => {
+              setNeedsInteractionHint(true);
+              if (iframeRef.current?.contentWindow) {
+                try {
+                  iframeRef.current.contentWindow.postMessage(
+                    JSON.stringify({
+                      event: 'listening',
+                      id: 1,
+                    }),
+                    'https://www.youtube.com'
+                  );
+                } catch {
+                  // ignore
+                }
+              }
+            }}
+          />
+          <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[#1E242D] bg-[#0B0D11] px-2 py-1 text-[10px] text-[#94A3B8]">
+            <button
+              type="button"
+              onClick={handleForcePlayYouTube}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[#E2E8F0] hover:bg-[#1E242D]"
+              title="Relancer la lecture YouTube"
+            >
+              <Play className="h-2.5 w-2.5 text-[#4ADE80]" />
+              <span>
+                {needsInteractionHint ? 'Lancer' : 'Lire'}
+              </span>
+            </button>
+            <a
+              href={parsed.originalUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 truncate text-[#93C5FD] hover:text-white"
+              title="Si l’éditeur bloque la lecture intégrée, ouvrez directement sur YouTube"
+            >
+              <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+              <span className="truncate">Ouvrir sur YouTube</span>
+            </a>
+          </div>
+        </div>
+      );
+    }
+
     return (
-      <iframe
-        src={parsed.embedUrl}
-        title={title}
-        className={`border-0 bg-black ${className}`}
-        allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
-        allowFullScreen
-        referrerPolicy="no-referrer-when-downgrade"
-        sandbox="allow-scripts allow-same-origin allow-presentation allow-popups"
-      />
+      <div className={`relative flex flex-col bg-black ${className}`}>
+        <iframe
+          ref={iframeRef}
+          src={parsed.embedUrl}
+          title={title}
+          className="h-full w-full flex-1 border-0 bg-black"
+          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+          allowFullScreen
+          referrerPolicy="strict-origin-when-cross-origin"
+        />
+      </div>
     );
   }
 

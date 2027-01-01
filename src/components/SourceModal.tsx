@@ -1384,7 +1384,7 @@ export const SourceModal: React.FC<SourceModalProps> = ({
                   <p className="mt-0.5 text-[#CBD5E1]">
                     {parsedStream.canvasDirect
                       ? 'Flux direct compatible : l’image s’affiche directement dans le canvas et peut être enregistrée/diffusée (selon les droits CORS du serveur source).'
-                      : 'Lecteur intégré : par sécurité des navigateurs, ce lecteur externe ne peut pas être copié directement dans le canvas. Ouvrez-le en lecteur flottant ou dans « Chaînes », puis utilisez la capture d’écran si vous souhaitez le rediffuser.'}
+                      : 'Lecteur intégré : par sécurité des plateformes, ce flux externe s’ouvre dans le lecteur intégré du studio (ou dans « Chaînes »). Utilisez le bouton « Ouvrir sur YouTube » si l’éditeur restreint la lecture intégrée, ou la capture d’écran/onglet audio pour le rediffuser.'}
                   </p>
                 </div>
               )}
@@ -1392,7 +1392,7 @@ export const SourceModal: React.FC<SourceModalProps> = ({
               {!parsedStream && (
                 <p className="text-[11px] leading-relaxed text-[#94A3B8]">
                   Les liens directs <span className="font-mono text-[#CBD5E1]">.m3u8</span> (HLS) et{' '}
-                  <span className="font-mono text-[#CBD5E1]">.mp4/.webm</span> sont intégrés au canvas en direct. Les liens YouTube, Twitch, Kick, Facebook Live, Vimeo et Dailymotion s’ouvrent dans un lecteur sécurisé ou le mur de suivi.
+                  <span className="font-mono text-[#CBD5E1]">.mp4/.webm</span> sont intégrés au canvas en direct. Les liens YouTube, YouTube Music, Twitch, Kick, Facebook Live, Vimeo et Dailymotion s’ouvrent dans le lecteur intégré ou le mur de suivi.
                 </p>
               )}
             </div>

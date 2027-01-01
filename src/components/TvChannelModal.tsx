@@ -535,7 +535,7 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                     type="url"
                     value={linkUrl}
                     onChange={(e) => setLinkUrl(e.target.value)}
-                    placeholder="https://.../emission.mp4"
+                    placeholder="https://.../emission.mp4 ou lien YouTube"
                     className="w-full rounded border border-[#2C333F] bg-[#11151B] px-2.5 py-1.5 text-[11px] text-white outline-none focus:border-[#22C55E]"
                   />
                   <div className="flex gap-1.5">
