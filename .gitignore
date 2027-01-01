@@ -6,3 +6,4 @@ coverage/
 *.log
 .env*
 !.env.example
+.studio-owner-auth.json

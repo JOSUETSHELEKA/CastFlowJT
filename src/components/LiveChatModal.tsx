@@ -22,6 +22,7 @@ import {
   LiveChatPlatform,
   WhatsAppContact,
 } from '../types/studio';
+import { useStudioOwnerAuth } from './StudioOwnerGate';
 
 interface LiveChatModalProps {
   roomId: string;
@@ -92,6 +93,7 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
   onToggleMessageInTicker,
   onClose,
 }) => {
+  const { token: ownerAuthToken } = useStudioOwnerAuth();
   const [activeTab, setActiveTab] = useState<'live' | 'whatsapp'>(initialTab);
   const [filter, setFilter] = useState<'all' | 'unread' | 'pinned'>('all');
   const [copied, setCopied] = useState(false);
@@ -197,7 +199,12 @@ export const LiveChatModal: React.FC<LiveChatModalProps> = ({
     try {
       const res = await fetch('/api/whatsapp/send', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(ownerAuthToken
+            ? { Authorization: `Bearer ${ownerAuthToken}` }
+            : {}),
+        },
         body: JSON.stringify({ to: target, text: waMessage.trim() }),
       });
       const data = (await res.json()) as { ok?: boolean; error?: string };

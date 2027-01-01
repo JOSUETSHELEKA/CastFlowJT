@@ -9,6 +9,7 @@ import { ProjectorView } from './components/ProjectorView.tsx';
 import { PublicChatView } from './components/PublicChatView.tsx';
 import { PublicRadioView } from './components/PublicRadioView.tsx';
 import { PublicTvView } from './components/PublicTvView.tsx';
+import { StudioOwnerGate } from './components/StudioOwnerGate.tsx';
 import { FollowedChannel } from './types/studio.ts';
 import './index.css';
 
@@ -158,18 +159,8 @@ function Root() {
     return <PublicRadioView roomId={radioRoomId} />;
   }
 
-  if (confRoomId) {
-    return (
-      <ConferenceRoomView
-        roomId={confRoomId}
-        onExit={() => {
-          const url = new URL(window.location.href);
-          url.searchParams.delete('conf');
-          window.history.replaceState({}, '', url.toString());
-          setConfRoomId(null);
-        }}
-      />
-    );
+  if (camRoomId) {
+    return <PhoneCameraView roomId={camRoomId} />;
   }
 
   if (chatRoomId) {
@@ -178,31 +169,59 @@ function Root() {
         roomId={chatRoomId}
         onExit={() => {
           const url = new URL(window.location.href);
-          url.searchParams.delete('chat');
-          window.history.replaceState({}, '', url.toString());
-          setChatRoomId(null);
+          url.search = '';
+          url.searchParams.set('tv', chatRoomId);
+          window.location.href = url.toString();
         }}
       />
     );
   }
 
-  if (camRoomId) {
-    return <PhoneCameraView roomId={camRoomId} />;
+  if (confRoomId) {
+    return (
+      <StudioOwnerGate>
+        <ConferenceRoomView
+          roomId={confRoomId}
+          onExit={() => {
+            const url = new URL(window.location.href);
+            url.searchParams.delete('conf');
+            window.history.replaceState({}, '', url.toString());
+            setConfRoomId(null);
+          }}
+        />
+      </StudioOwnerGate>
+    );
   }
 
   if (guestRoomId) {
-    return <DuplexGuestView roomId={guestRoomId} />;
+    return (
+      <StudioOwnerGate>
+        <DuplexGuestView roomId={guestRoomId} />
+      </StudioOwnerGate>
+    );
   }
 
   if (projectorRoomId) {
-    return <ProjectorView roomId={projectorRoomId} viewTarget={projectorView} />;
+    return (
+      <StudioOwnerGate>
+        <ProjectorView roomId={projectorRoomId} viewTarget={projectorView} />
+      </StudioOwnerGate>
+    );
   }
 
   if (isMultiview) {
-    return <StandaloneMultiview />;
+    return (
+      <StudioOwnerGate>
+        <StandaloneMultiview />
+      </StudioOwnerGate>
+    );
   }
 
-  return <App />;
+  return (
+    <StudioOwnerGate>
+      <App />
+    </StudioOwnerGate>
+  );
 }
 
 createRoot(document.getElementById('root')!).render(<Root />);

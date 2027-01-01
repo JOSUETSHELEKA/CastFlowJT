@@ -213,6 +213,529 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '64kb' }));
 
+  // --- Studio Owner Lock & Global Session Revocation (server-side only) ---
+  const OWNER_AUTH_FILE = path.join(__dirname, '.studio-owner-auth.json');
+  const OWNER_EMAIL = (process.env.STUDIO_OWNER_EMAIL || 'josuetsheleka@gmail.com')
+    .trim()
+    .toLowerCase();
+  const ENV_OWNER_PASSCODE = (process.env.STUDIO_OWNER_PASSCODE || '').trim();
+  const STUDIO_SESSION_SECRET =
+    (process.env.STUDIO_SESSION_SECRET || '').trim() ||
+    crypto.randomBytes(32).toString('hex');
+  const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+
+  interface PersistedOwnerAuth {
+    ownerEmail: string;
+    passwordSalt: string | null;
+    passwordHash: string | null;
+    sessionVersion: number;
+    updatedAt: number;
+  }
+
+  interface ActiveOwnerSession {
+    sid: string;
+    email: string;
+    ver: number;
+    deviceLabel: string;
+    createdAt: number;
+    lastSeenAt: number;
+  }
+
+  interface OwnerTokenPayload {
+    email: string;
+    sid: string;
+    ver: number;
+    iat: number;
+    exp: number;
+  }
+
+  function loadOwnerAuthState(): PersistedOwnerAuth {
+    try {
+      if (fs.existsSync(OWNER_AUTH_FILE)) {
+        const raw = JSON.parse(fs.readFileSync(OWNER_AUTH_FILE, 'utf8')) as Partial<PersistedOwnerAuth>;
+        const ver = typeof raw.sessionVersion === 'number' && Number.isInteger(raw.sessionVersion) && raw.sessionVersion >= 1
+          ? raw.sessionVersion
+          : 1;
+        return {
+          ownerEmail: OWNER_EMAIL,
+          passwordSalt: typeof raw.passwordSalt === 'string' && raw.passwordSalt ? raw.passwordSalt : null,
+          passwordHash: typeof raw.passwordHash === 'string' && raw.passwordHash ? raw.passwordHash : null,
+          sessionVersion: ver,
+          updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
+        };
+      }
+    } catch {
+      // fallback to fresh locked state
+    }
+    return {
+      ownerEmail: OWNER_EMAIL,
+      passwordSalt: null,
+      passwordHash: null,
+      sessionVersion: 1,
+      updatedAt: Date.now(),
+    };
+  }
+
+  function saveOwnerAuthState(state: PersistedOwnerAuth): void {
+    try {
+      fs.writeFileSync(OWNER_AUTH_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+    } catch {
+      // ignore read-only fs errors; in-memory state still enforces lock
+    }
+  }
+
+  const ownerAuthState: PersistedOwnerAuth = loadOwnerAuthState();
+  const activeOwnerSessions = new Map<string, ActiveOwnerSession>();
+  const ownerLoginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+  interface OwnerAuthSocket extends WebSocket {
+    isAlive?: boolean;
+    sessionId?: string;
+    sessionVer?: number;
+  }
+
+  const studioAuthWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 8 * 1024,
+  });
+
+  function hashOwnerPasscode(passcode: string, saltHex?: string): { salt: string; hash: string } {
+    const salt = saltHex || crypto.randomBytes(16).toString('hex');
+    const derived = crypto.scryptSync(passcode, Buffer.from(salt, 'hex'), 64).toString('hex');
+    return { salt, hash: derived };
+  }
+
+  function verifyStoredPasscode(passcode: string, saltHex: string, expectedHashHex: string): boolean {
+    try {
+      const derived = crypto.scryptSync(passcode, Buffer.from(saltHex, 'hex'), 64);
+      const expected = Buffer.from(expectedHashHex, 'hex');
+      if (derived.length !== expected.length) return false;
+      return crypto.timingSafeEqual(derived, expected);
+    } catch {
+      return false;
+    }
+  }
+
+  function verifyEnvPasscode(passcode: string, expected: string): boolean {
+    if (!expected) return false;
+    const a = crypto.createHash('sha256').update(passcode).digest();
+    const b = crypto.createHash('sha256').update(expected).digest();
+    return crypto.timingSafeEqual(a, b);
+  }
+
+  function signOwnerToken(payload: OwnerTokenPayload): string {
+    const data = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+    const sig = crypto
+      .createHmac('sha256', STUDIO_SESSION_SECRET)
+      .update(data)
+      .digest('base64url');
+    return `${data}.${sig}`;
+  }
+
+  function verifyOwnerToken(token: string | null | undefined): OwnerTokenPayload | null {
+    if (!token || typeof token !== 'string') return null;
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+    const [data, sig] = parts;
+    if (!data || !sig) return null;
+    const expectedSig = crypto
+      .createHmac('sha256', STUDIO_SESSION_SECRET)
+      .update(data)
+      .digest('base64url');
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8')) as Partial<OwnerTokenPayload>;
+      if (
+        typeof parsed.email !== 'string' ||
+        typeof parsed.sid !== 'string' ||
+        typeof parsed.ver !== 'number' ||
+        typeof parsed.iat !== 'number' ||
+        typeof parsed.exp !== 'number'
+      ) {
+        return null;
+      }
+      if (parsed.exp < Date.now()) return null;
+      if (parsed.email !== OWNER_EMAIL) return null;
+      if (parsed.ver !== ownerAuthState.sessionVersion) return null;
+      const active = activeOwnerSessions.get(parsed.sid);
+      if (!active || active.ver !== ownerAuthState.sessionVersion) return null;
+      active.lastSeenAt = Date.now();
+      return parsed as OwnerTokenPayload;
+    } catch {
+      return null;
+    }
+  }
+
+  function extractBearerToken(req: express.Request): string | null {
+    const header = req.headers.authorization;
+    if (!header || typeof header !== 'string') return null;
+    if (!header.startsWith('Bearer ')) return null;
+    return header.slice(7).trim() || null;
+  }
+
+  function requireOwnerAuth(
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ): void {
+    const token = extractBearerToken(req);
+    const payload = verifyOwnerToken(token);
+    if (!payload) {
+      res.status(401).json({
+        ok: false,
+        error: 'Accès refusé. Veuillez vous connecter avec le compte propriétaire.',
+      });
+      return;
+    }
+    (req as express.Request & { ownerSession?: OwnerTokenPayload }).ownerSession = payload;
+    next();
+  }
+
+  function deriveDeviceLabel(req: express.Request, explicit?: unknown): string {
+    const cleanExplicit = sanitizeText(explicit, 80);
+    if (cleanExplicit) return cleanExplicit;
+    const ua = String(req.headers['user-agent'] || '');
+    if (/iPhone/i.test(ua)) return 'iPhone';
+    if (/iPad/i.test(ua)) return 'iPad';
+    if (/Android/i.test(ua)) return 'Téléphone Android';
+    if (/Windows/i.test(ua)) return 'PC Windows';
+    if (/Mac OS X|Macintosh/i.test(ua)) return 'Mac';
+    if (/Linux/i.test(ua)) return 'PC Linux';
+    return 'Appareil inconnu';
+  }
+
+  function checkRateLimit(req: express.Request): boolean {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
+      .split(',')[0]
+      .trim();
+    const now = Date.now();
+    const existing = ownerLoginAttempts.get(ip);
+    if (!existing || existing.resetAt < now) {
+      ownerLoginAttempts.set(ip, { count: 0, resetAt: now + 10 * 60 * 1000 });
+      return true;
+    }
+    return existing.count < 8;
+  }
+
+  function recordFailedLogin(req: express.Request): void {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
+      .split(',')[0]
+      .trim();
+    const now = Date.now();
+    const existing = ownerLoginAttempts.get(ip);
+    if (!existing || existing.resetAt < now) {
+      ownerLoginAttempts.set(ip, { count: 1, resetAt: now + 10 * 60 * 1000 });
+    } else {
+      existing.count += 1;
+    }
+  }
+
+  function clearFailedLogin(req: express.Request): void {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
+      .split(',')[0]
+      .trim();
+    ownerLoginAttempts.delete(ip);
+  }
+
+  function issueOwnerSession(deviceLabel: string): {
+    token: string;
+    session: ActiveOwnerSession;
+    expiresAt: number;
+  } {
+    const now = Date.now();
+    const expiresAt = now + SESSION_TTL_MS;
+    const sid = crypto.randomBytes(16).toString('base64url');
+    const session: ActiveOwnerSession = {
+      sid,
+      email: OWNER_EMAIL,
+      ver: ownerAuthState.sessionVersion,
+      deviceLabel,
+      createdAt: now,
+      lastSeenAt: now,
+    };
+    activeOwnerSessions.set(sid, session);
+    const token = signOwnerToken({
+      email: OWNER_EMAIL,
+      sid,
+      ver: ownerAuthState.sessionVersion,
+      iat: now,
+      exp: expiresAt,
+    });
+    return { token, session, expiresAt };
+  }
+
+  function pruneExpiredSessions(): void {
+    const cutoff = Date.now() - SESSION_TTL_MS;
+    activeOwnerSessions.forEach((sess, sid) => {
+      if (sess.createdAt < cutoff || sess.ver !== ownerAuthState.sessionVersion) {
+        activeOwnerSessions.delete(sid);
+      }
+    });
+  }
+
+  function broadcastSessionRevoked(exceptSid?: string): void {
+    studioAuthWss.clients.forEach((raw) => {
+      const client = raw as OwnerAuthSocket;
+      if (client.readyState !== WebSocket.OPEN) return;
+      if (exceptSid && client.sessionId === exceptSid) return;
+      sendJson(client, {
+        type: 'auth:revoked',
+        sessionVersion: ownerAuthState.sessionVersion,
+        reason: 'Votre session a été déconnectée par le propriétaire.',
+      });
+      try {
+        client.close(4001, 'Revoked by owner');
+      } catch {
+        // ignore close errors
+      }
+    });
+  }
+
+  studioAuthWss.on('connection', (rawWs: WebSocket) => {
+    const ws = rawWs as OwnerAuthSocket;
+    ws.isAlive = true;
+    ws.on('pong', () => {
+      ws.isAlive = true;
+    });
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString('utf8')) as { type?: string; token?: string };
+        if (msg.type === 'auth' && typeof msg.token === 'string') {
+          const payload = verifyOwnerToken(msg.token);
+          if (!payload) {
+            sendJson(ws, {
+              type: 'auth:revoked',
+              sessionVersion: ownerAuthState.sessionVersion,
+              reason: 'Session invalide ou expirée.',
+            });
+            ws.close(4001, 'Invalid session');
+            return;
+          }
+          ws.sessionId = payload.sid;
+          ws.sessionVer = payload.ver;
+          sendJson(ws, {
+            type: 'auth:ok',
+            sessionVersion: ownerAuthState.sessionVersion,
+            activeSessionsCount: activeOwnerSessions.size,
+          });
+        }
+      } catch {
+        // ignore malformed message
+      }
+    });
+  });
+
+  app.get('/api/studio-auth/status', (_req, res) => {
+    pruneExpiredSessions();
+    const envPasscodeSet = ENV_OWNER_PASSCODE.length > 0;
+    const claimed = Boolean(ownerAuthState.passwordHash && ownerAuthState.passwordSalt);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      envPasscodeSet,
+      claimed,
+      requiresSetup: !envPasscodeSet && !claimed,
+      sessionVersion: ownerAuthState.sessionVersion,
+    });
+  });
+
+  app.post('/api/studio-auth/claim', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (ENV_OWNER_PASSCODE.length > 0 || (ownerAuthState.passwordHash && ownerAuthState.passwordSalt)) {
+      res.status(409).json({
+        ok: false,
+        error: 'Le mot de passe propriétaire est déjà configuré. Connectez-vous.',
+      });
+      return;
+    }
+    if (!checkRateLimit(req)) {
+      res.status(429).json({
+        ok: false,
+        error: 'Trop de tentatives. Réessayez dans quelques minutes.',
+      });
+      return;
+    }
+    const body = (req.body || {}) as { email?: unknown; passcode?: unknown; deviceLabel?: unknown };
+    const email = sanitizeText(body.email, 160).toLowerCase();
+    const passcode = typeof body.passcode === 'string' ? body.passcode.trim() : '';
+    if (email !== OWNER_EMAIL) {
+      recordFailedLogin(req);
+      res.status(403).json({
+        ok: false,
+        error:
+          'Adresse e-mail non autorisée. Seul le propriétaire peut activer et gérer JT STUDIO 2026 (licence requise pour les autres appareils).',
+      });
+      return;
+    }
+    if (passcode.length < 8 || passcode.length > 128) {
+      res.status(400).json({
+        ok: false,
+        error: 'Le mot de passe doit contenir au moins 8 caractères.',
+      });
+      return;
+    }
+    const { salt, hash } = hashOwnerPasscode(passcode);
+    ownerAuthState.passwordSalt = salt;
+    ownerAuthState.passwordHash = hash;
+    ownerAuthState.sessionVersion += 1;
+    ownerAuthState.updatedAt = Date.now();
+    activeOwnerSessions.clear();
+    saveOwnerAuthState(ownerAuthState);
+    clearFailedLogin(req);
+
+    const { token, session, expiresAt } = issueOwnerSession(deriveDeviceLabel(req, body.deviceLabel));
+    broadcastSessionRevoked(session.sid);
+    res.json({
+      ok: true,
+      token,
+      ownerEmail: OWNER_EMAIL,
+      sessionId: session.sid,
+      sessionVersion: ownerAuthState.sessionVersion,
+      expiresAt,
+      activeSessionsCount: activeOwnerSessions.size,
+    });
+  });
+
+  app.post('/api/studio-auth/login', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!checkRateLimit(req)) {
+      res.status(429).json({
+        ok: false,
+        error: 'Trop de tentatives. Réessayez dans quelques minutes.',
+      });
+      return;
+    }
+    const envPasscodeSet = ENV_OWNER_PASSCODE.length > 0;
+    const claimed = Boolean(ownerAuthState.passwordHash && ownerAuthState.passwordSalt);
+    if (!envPasscodeSet && !claimed) {
+      res.status(409).json({
+        ok: false,
+        error: 'Aucun mot de passe défini. Activez d’abord le verrouillage propriétaire.',
+      });
+      return;
+    }
+    const body = (req.body || {}) as { email?: unknown; passcode?: unknown; deviceLabel?: unknown };
+    const email = sanitizeText(body.email, 160).toLowerCase();
+    const passcode = typeof body.passcode === 'string' ? body.passcode.trim() : '';
+
+    if (email !== OWNER_EMAIL) {
+      recordFailedLogin(req);
+      res.status(403).json({
+        ok: false,
+        error:
+          'Cet appareil n’est pas autorisé. La gestion du logiciel est réservée au propriétaire (licence requise).',
+      });
+      return;
+    }
+    const valid = envPasscodeSet
+      ? verifyEnvPasscode(passcode, ENV_OWNER_PASSCODE)
+      : verifyStoredPasscode(
+          passcode,
+          ownerAuthState.passwordSalt as string,
+          ownerAuthState.passwordHash as string
+        );
+    if (!valid) {
+      recordFailedLogin(req);
+      res.status(401).json({
+        ok: false,
+        error: 'Mot de passe propriétaire incorrect.',
+      });
+      return;
+    }
+    clearFailedLogin(req);
+    pruneExpiredSessions();
+    const { token, session, expiresAt } = issueOwnerSession(deriveDeviceLabel(req, body.deviceLabel));
+    res.json({
+      ok: true,
+      token,
+      ownerEmail: OWNER_EMAIL,
+      sessionId: session.sid,
+      sessionVersion: ownerAuthState.sessionVersion,
+      expiresAt,
+      activeSessionsCount: activeOwnerSessions.size,
+    });
+  });
+
+  app.get('/api/studio-auth/verify', requireOwnerAuth, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    pruneExpiredSessions();
+    const ownerSession = (req as express.Request & { ownerSession: OwnerTokenPayload }).ownerSession;
+    res.json({
+      ok: true,
+      ownerEmail: OWNER_EMAIL,
+      sessionId: ownerSession.sid,
+      sessionVersion: ownerAuthState.sessionVersion,
+      expiresAt: ownerSession.exp,
+      activeSessionsCount: activeOwnerSessions.size,
+    });
+  });
+
+  app.get('/api/studio-auth/sessions', requireOwnerAuth, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    pruneExpiredSessions();
+    const ownerSession = (req as express.Request & { ownerSession: OwnerTokenPayload }).ownerSession;
+    const list = Array.from(activeOwnerSessions.values())
+      .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
+      .map((s) => ({
+        id: s.sid,
+        deviceLabel: s.deviceLabel,
+        createdAt: s.createdAt,
+        lastSeenAt: s.lastSeenAt,
+        current: s.sid === ownerSession.sid,
+      }));
+    res.json({
+      ok: true,
+      sessionVersion: ownerAuthState.sessionVersion,
+      sessions: list,
+      activeSessionsCount: list.length,
+    });
+  });
+
+  app.post('/api/studio-auth/logout', requireOwnerAuth, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ownerSession = (req as express.Request & { ownerSession: OwnerTokenPayload }).ownerSession;
+    activeOwnerSessions.delete(ownerSession.sid);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/studio-auth/revoke-all', requireOwnerAuth, (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body || {}) as { keepCurrent?: unknown; deviceLabel?: unknown };
+    const keepCurrent = body.keepCurrent !== false;
+
+    ownerAuthState.sessionVersion += 1;
+    ownerAuthState.updatedAt = Date.now();
+    activeOwnerSessions.clear();
+    saveOwnerAuthState(ownerAuthState);
+
+    if (keepCurrent) {
+      const { token, session, expiresAt } = issueOwnerSession(deriveDeviceLabel(req, body.deviceLabel));
+      broadcastSessionRevoked(session.sid);
+      res.json({
+        ok: true,
+        token,
+        ownerEmail: OWNER_EMAIL,
+        sessionId: session.sid,
+        sessionVersion: ownerAuthState.sessionVersion,
+        expiresAt,
+        activeSessionsCount: activeOwnerSessions.size,
+      });
+      return;
+    }
+
+    broadcastSessionRevoked();
+    res.json({
+      ok: true,
+      token: null,
+      sessionVersion: ownerAuthState.sessionVersion,
+      activeSessionsCount: 0,
+    });
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, activeRooms: rooms.size });
   });
@@ -1336,7 +1859,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/whatsapp/send', async (req, res) => {
+  app.post('/api/whatsapp/send', requireOwnerAuth, async (req, res) => {
     const cfg = getWaConfig();
     if (!cfg.accessToken || !cfg.phoneNumberId) {
       res.status(503).json({
@@ -3211,6 +3734,12 @@ async function startServer() {
 
   server.on('upgrade', (request, socket, head) => {
     const urlPath = (request.url || '').split('?')[0];
+    if (urlPath === '/ws/studio-auth') {
+      studioAuthWss.handleUpgrade(request, socket, head, (ws) => {
+        studioAuthWss.emit('connection', ws, request);
+      });
+      return;
+    }
     if (urlPath === '/ws/rtmp') {
       rtmpWss.handleUpgrade(request, socket, head, (ws) => {
         rtmpWss.emit('connection', ws, request);

@@ -151,7 +151,7 @@ export const PublicChatView: React.FC<PublicChatViewProps> = ({
             onClick={onExit}
             className="text-[11px] text-[#94A3B8] hover:text-white"
           >
-            Studio
+            TV en direct
           </button>
         </div>
       </header>

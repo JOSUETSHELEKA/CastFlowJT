@@ -102,6 +102,7 @@ import { PreLiveMonitorModal } from './components/PreLiveMonitorModal';
 import { RadioModal } from './components/RadioModal';
 import { TvChannelModal } from './components/TvChannelModal';
 import { ScheduleModal } from './components/ScheduleModal';
+import { useStudioOwnerAuth } from './components/StudioOwnerGate';
 import { TemplatesModal } from './components/TemplatesModal';
 import { VideoStudioModal } from './components/VideoStudioModal';
 import { VirtualSetsModal } from './components/VirtualSetsModal';
@@ -474,6 +475,9 @@ export default function App() {
     items: ContextMenuItem[];
   } | null>(null);
   const [showHeaderMenu, setShowHeaderMenu] = useState(false);
+  const ownerAuth = useStudioOwnerAuth();
+  const [showOwnerMenu, setShowOwnerMenu] = useState(false);
+  const [revokingOthers, setRevokingOthers] = useState(false);
   const [intercomMessages, setIntercomMessages] = useState<IntercomMessage[]>([]);
   const [unreadIntercomCount, setUnreadIntercomCount] = useState(0);
   const showCameraHubRef = useRef(false);
@@ -10361,6 +10365,144 @@ export default function App() {
               )}
             </div>
           )}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                const next = !showOwnerMenu;
+                setShowOwnerMenu(next);
+                if (next) void ownerAuth.refreshSessions();
+              }}
+              className={`flex h-8 items-center gap-1 rounded-md border px-2 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                ownerAuth.activeSessionsCount > 1
+                  ? 'border-[#F59E0B]/50 bg-[#78350F]/30 text-[#FCD34D] hover:bg-[#78350F]/50'
+                  : 'border-[#2C333F] bg-[#1A1E24] text-[#93C5FD] hover:text-white'
+              }`}
+              title="Sécurité propriétaire et appareils connectés"
+              aria-expanded={showOwnerMenu}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">Sécurité</span>
+              {ownerAuth.activeSessionsCount > 0 && (
+                <span className="rounded bg-[#0D0F12]/80 px-1 py-0.5 font-mono text-[9px] leading-none">
+                  {ownerAuth.activeSessionsCount}
+                </span>
+              )}
+            </button>
+            {showOwnerMenu && (
+              <>
+                <button
+                  type="button"
+                  className="fixed inset-0 z-40 cursor-default"
+                  onClick={() => setShowOwnerMenu(false)}
+                  aria-label="Fermer le menu sécurité"
+                />
+                <div className="absolute right-0 top-10 z-50 w-72 rounded-xl border border-[#2C333F] bg-[#13161B] p-3.5 shadow-2xl">
+                  <div className="flex items-center justify-between gap-2 border-b border-[#232830] pb-2.5">
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-white">
+                        Accès propriétaire
+                      </p>
+                      <p className="truncate text-[10px] text-[#94A3B8]">
+                        {ownerAuth.ownerEmail || 'Propriétaire connecté'}
+                      </p>
+                    </div>
+                    <span className="shrink-0 rounded border border-[#22C55E]/40 bg-[#14532D]/40 px-1.5 py-0.5 text-[9px] font-bold text-[#86EFAC]">
+                      Actif
+                    </span>
+                  </div>
+
+                  <div className="mt-2.5">
+                    <p className="text-[10px] font-medium uppercase tracking-wide text-[#64748B]">
+                      Appareils connectés ({ownerAuth.sessions.length || ownerAuth.activeSessionsCount})
+                    </p>
+                    <div className="mt-1.5 max-h-36 space-y-1 overflow-y-auto">
+                      {ownerAuth.sessions.length === 0 ? (
+                        <p className="text-[11px] text-[#94A3B8]">
+                          Cet appareil uniquement.
+                        </p>
+                      ) : (
+                        ownerAuth.sessions.map((s) => (
+                          <div
+                            key={s.id}
+                            className="flex items-center justify-between gap-2 rounded-md border border-[#232830] bg-[#0D0F12] px-2.5 py-1.5 text-[11px]"
+                          >
+                            <span className="truncate text-[#E2E8F0]">
+                              {s.deviceLabel}
+                            </span>
+                            {s.current ? (
+                              <span className="shrink-0 text-[9px] font-semibold text-[#4ADE80]">
+                                Cet appareil
+                              </span>
+                            ) : (
+                              <span className="shrink-0 text-[9px] text-[#FBBF24]">
+                                Autre
+                              </span>
+                            )}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="mt-3 space-y-1.5 border-t border-[#232830] pt-2.5">
+                    <button
+                      type="button"
+                      disabled={revokingOthers}
+                      onClick={async () => {
+                        setRevokingOthers(true);
+                        const ok = await ownerAuth.revokeAllOtherDevices();
+                        setRevokingOthers(false);
+                        if (ok) {
+                          void ownerAuth.refreshSessions();
+                          showToast(
+                            'Tous les autres téléphones et PC ont été déconnectés',
+                            'success'
+                          );
+                        } else {
+                          showToast('Impossible de révoquer les autres sessions', 'error');
+                        }
+                      }}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#D97706] px-2.5 py-2 text-[11px] font-semibold text-white hover:bg-[#B45309] disabled:opacity-60"
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      <span>
+                        {revokingOthers
+                          ? 'Déconnexion…'
+                          : 'Déconnecter tous les autres'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowOwnerMenu(false);
+                        void ownerAuth.lockNow(false);
+                      }}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#2C333F] bg-[#1A1E24] px-2.5 py-1.5 text-[11px] font-medium text-[#E2E8F0] hover:bg-[#232830]"
+                    >
+                      <Lock className="h-3 w-3" />
+                      <span>Verrouiller cet appareil</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowOwnerMenu(false);
+                        void ownerAuth.lockNow(true);
+                      }}
+                      className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#7F1D1D]/60 bg-[#450A0A]/40 px-2.5 py-1.5 text-[11px] font-medium text-[#FCA5A5] hover:bg-[#7F1D1D]/50"
+                    >
+                      <Lock className="h-3 w-3" />
+                      <span>Tout déconnecter et verrouiller</span>
+                    </button>
+                  </div>
+                  <p className="mt-2 text-[10px] leading-snug text-[#64748B]">
+                    La Radio, la TV et la Caméra restent accessibles aux autres
+                    téléphones sans accès à la régie.
+                  </p>
+                </div>
+              </>
+            )}
+          </div>
           <PWAInstallButton />
           <button
             type="button"
