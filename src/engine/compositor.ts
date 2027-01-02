@@ -1,3 +1,4 @@
+import { getScriptureBackgroundById } from '../data/scriptureBackgrounds';
 import { getLocalMedia, getPresentationSlides } from '../utils/mediaStore';
 import {
   ChromaKeySettings,
@@ -2013,6 +2014,191 @@ function drawScriptureLineWithHighlight(
   ctx.textAlign = prevAlign;
 }
 
+const scriptureBgImageCache = new Map<string, HTMLImageElement>();
+
+function getCachedScriptureBgImage(url: string): HTMLImageElement | null {
+  if (!url) return null;
+  let img = scriptureBgImageCache.get(url);
+  if (!img) {
+    img = new Image();
+    if (/^https?:\/\//i.test(url)) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.src = url;
+    scriptureBgImageCache.set(url, img);
+  }
+  return img.complete && img.naturalWidth > 0 ? img : null;
+}
+
+function drawScriptureBgFill(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  overlay: ScriptureOverlayState,
+  fallbackHex: string,
+  alpha: number,
+  radius = 0
+): void {
+  const hasCustomImg = Boolean(overlay.backgroundImageUrl);
+  const hasPreset =
+    Boolean(overlay.backgroundId) && overlay.backgroundId !== 'transparent';
+
+  if (!hasCustomImg && !hasPreset) {
+    if (radius > 0) {
+      drawRoundedRectPath(ctx, x, y, w, h, radius);
+    } else {
+      ctx.beginPath();
+      ctx.rect(x, y, w, h);
+    }
+    ctx.fillStyle = hexToRgba(fallbackHex, alpha);
+    ctx.fill();
+    return;
+  }
+
+  ctx.save();
+  if (radius > 0) {
+    drawRoundedRectPath(ctx, x, y, w, h, radius);
+  } else {
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+  }
+  ctx.clip();
+
+  if (hasCustomImg && overlay.backgroundImageUrl) {
+    const img = getCachedScriptureBgImage(overlay.backgroundImageUrl);
+    if (img) {
+      ctx.globalAlpha = Math.max(0.15, Math.min(1, alpha));
+      const scale = Math.max(w / img.naturalWidth, h / img.naturalHeight);
+      const dw = img.naturalWidth * scale;
+      const dh = img.naturalHeight * scale;
+      ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+      // Slight dark scrim so projected white text stays razor-sharp
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = `rgba(5, 8, 15, ${Math.max(0.28, Math.min(0.62, 0.55 - (alpha - 0.8) * 0.3))})`;
+      ctx.fillRect(x, y, w, h);
+      ctx.restore();
+      return;
+    }
+  }
+
+  const preset = getScriptureBackgroundById(overlay.backgroundId);
+  const rad = ((preset.angle - 90) * Math.PI) / 180;
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  const diag = Math.hypot(w, h) * 0.52;
+  const grad = ctx.createLinearGradient(
+    cx - Math.cos(rad) * diag,
+    cy - Math.sin(rad) * diag,
+    cx + Math.cos(rad) * diag,
+    cy + Math.sin(rad) * diag
+  );
+  const stops = preset.colors.length >= 2 ? preset.colors : [fallbackHex, fallbackHex];
+  stops.forEach((c, idx) => {
+    grad.addColorStop(idx / Math.max(1, stops.length - 1), hexToRgba(c, alpha));
+  });
+  ctx.fillStyle = grad;
+  ctx.fillRect(x, y, w, h);
+
+  // Subtle decorative patterns rendered cleanly inside the clipped region
+  if (preset.pattern === 'rays') {
+    const rayGrad = ctx.createRadialGradient(
+      x + w * 0.5,
+      y + h * 0.1,
+      w * 0.02,
+      x + w * 0.5,
+      y + h * 0.1,
+      Math.max(w, h) * 0.85
+    );
+    rayGrad.addColorStop(0, `rgba(255, 232, 165, ${0.22 * alpha})`);
+    rayGrad.addColorStop(0.5, `rgba(255, 210, 120, ${0.06 * alpha})`);
+    rayGrad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = rayGrad;
+    ctx.fillRect(x, y, w, h);
+  } else if (preset.pattern === 'bokeh') {
+    const dots = [
+      { rx: 0.18, ry: 0.25, r: 0.22, a: 0.14 },
+      { rx: 0.82, ry: 0.22, r: 0.18, a: 0.12 },
+      { rx: 0.52, ry: 0.78, r: 0.26, a: 0.11 },
+      { rx: 0.28, ry: 0.8, r: 0.14, a: 0.09 },
+      { rx: 0.76, ry: 0.72, r: 0.15, a: 0.1 },
+    ];
+    for (const d of dots) {
+      const gx = x + w * d.rx;
+      const gy = y + h * d.ry;
+      const gr = Math.max(w, h) * d.r;
+      const bg = ctx.createRadialGradient(gx, gy, 0, gx, gy, gr);
+      bg.addColorStop(0, hexToRgba(preset.accentSuggestion, d.a * alpha));
+      bg.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = bg;
+      ctx.fillRect(x, y, w, h);
+    }
+  } else if (preset.pattern === 'grid') {
+    ctx.strokeStyle = `rgba(255,255,255,${0.055 * alpha})`;
+    ctx.lineWidth = 1;
+    const step = Math.max(24, Math.min(54, Math.round(w / 24)));
+    ctx.beginPath();
+    for (let gx = x; gx <= x + w; gx += step) {
+      ctx.moveTo(gx, y);
+      ctx.lineTo(gx, y + h);
+    }
+    for (let gy = y; gy <= y + h; gy += step) {
+      ctx.moveTo(x, gy);
+      ctx.lineTo(x + w, gy);
+    }
+    ctx.stroke();
+  } else if (preset.pattern === 'stars') {
+    ctx.fillStyle = `rgba(255,255,255,${0.32 * alpha})`;
+    const seedCoords = [
+      [0.08, 0.14], [0.19, 0.29], [0.27, 0.09], [0.41, 0.21], [0.55, 0.11],
+      [0.68, 0.24], [0.83, 0.13], [0.91, 0.34], [0.14, 0.67], [0.36, 0.78],
+      [0.62, 0.72], [0.85, 0.82], [0.74, 0.45], [0.24, 0.52], [0.48, 0.38],
+    ];
+    for (let i = 0; i < seedCoords.length; i++) {
+      const [sx, sy] = seedCoords[i];
+      ctx.beginPath();
+      ctx.arc(x + w * sx, y + h * sy, i % 3 === 0 ? 2 : 1.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (preset.pattern === 'cross') {
+    const cxCross = x + w * 0.5;
+    const cyCross = y + h * 0.46;
+    const arm = Math.min(w, h) * 0.22;
+    const crossGlow = ctx.createRadialGradient(
+      cxCross,
+      cyCross,
+      4,
+      cxCross,
+      cyCross,
+      arm * 1.9
+    );
+    crossGlow.addColorStop(0, `rgba(250, 204, 21, ${0.18 * alpha})`);
+    crossGlow.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = crossGlow;
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = `rgba(250, 204, 21, ${0.12 * alpha})`;
+    const thick = Math.max(4, Math.min(18, arm * 0.11));
+    ctx.fillRect(cxCross - thick / 2, cyCross - arm, thick, arm * 2.15);
+    ctx.fillRect(cxCross - arm * 0.68, cyCross - arm * 0.45, arm * 1.36, thick);
+  } else if (preset.pattern === 'vignette') {
+    const vg = ctx.createRadialGradient(
+      cx,
+      cy,
+      Math.min(w, h) * 0.15,
+      cx,
+      cy,
+      Math.max(w, h) * 0.72
+    );
+    vg.addColorStop(0, 'rgba(255,255,255,0.03)');
+    vg.addColorStop(1, `rgba(0,0,0,${0.42 * alpha})`);
+    ctx.fillStyle = vg;
+    ctx.fillRect(x, y, w, h);
+  }
+
+  ctx.restore();
+}
+
 export function drawScriptureOverlay(
   ctx: CanvasRenderingContext2D,
   overlay: ScriptureOverlayState,
@@ -2055,9 +2241,8 @@ export function drawScriptureOverlay(
     const rw = Math.max(0.12, Math.min(1, r.width)) * cw;
     const rh = Math.max(0.08, Math.min(1, r.height)) * ch;
     const rad = Math.max(10, Math.min(20, Math.min(rw, rh) * 0.06));
+    drawScriptureBgFill(ctx, rx, ry, rw, rh, overlay, '#090D16', alpha, rad);
     drawRoundedRectPath(ctx, rx, ry, rw, rh, rad);
-    ctx.fillStyle = hexToRgba('#090D16', alpha);
-    ctx.fill();
     ctx.lineWidth = Math.max(2, Math.round(ch * 0.003));
     ctx.strokeStyle = hexToRgba(accent, 0.9);
     ctx.stroke();
@@ -2105,11 +2290,7 @@ export function drawScriptureOverlay(
   }
 
   if (overlay.layout === 'fullscreen') {
-    const grad = ctx.createLinearGradient(0, 0, cw, ch);
-    grad.addColorStop(0, hexToRgba('#090D16', alpha));
-    grad.addColorStop(1, hexToRgba('#111827', Math.min(1, alpha + 0.06)));
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, cw, ch);
+    drawScriptureBgFill(ctx, 0, 0, cw, ch, overlay, '#090D16', alpha, 0);
 
     ctx.fillStyle = accent;
     ctx.fillRect(cw * 0.08, ch * 0.14, Math.min(96, cw * 0.12), Math.max(4, ch * 0.006));
@@ -2189,9 +2370,9 @@ export function drawScriptureOverlay(
     const cardX = (cw - cardW) / 2;
     const cardY = (ch - cardH) / 2;
 
-    drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, Math.min(24, cw * 0.02));
-    ctx.fillStyle = hexToRgba('#0B0F17', alpha);
-    ctx.fill();
+    const cardRad = Math.min(24, cw * 0.02);
+    drawScriptureBgFill(ctx, cardX, cardY, cardW, cardH, overlay, '#0B0F17', alpha, cardRad);
+    drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, cardRad);
     ctx.lineWidth = Math.max(2, cw * 0.0018);
     ctx.strokeStyle = 'rgba(255,255,255,0.16)';
     ctx.stroke();
@@ -2237,11 +2418,7 @@ export function drawScriptureOverlay(
     const panelH = isPortrait ? ch * 0.46 : ch;
     const panelY = isPortrait ? (overlay.layout === 'splitLeft' ? 0 : ch - panelH) : 0;
 
-    const grad = ctx.createLinearGradient(panelX, panelY, panelX + panelW, panelY + panelH);
-    grad.addColorStop(0, hexToRgba('#0A101E', Math.min(1, alpha + 0.05)));
-    grad.addColorStop(1, hexToRgba('#111827', alpha));
-    ctx.fillStyle = grad;
-    ctx.fillRect(panelX, panelY, panelW, panelH);
+    drawScriptureBgFill(ctx, panelX, panelY, panelW, panelH, overlay, '#0A101E', Math.min(1, alpha + 0.05), 0);
 
     ctx.fillStyle = accent;
     if (isPortrait) {
@@ -2292,9 +2469,8 @@ export function drawScriptureOverlay(
     const colX = cw - colW - cw * 0.025;
     const colY = ch * 0.06;
     const colH = ch * 0.88;
+    drawScriptureBgFill(ctx, colX, colY, colW, colH, overlay, '#0A0E17', alpha, 18);
     drawRoundedRectPath(ctx, colX, colY, colW, colH, 18);
-    ctx.fillStyle = hexToRgba('#0A0E17', alpha);
-    ctx.fill();
     ctx.lineWidth = 2;
     ctx.strokeStyle = hexToRgba(accent, 0.7);
     ctx.stroke();
@@ -2352,9 +2528,7 @@ export function drawScriptureOverlay(
     const lineH = actualSize * 1.3;
     const bandH = Math.min(ch * 0.34, lines.length * lineH + titleSize * 2 + 24);
     const bandY = ch * 0.04;
-    drawRoundedRectPath(ctx, bandX, bandY, bandW, bandH, 16);
-    ctx.fillStyle = hexToRgba('#0A0E16', alpha);
-    ctx.fill();
+    drawScriptureBgFill(ctx, bandX, bandY, bandW, bandH, overlay, '#0A0E16', alpha, 16);
     ctx.fillStyle = accent;
     ctx.fillRect(bandX + 16, bandY, bandW - 32, 4);
     ctx.font = `700 ${titleSize}px "Manrope", sans-serif`;
@@ -2393,8 +2567,7 @@ export function drawScriptureOverlay(
     const lineH = actualSize * 1.28;
     const barH = Math.min(ch * 0.28, lines.length * lineH + titleSize * 1.6 + 24);
     const barY = ch - barH;
-    ctx.fillStyle = hexToRgba('#05070B', Math.min(1, alpha + 0.06));
-    ctx.fillRect(0, barY, cw, barH);
+    drawScriptureBgFill(ctx, 0, barY, cw, barH, overlay, '#05070B', Math.min(1, alpha + 0.06), 0);
     ctx.fillStyle = accent;
     ctx.fillRect(0, barY, cw, 3);
     ctx.font = `700 ${titleSize}px "Manrope", sans-serif`;
@@ -2416,8 +2589,7 @@ export function drawScriptureOverlay(
   if (overlay.layout === 'tickerScroll') {
     const barH = Math.max(46, Math.round(ch * 0.088));
     const barY = ch - barH;
-    ctx.fillStyle = hexToRgba('#0B0F17', Math.min(1, alpha + 0.05));
-    ctx.fillRect(0, barY, cw, barH);
+    drawScriptureBgFill(ctx, 0, barY, cw, barH, overlay, '#0B0F17', Math.min(1, alpha + 0.05), 0);
     ctx.fillStyle = accent;
     ctx.fillRect(0, barY, cw, 3);
     const badgeW = Math.min(cw * 0.28, 260);
@@ -2468,9 +2640,8 @@ export function drawScriptureOverlay(
     const cardH = Math.min(ch * 0.74, lines.length * lineH + titleSize * 3.2 + 40);
     const cardX = (cw - cardW) / 2;
     const cardY = (ch - cardH) / 2;
+    drawScriptureBgFill(ctx, cardX, cardY, cardW, cardH, overlay, '#0F141E', alpha, 20);
     drawRoundedRectPath(ctx, cardX, cardY, cardW, cardH, 20);
-    ctx.fillStyle = hexToRgba('#0F141E', alpha);
-    ctx.fill();
     ctx.lineWidth = 4;
     ctx.strokeStyle = accent;
     ctx.stroke();
@@ -2498,18 +2669,25 @@ export function drawScriptureOverlay(
   // Fullscreen worship gradient & golden solemn classic church layout
   if (overlay.layout === 'worshipGradient' || overlay.layout === 'goldClassic') {
     const isGold = overlay.layout === 'goldClassic';
-    const grad = ctx.createLinearGradient(0, 0, cw, ch);
-    if (isGold) {
-      grad.addColorStop(0, hexToRgba('#140D04', Math.min(1, alpha + 0.08)));
-      grad.addColorStop(0.5, hexToRgba('#2B1D09', Math.min(1, alpha + 0.06)));
-      grad.addColorStop(1, hexToRgba('#0E0904', Math.min(1, alpha + 0.08)));
+    const hasExplicitBg =
+      Boolean(overlay.backgroundImageUrl) ||
+      (Boolean(overlay.backgroundId) && overlay.backgroundId !== 'transparent');
+    if (hasExplicitBg) {
+      drawScriptureBgFill(ctx, 0, 0, cw, ch, overlay, '#111827', Math.min(1, alpha + 0.06), 0);
     } else {
-      grad.addColorStop(0, hexToRgba('#13072A', Math.min(1, alpha + 0.08)));
-      grad.addColorStop(0.5, hexToRgba('#2E1065', alpha));
-      grad.addColorStop(1, hexToRgba('#0B1120', Math.min(1, alpha + 0.08)));
+      const grad = ctx.createLinearGradient(0, 0, cw, ch);
+      if (isGold) {
+        grad.addColorStop(0, hexToRgba('#140D04', Math.min(1, alpha + 0.08)));
+        grad.addColorStop(0.5, hexToRgba('#2B1D09', Math.min(1, alpha + 0.06)));
+        grad.addColorStop(1, hexToRgba('#0E0904', Math.min(1, alpha + 0.08)));
+      } else {
+        grad.addColorStop(0, hexToRgba('#13072A', Math.min(1, alpha + 0.08)));
+        grad.addColorStop(0.5, hexToRgba('#2E1065', alpha));
+        grad.addColorStop(1, hexToRgba('#0B1120', Math.min(1, alpha + 0.08)));
+      }
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, cw, ch);
     }
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, cw, ch);
 
     const frameAccent = isGold ? '#F59E0B' : '#C084FC';
     if (isGold) {
@@ -2576,9 +2754,9 @@ export function drawScriptureOverlay(
   const bandH = Math.min(maxBandH, lines.length * lineH + titleSize * 2.1 + 26);
   const bandY = ch - bandH - ch * 0.05;
 
-  drawRoundedRectPath(ctx, bandX, bandY, bandW, bandH, Math.min(18, cw * 0.015));
-  ctx.fillStyle = hexToRgba('#0A0E16', alpha);
-  ctx.fill();
+  const bandRad = Math.min(18, cw * 0.015);
+  drawScriptureBgFill(ctx, bandX, bandY, bandW, bandH, overlay, '#0A0E16', alpha, bandRad);
+  drawRoundedRectPath(ctx, bandX, bandY, bandW, bandH, bandRad);
   ctx.lineWidth = Math.max(1.5, cw * 0.0014);
   ctx.strokeStyle = 'rgba(255,255,255,0.14)';
   ctx.stroke();

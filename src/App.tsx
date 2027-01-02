@@ -75,7 +75,6 @@ import Hls from 'hls.js';
 import { AudioFiltersModal } from './components/AudioFiltersModal';
 import { AudioMixer } from './components/AudioMixer';
 import { BibleHymnsModal } from './components/BibleHymnsModal';
-import { MessageLibraryModal } from './components/MessageLibraryModal';
 import { CameraHubModal } from './components/CameraHubModal';
 import { CameraReturnModal } from './components/CameraReturnModal';
 import { CanvasViewport } from './components/CanvasViewport';
@@ -437,7 +436,6 @@ export default function App() {
   const [showDevices, setShowDevices] = useState(false);
   const [showMultiview, setShowMultiview] = useState(false);
   const [showBible, setShowBible] = useState(false);
-  const [showMessageLibrary, setShowMessageLibrary] = useState(false);
   const [showLiveChat, setShowLiveChat] = useState(false);
   const [showFeedback, setShowFeedback] = useState(false);
   const [showProject, setShowProject] = useState(false);
@@ -481,6 +479,11 @@ export default function App() {
   const ownerAuth = useStudioOwnerAuth();
   const [showOwnerMenu, setShowOwnerMenu] = useState(false);
   const [showUsersModal, setShowUsersModal] = useState(false);
+  useEffect(() => {
+    if (!ownerAuth.isPrimaryAdmin && showUsersModal) {
+      setShowUsersModal(false);
+    }
+  }, [ownerAuth.isPrimaryAdmin, showUsersModal]);
   const [ownerMenuTab, setOwnerMenuTab] = useState<'members' | 'devices'>('members');
   const [revokingOthers, setRevokingOthers] = useState(false);
   const [newMemberEmail, setNewMemberEmail] = useState('');
@@ -862,9 +865,22 @@ export default function App() {
   const tvRecorderRef = useRef<MediaRecorder | null>(null);
   const tvPcmStopRef = useRef<(() => void) | null>(null);
   const tvFrameTimerRef = useRef<number | null>(null);
+  const tvFrameWorkerRef = useRef<Worker | null>(null);
+  const tvPushFrameRef = useRef<(() => void) | null>(null);
+  const tvFrameCountRef = useRef<number>(0);
+  const tvFpsTickRef = useRef<number>(0);
   const tvPingTimerRef = useRef<number | null>(null);
   const tvReconnectTimerRef = useRef<number | null>(null);
   const tvWantedOnAirRef = useRef(false);
+  const [tvFramesPerSec, setTvFramesPerSec] = useState<number>(0);
+  const [tvCaptureError, setTvCaptureError] = useState<string | null>(null);
+  const messageLiveAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [messageLiveAudio, setMessageLiveAudio] = useState<{
+    title: string;
+    artist: string;
+    url: string;
+    playing: boolean;
+  } | null>(null);
   const tvPlaylistVideoRef = useRef<HTMLVideoElement | null>(null);
   const tvPlaylistAudioCtxRef = useRef<AudioContext | null>(null);
   const tvPlaylistMediaSrcRef = useRef<MediaElementAudioSourceNode | null>(null);
@@ -924,6 +940,21 @@ export default function App() {
   useEffect(() => {
     effectiveRadioRoomIdRef.current = effectiveRadioRoomId;
   }, [effectiveRadioRoomId]);
+  const [tvStreamId, setTvStreamId] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem('jtstudio-tv-stream-id') || '';
+      return /^[A-Za-z0-9_-]{3,40}$/.test(saved) ? saved : '';
+    } catch {
+      return '';
+    }
+  });
+  const effectiveTvRoomId = /^[A-Za-z0-9_-]{3,40}$/.test(tvStreamId)
+    ? tvStreamId
+    : duplexRoomId;
+  const effectiveTvRoomIdRef = useRef<string>(effectiveTvRoomId);
+  useEffect(() => {
+    effectiveTvRoomIdRef.current = effectiveTvRoomId;
+  }, [effectiveTvRoomId]);
   const [duplexStatus, setDuplexStatus] = useState<
     'connecting' | 'connected' | 'offline'
   >('connecting');
@@ -2992,6 +3023,109 @@ export default function App() {
     [handleStartRadio, radioOnAir]
   );
 
+  const handleSendMessageAudioToRadio = useCallback(
+    (title: string, url: string, artist: string, audioBlob?: Blob | null) => {
+      let trackUrl = url;
+      let mediaId: string | undefined;
+      if (audioBlob) {
+        const ext = audioBlob.type.includes('wav')
+          ? 'wav'
+          : audioBlob.type.includes('ogg')
+            ? 'ogg'
+            : audioBlob.type.includes('mp4') || audioBlob.type.includes('m4a')
+              ? 'm4a'
+              : 'mp3';
+        const safeName = title.replace(/[^a-zA-Z0-9 _-]/g, '').slice(0, 60) || 'brochure';
+        const file = new File([audioBlob], `${safeName}.${ext}`, {
+          type: audioBlob.type || 'audio/mpeg',
+        });
+        const id = `rt-msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const stored = registerLocalMedia(file, 'audio', `radio-${id}`);
+        trackUrl = stored.url;
+        mediaId = stored.id;
+      }
+      const existing = radioTracksRef.current.find(
+        (t) => t.title === title && (t.externalUrl === url || (mediaId && t.mediaId === mediaId))
+      );
+      if (existing) {
+        handlePlayRadioTrackNow(existing.id);
+        showToast(`« ${title} » relancé sur la Radio !`, 'success');
+        return;
+      }
+      const newTrack: RadioTrack = {
+        id: `rt-msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        title,
+        artist: artist || 'Brochure / Lettre',
+        url: trackUrl,
+        mediaId,
+        externalUrl: mediaId ? undefined : url,
+      };
+      const next = [...radioTracksRef.current, newTrack];
+      radioTracksRef.current = next;
+      setRadioTracks(next);
+      autoDjTrackIdxRef.current = next.length - 1;
+      setRadioActiveTrackId(newTrack.id);
+      setRadioNowPlaying(newTrack.title);
+      if (radioOnAir && radioActiveSourceRef.current === 'autodj' && autoDjAudioRef.current) {
+        autoDjAudioRef.current.src = newTrack.url;
+        void autoDjCtxRef.current?.resume();
+        void autoDjAudioRef.current.play().catch(() => {});
+        if (radioWsRef.current?.readyState === WebSocket.OPEN) {
+          radioWsRef.current.send(
+            JSON.stringify({
+              type: 'radio:host-meta',
+              stationName: radioStationNameRef.current,
+              stationSlogan: radioStationSloganRef.current,
+              nowPlaying: newTrack.title,
+            })
+          );
+        }
+      } else {
+        handleStartRadio('autodj');
+      }
+      showToast(`Audio « ${title} » envoyé sur la Radio !`, 'success');
+    },
+    [handlePlayRadioTrackNow, handleStartRadio, radioOnAir, showToast]
+  );
+
+  const handlePlayMessageAudioLive = useCallback(
+    (title: string, audioUrl: string, artist: string) => {
+      const el = messageLiveAudioRef.current;
+      if (!el) return;
+      try {
+        el.src = audioUrl;
+        el.crossOrigin = 'anonymous';
+        audioEngineRef.current?.resume();
+        audioEngineRef.current?.attachMediaElement('message-live', el, 0.95, false);
+        void el
+          .play()
+          .then(() => {
+            setMessageLiveAudio({ title, artist, url: audioUrl, playing: true });
+            showToast(`Audio « ${title} » lancé en Direct (Régie & TV) !`, 'success');
+          })
+          .catch(() => {
+            showToast(
+              'Lecture audio bloquée par le navigateur : cliquez sur Lecture dans le lecteur en bas.',
+              'info'
+            );
+            setMessageLiveAudio({ title, artist, url: audioUrl, playing: false });
+          });
+      } catch {
+        showToast('Impossible de lancer cet audio en direct.', 'error');
+      }
+    },
+    [showToast]
+  );
+
+  const handleStopMessageAudioLive = useCallback(() => {
+    const el = messageLiveAudioRef.current;
+    if (el) {
+      el.pause();
+      el.currentTime = 0;
+    }
+    setMessageLiveAudio(null);
+  }, []);
+
   const handleToggleRadioLoop = useCallback(() => {
     setRadioLoop((prev) => !prev);
   }, []);
@@ -3163,7 +3297,10 @@ export default function App() {
       lastTvOverlaySigRef.current = sig;
       syncTvMeta({ streamOverlay: overlay });
     }
-  }, [programScene, tvOnAir, tvBroadcastMode, getProgramStreamOverlay, syncTvMeta]);
+    if (tvBroadcastMode === 'program') {
+      tvPushFrameRef.current?.();
+    }
+  }, [programScene, liveScripture, tvOnAir, tvBroadcastMode, getProgramStreamOverlay, syncTvMeta]);
 
   // Keep broadcast Studio PC awake 24/7 while TV or Radio is ON AIR
   useEffect(() => {
@@ -3462,6 +3599,16 @@ export default function App() {
       window.clearInterval(tvFrameTimerRef.current);
       tvFrameTimerRef.current = null;
     }
+    if (tvFrameWorkerRef.current) {
+      try {
+        tvFrameWorkerRef.current.terminate();
+      } catch {
+        // ignore
+      }
+      tvFrameWorkerRef.current = null;
+    }
+    tvPushFrameRef.current = null;
+    setTvFramesPerSec(0);
     if (tvPcmStopRef.current) {
       tvPcmStopRef.current();
       tvPcmStopRef.current = null;
@@ -3525,6 +3672,11 @@ export default function App() {
         return { width: 1280, height: 720, quality: 0.8, intervalMs: 66 };
       };
       let busyEncoding = false;
+      let corsWarned = false;
+      tvFrameCountRef.current = 0;
+      tvFpsTickRef.current = performance.now();
+      setTvCaptureError(null);
+
       const pushFrame = () => {
         if (busyEncoding || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 1024 * 1024) {
           return;
@@ -3532,48 +3684,116 @@ export default function App() {
         const profile = getTvProfile(tvBitrateKbpsRef.current);
         const mode = tvBroadcastModeRef.current;
 
-        if (mode === 'playlist') {
-          const vid = tvPlaylistVideoRef.current;
-          if (!vid || vid.readyState < 2 || !vid.videoWidth || !vid.videoHeight) return;
-          const outW = profile.width;
-          const outH = Math.round((outW * 9) / 16);
-          if (snapCanvas.width !== outW || snapCanvas.height !== outH) {
-            snapCanvas.width = outW;
-            snapCanvas.height = outH;
+        try {
+          if (mode === 'playlist') {
+            const vid = tvPlaylistVideoRef.current;
+            if (!vid || vid.readyState < 2 || !vid.videoWidth || !vid.videoHeight) return;
+            const outW = profile.width;
+            const outH = Math.round((outW * 9) / 16);
+            if (snapCanvas.width !== outW || snapCanvas.height !== outH) {
+              snapCanvas.width = outW;
+              snapCanvas.height = outH;
+            }
+            const sctx = snapCanvas.getContext('2d');
+            if (!sctx) return;
+            sctx.fillStyle = '#000000';
+            sctx.fillRect(0, 0, outW, outH);
+            const ratio = Math.min(outW / vid.videoWidth, outH / vid.videoHeight);
+            const dw = vid.videoWidth * ratio;
+            const dh = vid.videoHeight * ratio;
+            sctx.drawImage(vid, (outW - dw) / 2, (outH - dh) / 2, dw, dh);
+          } else {
+            const src = programCanvasRef.current;
+            if (!src || !src.width || !src.height) return;
+            const scaleH = Math.round((src.height / src.width) * profile.width);
+            if (snapCanvas.width !== profile.width || snapCanvas.height !== scaleH) {
+              snapCanvas.width = profile.width;
+              snapCanvas.height = Math.max(120, scaleH);
+            }
+            const sctx = snapCanvas.getContext('2d');
+            if (!sctx) return;
+            sctx.drawImage(src, 0, 0, snapCanvas.width, snapCanvas.height);
           }
-          const sctx = snapCanvas.getContext('2d');
-          if (!sctx) return;
-          sctx.fillStyle = '#000000';
-          sctx.fillRect(0, 0, outW, outH);
-          const ratio = Math.min(outW / vid.videoWidth, outH / vid.videoHeight);
-          const dw = vid.videoWidth * ratio;
-          const dh = vid.videoHeight * ratio;
-          sctx.drawImage(vid, (outW - dw) / 2, (outH - dh) / 2, dw, dh);
-        } else {
-          const src = programCanvasRef.current;
-          if (!src || !src.width || !src.height) return;
-          const scaleH = Math.round((src.height / src.width) * profile.width);
-          if (snapCanvas.width !== profile.width || snapCanvas.height !== scaleH) {
-            snapCanvas.width = profile.width;
-            snapCanvas.height = Math.max(120, scaleH);
-          }
-          const sctx = snapCanvas.getContext('2d');
-          if (!sctx) return;
-          sctx.drawImage(src, 0, 0, snapCanvas.width, snapCanvas.height);
-        }
 
-        busyEncoding = true;
-        snapCanvas.toBlob(
-          (blob) => {
-            busyEncoding = false;
-            if (!blob || ws.readyState !== WebSocket.OPEN) return;
-            void blob.arrayBuffer().then((ab) => {
-              sendTaggedBinary(ws, 0x02, new Uint8Array(ab));
-            });
-          },
-          'image/jpeg',
-          profile.quality
-        );
+          busyEncoding = true;
+          snapCanvas.toBlob(
+            (blob) => {
+              busyEncoding = false;
+              if (!blob || ws.readyState !== WebSocket.OPEN) return;
+              if (corsWarned) {
+                corsWarned = false;
+                setTvCaptureError(null);
+              }
+              tvFrameCountRef.current += 1;
+              const now = performance.now();
+              if (now - tvFpsTickRef.current >= 1500) {
+                const fps = Math.round(
+                  (tvFrameCountRef.current * 1000) / (now - tvFpsTickRef.current)
+                );
+                setTvFramesPerSec(fps);
+                tvFrameCountRef.current = 0;
+                tvFpsTickRef.current = now;
+              }
+              void blob.arrayBuffer().then((ab) => {
+                sendTaggedBinary(ws, 0x02, new Uint8Array(ab));
+              });
+            },
+            'image/jpeg',
+            profile.quality
+          );
+        } catch (err) {
+          busyEncoding = false;
+          const msg = err instanceof Error ? err.message : String(err);
+          const isCors = /tainted|SecurityError|cross-origin/i.test(msg);
+          if (!corsWarned) {
+            corsWarned = true;
+            setTvCaptureError(
+              isCors
+                ? 'Une image ou vidéo externe bloque la capture directe (CORS). Retirez la source externe ou importez le fichier localement.'
+                : `Erreur de capture Direct TV : ${msg}`
+            );
+          }
+        }
+      };
+
+      tvPushFrameRef.current = pushFrame;
+
+      const startFrameTicker = (intervalMs: number) => {
+        if (tvFrameTimerRef.current) {
+          window.clearInterval(tvFrameTimerRef.current);
+          tvFrameTimerRef.current = null;
+        }
+        if (tvFrameWorkerRef.current) {
+          try {
+            tvFrameWorkerRef.current.terminate();
+          } catch {
+            // ignore
+          }
+          tvFrameWorkerRef.current = null;
+        }
+        // Use an inline Blob Web Worker so switching to the ?tv= tab does not throttle frames
+        try {
+          const workerCode = `
+            let t = null;
+            self.onmessage = function(e) {
+              if (e.data && e.data.cmd === 'start') {
+                if (t) clearInterval(t);
+                t = setInterval(() => self.postMessage(1), e.data.ms || 90);
+              } else if (e.data && e.data.cmd === 'stop') {
+                if (t) { clearInterval(t); t = null; }
+              }
+            };
+          `;
+          const blob = new Blob([workerCode], { type: 'application/javascript' });
+          const workerUrl = URL.createObjectURL(blob);
+          const worker = new Worker(workerUrl);
+          URL.revokeObjectURL(workerUrl);
+          worker.onmessage = () => pushFrame();
+          worker.postMessage({ cmd: 'start', ms: intervalMs });
+          tvFrameWorkerRef.current = worker;
+        } catch {
+          tvFrameTimerRef.current = window.setInterval(pushFrame, intervalMs);
+        }
       };
 
       ws.onopen = () => {
@@ -3584,10 +3804,11 @@ export default function App() {
         setTvWsStatus('connected');
         const mode = tvBroadcastModeRef.current;
         const list = tvVideoPlaylistRef.current;
+        const targetRoomId = effectiveTvRoomIdRef.current;
         ws.send(
           JSON.stringify({
             type: 'tv:host-start',
-            roomId: duplexRoomId,
+            roomId: targetRoomId,
             channelName: tvChannelNameRef.current,
             channelSlogan: tvChannelSloganRef.current,
             nowPlaying: tvNowPlayingRef.current,
@@ -3595,7 +3816,7 @@ export default function App() {
             sampleRate: TARGET_RATE,
             broadcastMode: mode,
             programSchedule: list.map((v) => v.title).slice(0, 30),
-            streamOverlay: programStreamOverlayRef.current,
+            streamOverlay: mode === 'program' ? programStreamOverlayRef.current : null,
           })
         );
 
@@ -3619,11 +3840,10 @@ export default function App() {
         // Attach universal PCM audio tap for active mode
         attachTvAudioTap(ws, mode);
 
-        // Push live video frames immediately & continuously
+        // Push live video frames immediately & continuously (unthrottled in background tabs)
         pushFrame();
         const profile = getTvProfile(tvBitrateKbpsRef.current);
-        if (tvFrameTimerRef.current) window.clearInterval(tvFrameTimerRef.current);
-        tvFrameTimerRef.current = window.setInterval(pushFrame, profile.intervalMs);
+        startFrameTicker(profile.intervalMs);
 
         setTvOnAir(true);
         if (!isReconnect) {
@@ -3675,23 +3895,57 @@ export default function App() {
         }
       };
     },
-    [attachTvAudioTap, duplexRoomId, playTvVideoById, sendTaggedBinary, showToast, teardownTvConnection]
+    [attachTvAudioTap, playTvVideoById, sendTaggedBinary, showToast, teardownTvConnection]
   );
 
-  const handleStartTvChannel = useCallback(() => {
-    handleStopTvChannel(true);
-    if (tvBroadcastModeRef.current === 'playlist') {
-      if (tvVideoPlaylistRef.current.length === 0) {
-        showToast('Ajoutez au moins une vidéo dans le Programme TV.', 'error');
+  const handleStartTvChannel = useCallback(
+    (forceMode?: TvBroadcastMode) => {
+      handleStopTvChannel(true);
+      let modeToUse: TvBroadcastMode = forceMode || tvBroadcastModeRef.current;
+      // Fallback automatically to Direct Écran if playlist is empty
+      if (modeToUse === 'playlist' && tvVideoPlaylistRef.current.length === 0) {
+        modeToUse = 'program';
+        showToast('Programme vidéo vide : bascule automatique sur l’Écran Direct (Régie).', 'info');
+      }
+      if (modeToUse !== tvBroadcastModeRef.current) {
+        setTvBroadcastMode(modeToUse);
+        tvBroadcastModeRef.current = modeToUse;
+      }
+      if (modeToUse === 'program' && !programCanvasRef.current) {
+        showToast('Écran Direct introuvable.', 'error');
         return;
       }
-    } else if (!programCanvasRef.current) {
-      showToast('Écran Direct introuvable.', 'error');
-      return;
-    }
-    tvWantedOnAirRef.current = true;
-    openTvSocket(false);
-  }, [handleStopTvChannel, openTvSocket, showToast]);
+      tvWantedOnAirRef.current = true;
+      openTvSocket(false);
+    },
+    [handleStopTvChannel, openTvSocket, showToast]
+  );
+
+  const handleUpdateTvStreamId = useCallback(
+    (nextId: string) => {
+      const clean = nextId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+      if (clean && clean.length < 3) {
+        showToast('L’identifiant TV doit contenir au moins 3 caractères.', 'error');
+        return;
+      }
+      setTvStreamId(clean);
+      try {
+        if (clean) localStorage.setItem('jtstudio-tv-stream-id', clean);
+        else localStorage.removeItem('jtstudio-tv-stream-id');
+      } catch {
+        // ignore
+      }
+      const resolved = clean || duplexRoomId;
+      effectiveTvRoomIdRef.current = resolved;
+      showToast(`Identifiant TV mis à jour : ${resolved}`, 'success');
+      if (tvOnAir) {
+        tvWantedOnAirRef.current = true;
+        teardownTvConnection(false);
+        openTvSocket(false);
+      }
+    },
+    [duplexRoomId, openTvSocket, showToast, teardownTvConnection, tvOnAir]
+  );
 
   const handleChangeTvMode = useCallback(
     (mode: TvBroadcastMode) => {
@@ -3714,6 +3968,7 @@ export default function App() {
         tvPlaylistVideoRef.current?.pause();
         setTvNowPlaying('Émission en direct (Régie)');
         tvNowPlayingRef.current = 'Émission en direct (Régie)';
+        setTvCaptureError(null);
       }
 
       // Hot-switch audio tap live with zero viewer disconnect
@@ -3722,7 +3977,11 @@ export default function App() {
         syncTvMeta({
           broadcastMode: mode,
           nowPlaying: mode === 'program' ? 'Émission en direct (Régie)' : tvNowPlayingRef.current,
+          streamOverlay: mode === 'program' ? programStreamOverlayRef.current : null,
         });
+        if (mode === 'program') {
+          tvPushFrameRef.current?.();
+        }
         showToast(
           mode === 'program'
             ? 'TV basculée sur l’Écran Direct (Régie)'
@@ -4095,6 +4354,13 @@ export default function App() {
       if (radioPcmStopRef.current) radioPcmStopRef.current();
       if (tvPcmStopRef.current) tvPcmStopRef.current();
       if (tvFrameTimerRef.current) window.clearInterval(tvFrameTimerRef.current);
+      if (tvFrameWorkerRef.current) {
+        try {
+          tvFrameWorkerRef.current.terminate();
+        } catch {
+          // ignore
+        }
+      }
       try {
         radioRecorderRef.current?.stop();
       } catch {
@@ -9958,13 +10224,8 @@ export default function App() {
           hideOnWide: true,
         },
         {
-          label: 'Bible & Cantiques',
+          label: 'Bible, Cantiques & Brochures',
           action: () => setShowBible(true),
-          hideOnWide: true,
-        },
-        {
-          label: 'Brochures & Lettres',
-          action: () => setShowMessageLibrary(true),
           hideOnWide: true,
         },
         {
@@ -11650,20 +11911,10 @@ export default function App() {
                 ? 'border-[#22C55E]/60 bg-[#16A34A]/20 text-[#86EFAC]'
                 : 'border-[#262B34] bg-[#181C22] text-[#CBD5E1] hover:text-white'
             }`}
-            title="Ouvrir la Bible (LSG 1910) et le recueil de cantiques"
+            title="Bible, Cantiques, Brochures (Fr. Branham) & Lettres circulaires (Fr. Frank) + 25 fonds"
           >
             <BookOpen className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Bible</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowMessageLibrary(true)}
-            className="flex min-h-[36px] lg:min-h-[28px] items-center gap-1.5 rounded-md border border-[#262B34] bg-[#181C22] px-2.5 text-xs font-medium text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white transition-colors whitespace-nowrap shrink-0"
-            title="Brochures de Fr. William M. Branham & Lettres circulaires de Fr. Ewald Frank (hors ligne)"
-          >
-            <FileText className="h-3.5 w-3.5 text-[#60A5FA]" />
-            <span className="hidden sm:inline">Brochures</span>
           </button>
 
           <button
@@ -12148,6 +12399,23 @@ export default function App() {
             setShowSettings(false);
             setShowHistory(true);
           }}
+          tvRoomId={effectiveTvRoomId}
+          defaultTvRoomId={duplexRoomId}
+          tvOnAir={tvOnAir}
+          tvWsStatus={tvWsStatus}
+          tvBroadcastMode={tvBroadcastMode}
+          tvBitrateKbps={tvBitrateKbps}
+          tvViewers={tvViewers}
+          tvFramesPerSec={tvFramesPerSec}
+          tvCaptureError={tvCaptureError}
+          tvAudioToRadio={tvAudioToRadio}
+          onUpdateTvStreamId={handleUpdateTvStreamId}
+          onUpdateTvChannel={handleUpdateTvChannel}
+          onChangeTvMode={handleChangeTvMode}
+          onStartTvProgram={() => handleStartTvChannel('program')}
+          onStopTv={() => handleStopTvChannel(false)}
+          onToggleTvAudioToRadio={handleToggleTvAudioToRadio}
+          onOpenTvModal={() => setShowTvChannel(true)}
           onResetStudio={handleResetStudio}
           onClose={() => setShowSettings(false)}
         />
@@ -12242,10 +12510,10 @@ export default function App() {
         <FeedbackModal onClose={() => setShowFeedback(false)} />
       )}
 
-      {showUsersModal && (
+      {showUsersModal && ownerAuth.isPrimaryAdmin && (
         <UserManagementModal
           radioRoomId={effectiveRadioRoomId}
-          tvRoomId={duplexRoomId}
+          tvRoomId={effectiveTvRoomId}
           camRoomId={duplexRoomId}
           onNotify={showToast}
           onClose={() => setShowUsersModal(false)}
@@ -12387,49 +12655,11 @@ export default function App() {
           }}
           pendingVoiceRef={pendingVoiceRef}
           onDismissPendingVoice={() => setPendingVoiceRef(null)}
+          onPlayAudioLive={handlePlayMessageAudioLive}
+          onSendAudioToRadio={handleSendMessageAudioToRadio}
           onClose={() => setShowBible(false)}
         />
       )}
-
-      <MessageLibraryModal
-        isOpen={showMessageLibrary}
-        onClose={() => setShowMessageLibrary(false)}
-        onProjectToPreview={(reference, text) => {
-          setPreviewScripture({
-            mode: 'bible',
-            title: reference,
-            subtitle: 'Extrait hors ligne',
-            body: text,
-            layout: 'lowerThird',
-            fontFamily: 'Plus Jakarta Sans',
-            fontSize: 32,
-            bgOpacity: 0.85,
-            accentColor: '#3B82F6',
-          });
-          setShowMessageLibrary(false);
-          showToast(
-            'Extrait prêt en aperçu. Appuyez sur Transition pour diffuser en direct.',
-            'info'
-          );
-        }}
-        onProjectToLive={(reference, text) => {
-          const overlay = {
-            mode: 'bible' as const,
-            title: reference,
-            subtitle: 'Extrait hors ligne',
-            body: text,
-            layout: 'lowerThird' as const,
-            fontFamily: 'Plus Jakarta Sans' as const,
-            fontSize: 32,
-            bgOpacity: 0.85,
-            accentColor: '#3B82F6',
-          };
-          setPreviewScripture(overlay);
-          setLiveScripture(overlay);
-          setShowMessageLibrary(false);
-          showToast('Extrait affiché en Direct !', 'success');
-        }}
-      />
 
       {showMultiview && (
         <MultiviewWall
@@ -12535,7 +12765,12 @@ export default function App() {
 
       {showTvChannel && (
         <TvChannelModal
-          roomId={duplexRoomId}
+          roomId={effectiveTvRoomId}
+          defaultRoomId={duplexRoomId}
+          onUpdateStreamId={handleUpdateTvStreamId}
+          framesPerSec={tvFramesPerSec}
+          captureError={tvCaptureError}
+          onForceStartProgram={() => handleStartTvChannel('program')}
           isOnAir={tvOnAir}
           wsStatus={tvWsStatus}
           audioLevel={tvAudioLevel}
@@ -12565,7 +12800,7 @@ export default function App() {
           onUpdateVideo={handleUpdateTvVideo}
           onPlayVideoNow={handlePlayTvVideoNow}
           onUpdateChannel={handleUpdateTvChannel}
-          onStartTv={handleStartTvChannel}
+          onStartTv={() => handleStartTvChannel()}
           onStopTv={() => handleStopTvChannel(false)}
           onOpenRadio={() => setShowRadio(true)}
           onClose={() => setShowTvChannel(false)}
@@ -12721,6 +12956,53 @@ export default function App() {
         crossOrigin="anonymous"
         className="hidden"
       />
+
+      {/* Hidden brochure/letter live audio routed into StudioAudioEngine master bus */}
+      <audio
+        ref={messageLiveAudioRef}
+        crossOrigin="anonymous"
+        onPlay={() =>
+          setMessageLiveAudio((cur) => (cur ? { ...cur, playing: true } : cur))
+        }
+        onPause={() =>
+          setMessageLiveAudio((cur) => (cur ? { ...cur, playing: false } : cur))
+        }
+        onEnded={() => setMessageLiveAudio(null)}
+        className="hidden"
+      />
+
+      {/* Compact live audio bar while a brochure/letter audio plays in Direct */}
+      {messageLiveAudio && (
+        <div className="fixed bottom-3 left-1/2 z-[70] flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-[#F59E0B]/60 bg-[#12161E]/95 px-4 py-2 text-xs text-white shadow-2xl backdrop-blur">
+          <span className="h-2 w-2 rounded-full bg-[#F59E0B] animate-pulse shrink-0" />
+          <span className="max-w-[200px] truncate font-semibold">
+            {messageLiveAudio.title}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              const el = messageLiveAudioRef.current;
+              if (!el) return;
+              if (el.paused) {
+                audioEngineRef.current?.resume();
+                void el.play().catch(() => {});
+              } else {
+                el.pause();
+              }
+            }}
+            className="rounded-full bg-[#F59E0B] px-2.5 py-0.5 text-[10px] font-bold text-[#0A0C0F] hover:bg-[#FBBF24]"
+          >
+            {messageLiveAudio.playing ? 'Pause' : 'Lecture'}
+          </button>
+          <button
+            type="button"
+            onClick={handleStopMessageAudioLive}
+            className="rounded-full border border-white/15 bg-white/10 px-2 py-0.5 text-[10px] text-[#FCA5A5] hover:bg-[#E53935] hover:text-white"
+          >
+            Arrêter
+          </button>
+        </div>
+      )}
 
       <OfflineIndicator />
     </div>

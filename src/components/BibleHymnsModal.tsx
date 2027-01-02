@@ -7,8 +7,11 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileText,
   Highlighter,
+  ImagePlus,
   Loader2,
+  Mail,
   Mic,
   MicOff,
   Music,
@@ -49,6 +52,14 @@ import {
   saveCustomCollections,
 } from '../data/hymnsOfflineStore';
 import {
+  SCRIPTURE_BACKGROUNDS,
+  SCRIPTURE_BACKGROUND_CATEGORIES,
+  ScriptureBackgroundCategory,
+  getScriptureBackgroundById,
+} from '../data/scriptureBackgrounds';
+import { MessageDocument } from '../data/messageLibrary';
+import { MessageLibraryPanel } from './MessageLibraryPanel';
+import {
   ScriptureLayoutMode,
   ScriptureOverlayState,
   TextFontFamily,
@@ -82,6 +93,14 @@ interface BibleHymnsModalProps {
   onToggleVoice: () => void;
   pendingVoiceRef: ParsedBibleRef | null;
   onDismissPendingVoice: () => void;
+  initialTab?: 'bible' | 'hymns' | 'brochures' | 'letters';
+  onPlayAudioLive?: (title: string, audioUrl: string, artist: string) => void;
+  onSendAudioToRadio?: (
+    title: string,
+    audioUrl: string,
+    artist: string,
+    audioBlob?: Blob | null
+  ) => void;
   onClose: () => void;
 }
 
@@ -163,9 +182,17 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
   onToggleVoice,
   pendingVoiceRef,
   onDismissPendingVoice,
+  initialTab,
+  onPlayAudioLive,
+  onSendAudioToRadio,
   onClose,
 }) => {
-  const [tab, setTab] = useState<'bible' | 'hymns'>('bible');
+  const [tab, setTab] = useState<'bible' | 'hymns' | 'brochures' | 'letters'>(
+    initialTab || 'bible'
+  );
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
 
   // Projection style controls
   const [layout, setLayout] = useState<ScriptureLayoutMode>(
@@ -189,6 +216,48 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
   const [highlightColor, setHighlightColor] = useState<string>(
     liveScripture?.highlightColor || previewScripture?.highlightColor || '#FACC15'
   );
+  const [backgroundId, setBackgroundId] = useState<string>(() => {
+    if (liveScripture?.backgroundId) return liveScripture.backgroundId;
+    if (previewScripture?.backgroundId) return previewScripture.backgroundId;
+    try {
+      return localStorage.getItem('jtstudio-scripture-bg') || 'transparent';
+    } catch {
+      return 'transparent';
+    }
+  });
+  const [backgroundCategory, setBackgroundCategory] =
+    useState<ScriptureBackgroundCategory>('tous');
+  const [backgroundImageUrl, setBackgroundImageUrl] = useState<string>(
+    liveScripture?.backgroundImageUrl ||
+      previewScripture?.backgroundImageUrl ||
+      ''
+  );
+  const bgImageInputRef = useRef<HTMLInputElement | null>(null);
+  const [stagedMessageOverlay, setStagedMessageOverlay] =
+    useState<ScriptureOverlayState | null>(null);
+  const [selectedMessageDoc, setSelectedMessageDoc] =
+    useState<{ doc: MessageDocument; idx: number } | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('jtstudio-scripture-bg', backgroundId);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [backgroundId]);
+
+  const activeBgPreset = useMemo(
+    () => getScriptureBackgroundById(backgroundId),
+    [backgroundId]
+  );
+
+  const filteredBackgrounds = useMemo(() => {
+    if (backgroundCategory === 'tous') return SCRIPTURE_BACKGROUNDS;
+    return SCRIPTURE_BACKGROUNDS.filter(
+      (b) => b.category === backgroundCategory
+    );
+  }, [backgroundCategory]);
+
   const previewTextRef = useRef<HTMLParagraphElement | null>(null);
 
   // Bible versions state (8 built-in online versions + user-added API or local JSON versions)
@@ -781,6 +850,8 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
       fontSize,
       bgOpacity,
       accentColor,
+      backgroundId,
+      backgroundImageUrl: backgroundImageUrl || undefined,
       highlightText: highlightText.trim() || undefined,
       highlightColor,
       items,
@@ -816,6 +887,8 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     fontSize,
     bgOpacity,
     accentColor,
+    backgroundId,
+    backgroundImageUrl,
     highlightText,
     highlightColor,
     useCustomRect,
@@ -874,6 +947,8 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
       fontSize,
       bgOpacity,
       accentColor,
+      backgroundId,
+      backgroundImageUrl: backgroundImageUrl || undefined,
       highlightText: highlightText.trim() || undefined,
       highlightColor,
       items,
@@ -896,6 +971,8 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     fontSize,
     bgOpacity,
     accentColor,
+    backgroundId,
+    backgroundImageUrl,
     highlightText,
     highlightColor,
     useCustomRect,
@@ -909,7 +986,155 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     cropLeft,
   ]);
 
-  const stagedOverlay = tab === 'bible' ? stagedBibleOverlay : stagedHymnOverlay;
+  const computedMessageOverlay = useMemo<ScriptureOverlayState | null>(() => {
+    if (!selectedMessageDoc) return stagedMessageOverlay;
+    const { doc, idx } = selectedMessageDoc;
+    const paragraphs = doc.paragraphs.length > 0 ? doc.paragraphs : [doc.title];
+    const safeIdx = Math.max(0, Math.min(idx, paragraphs.length - 1));
+    const isFrank = doc.author === 'frank';
+    const subtitleParts = [
+      isFrank ? 'Fr. Ewald Frank — Lettre circulaire' : 'Fr. William Branham',
+      doc.code || undefined,
+      doc.year || undefined,
+      `§${safeIdx + 1}/${paragraphs.length}`,
+    ].filter(Boolean);
+    return {
+      mode: isFrank ? 'letter' : 'brochure',
+      title: doc.title,
+      subtitle: subtitleParts.join(' · '),
+      body: paragraphs[safeIdx],
+      layout,
+      fontFamily,
+      fontSize,
+      bgOpacity,
+      accentColor,
+      backgroundId,
+      backgroundImageUrl: backgroundImageUrl || undefined,
+      highlightText: highlightText.trim() || undefined,
+      highlightColor,
+      items: paragraphs.map((p, pIdx) => ({
+        label: doc.title,
+        subtitle: `§${pIdx + 1}/${paragraphs.length}${doc.code ? ` · ${doc.code}` : ''}`,
+        body: p,
+      })),
+      activeIndex: safeIdx,
+      customRect: useCustomRect
+        ? { x: rectX, y: rectY, width: rectW, height: rectH }
+        : undefined,
+      crop:
+        cropTop > 0 || cropRight > 0 || cropBottom > 0 || cropLeft > 0
+          ? { top: cropTop, right: cropRight, bottom: cropBottom, left: cropLeft }
+          : undefined,
+    };
+  }, [
+    selectedMessageDoc,
+    stagedMessageOverlay,
+    layout,
+    fontFamily,
+    fontSize,
+    bgOpacity,
+    accentColor,
+    backgroundId,
+    backgroundImageUrl,
+    highlightText,
+    highlightColor,
+    useCustomRect,
+    rectX,
+    rectY,
+    rectW,
+    rectH,
+    cropTop,
+    cropRight,
+    cropBottom,
+    cropLeft,
+  ]);
+
+  const stagedOverlay =
+    tab === 'bible'
+      ? stagedBibleOverlay
+      : tab === 'hymns'
+        ? stagedHymnOverlay
+        : computedMessageOverlay;
+
+  const handleSelectMessageParagraph = useCallback(
+    (doc: MessageDocument, paragraphIdx: number) => {
+      setSelectedMessageDoc({ doc, idx: paragraphIdx });
+      const paragraphs = doc.paragraphs.length > 0 ? doc.paragraphs : [doc.title];
+      const safeIdx = Math.max(0, Math.min(paragraphIdx, paragraphs.length - 1));
+      const isFrank = doc.author === 'frank';
+      const subtitleParts = [
+        isFrank ? 'Fr. Ewald Frank — Lettre circulaire' : 'Fr. William Branham',
+        doc.code || undefined,
+        doc.year || undefined,
+        `§${safeIdx + 1}/${paragraphs.length}`,
+      ].filter(Boolean);
+      const nextOverlay: ScriptureOverlayState = {
+        mode: isFrank ? 'letter' : 'brochure',
+        title: doc.title,
+        subtitle: subtitleParts.join(' · '),
+        body: paragraphs[safeIdx],
+        layout,
+        fontFamily,
+        fontSize,
+        bgOpacity,
+        accentColor,
+        backgroundId,
+        backgroundImageUrl: backgroundImageUrl || undefined,
+        highlightText: highlightText.trim() || undefined,
+        highlightColor,
+        items: paragraphs.map((p, pIdx) => ({
+          label: doc.title,
+          subtitle: `§${pIdx + 1}/${paragraphs.length}${doc.code ? ` · ${doc.code}` : ''}`,
+          body: p,
+        })),
+        activeIndex: safeIdx,
+        customRect: useCustomRect
+          ? { x: rectX, y: rectY, width: rectW, height: rectH }
+          : undefined,
+        crop:
+          cropTop > 0 || cropRight > 0 || cropBottom > 0 || cropLeft > 0
+            ? { top: cropTop, right: cropRight, bottom: cropBottom, left: cropLeft }
+            : undefined,
+      };
+      setStagedMessageOverlay(nextOverlay);
+      onSetPreview(nextOverlay);
+    },
+    [
+      layout,
+      fontFamily,
+      fontSize,
+      bgOpacity,
+      accentColor,
+      backgroundId,
+      backgroundImageUrl,
+      highlightText,
+      highlightColor,
+      useCustomRect,
+      rectX,
+      rectY,
+      rectW,
+      rectH,
+      cropTop,
+      cropRight,
+      cropBottom,
+      cropLeft,
+      onSetPreview,
+    ]
+  );
+
+  const handleUploadBgImage = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith('image/')) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setBackgroundImageUrl(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
 
   // Keep Preview monitor gently synchronized whenever operator stages content inside this modal
   useEffect(() => {
@@ -926,6 +1151,8 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
     fontSize,
     bgOpacity,
     accentColor,
+    backgroundId,
+    backgroundImageUrl,
     highlightText,
     highlightColor,
     useCustomRect,
@@ -1040,7 +1267,7 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#232830] px-4 py-3 sm:px-5">
           <div className="flex items-center gap-3">
-            <div className="flex rounded-lg border border-[#2C333F] bg-[#0D0F12] p-0.5">
+            <div className="flex flex-wrap rounded-lg border border-[#2C333F] bg-[#0D0F12] p-0.5">
               <button
                 type="button"
                 onClick={() => setTab('bible')}
@@ -1064,6 +1291,30 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
               >
                 <Music className="h-3.5 w-3.5" />
                 <span>Cantiques ({hymns.length})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('brochures')}
+                className={`flex min-h-[34px] items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition-colors ${
+                  tab === 'brochures'
+                    ? 'bg-[#F59E0B] text-[#0A0C0F]'
+                    : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                <FileText className="h-3.5 w-3.5" />
+                <span>Brochures</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('letters')}
+                className={`flex min-h-[34px] items-center gap-1.5 rounded-md px-3 text-xs font-semibold transition-colors ${
+                  tab === 'letters'
+                    ? 'bg-[#22C55E] text-[#052E16]'
+                    : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                <Mail className="h-3.5 w-3.5" />
+                <span>Lettres</span>
               </button>
             </div>
           </div>
@@ -1740,7 +1991,7 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                   </button>
                 </div>
               </div>
-            ) : (
+            ) : tab === 'hymns' ? (
               /* HYMNS TAB */
               <div className="flex flex-1 flex-col min-h-0">
                 {editingHymn ? (
@@ -2190,6 +2441,20 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                   </>
                 )}
               </div>
+            ) : tab === 'brochures' ? (
+              <MessageLibraryPanel
+                author="branham"
+                onSelectParagraph={handleSelectMessageParagraph}
+                onPlayAudioLive={onPlayAudioLive}
+                onSendAudioToRadio={onSendAudioToRadio}
+              />
+            ) : (
+              <MessageLibraryPanel
+                author="frank"
+                onSelectParagraph={handleSelectMessageParagraph}
+                onPlayAudioLive={onPlayAudioLive}
+                onSendAudioToRadio={onSendAudioToRadio}
+              />
             )}
           </div>
 
@@ -2209,11 +2474,18 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
               </div>
 
               <div
-                className={`relative flex min-h-[140px] flex-col justify-center rounded-xl border border-[#262B34] p-4 ${
-                  layout === 'fullscreen'
-                    ? 'bg-gradient-to-br from-[#090D16] to-[#111827]'
-                    : 'bg-[#090B0E]'
-                }`}
+                className="relative flex min-h-[140px] flex-col justify-center overflow-hidden rounded-xl border border-[#262B34] p-4"
+                style={
+                  backgroundImageUrl
+                    ? {
+                        backgroundImage: `linear-gradient(rgba(5,8,15,0.45), rgba(5,8,15,0.55)), url("${backgroundImageUrl}")`,
+                        backgroundSize: 'cover',
+                        backgroundPosition: 'center',
+                      }
+                    : activeBgPreset.id !== 'transparent'
+                      ? { background: activeBgPreset.cssGradient }
+                      : { background: '#090B0E' }
+                }
               >
                 {stagedOverlay ? (
                   <div
@@ -2357,6 +2629,93 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                       {item.label}
                     </button>
                   ))}
+                </div>
+              </div>
+
+              {/* 25+ Selectable Backgrounds Picker */}
+              <div className="space-y-2 rounded-lg border border-[#232830] bg-[#0F131A] p-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-[11px] font-semibold text-[#E2E8F0]">
+                    Fonds de projection ({SCRIPTURE_BACKGROUNDS.length})
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      ref={bgImageInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={handleUploadBgImage}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => bgImageInputRef.current?.click()}
+                      className="flex items-center gap-1 rounded border border-[#2C333F] bg-[#161B24] px-2 py-0.5 text-[10px] font-semibold text-[#60A5FA] hover:border-[#3B82F6] hover:text-white"
+                      title="Importer votre propre image de fond"
+                    >
+                      <ImagePlus className="h-3 w-3" />
+                      <span>+ Image</span>
+                    </button>
+                    {backgroundImageUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setBackgroundImageUrl('')}
+                        className="rounded border border-[#E53935]/40 bg-[#1F1214] px-1.5 py-0.5 text-[10px] text-[#FCA5A5] hover:bg-[#E53935] hover:text-white"
+                        title="Retirer l’image personnalisée"
+                      >
+                        Retirer
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Category chips */}
+                <div className="flex flex-wrap gap-1">
+                  {SCRIPTURE_BACKGROUND_CATEGORIES.map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setBackgroundCategory(cat.id)}
+                      className={`rounded-md px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                        backgroundCategory === cat.id
+                          ? 'bg-[#3B82F6] text-white'
+                          : 'bg-[#161A20] text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      {cat.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Swatch Grid */}
+                <div className="grid max-h-[140px] grid-cols-5 gap-1.5 overflow-y-auto pr-1">
+                  {filteredBackgrounds.map((bg) => {
+                    const isSelected = !backgroundImageUrl && backgroundId === bg.id;
+                    return (
+                      <button
+                        key={bg.id}
+                        type="button"
+                        onClick={() => {
+                          setBackgroundImageUrl('');
+                          setBackgroundId(bg.id);
+                          if (bg.id !== 'transparent' && bg.accentSuggestion) {
+                            setAccentColor(bg.accentSuggestion);
+                          }
+                        }}
+                        title={bg.label}
+                        className={`group relative h-9 w-full overflow-hidden rounded-md border-2 transition-all ${
+                          isSelected
+                            ? 'border-white ring-1 ring-[#3B82F6]'
+                            : 'border-[#2C333F] hover:border-[#64748B]'
+                        }`}
+                        style={{ background: bg.cssGradient }}
+                      >
+                        <span className="sr-only">{bg.label}</span>
+                        <span className="absolute inset-x-0 bottom-0 truncate bg-black/55 px-1 py-0.5 text-[8px] font-medium text-white/90">
+                          {bg.label}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 

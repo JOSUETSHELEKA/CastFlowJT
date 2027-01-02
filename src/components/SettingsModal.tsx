@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
+  Check,
+  Copy,
   DownloadCloud,
+  ExternalLink,
   FileText,
   FolderOpen,
   History,
@@ -9,9 +13,14 @@ import {
   Mail,
   Maximize2,
   MessageSquarePlus,
+  Monitor,
+  Radio,
   RotateCcw,
   Settings,
   Smartphone,
+  Square,
+  Tv,
+  Users,
   X,
 } from 'lucide-react';
 import { precacheAppForOffline } from './OfflineIndicator';
@@ -30,7 +39,7 @@ import {
 } from '../data/presets';
 import { TRANSITION_OPTIONS } from '../data/textTemplates';
 import { detectCapabilities } from '../engine/mediaManager';
-import { StudioSettings, TransitionType } from '../types/studio';
+import { StudioSettings, TransitionType, TvBroadcastMode } from '../types/studio';
 
 interface SettingsModalProps {
   settings: StudioSettings;
@@ -42,6 +51,23 @@ interface SettingsModalProps {
   onOpenLayout?: () => void;
   onOpenPerformance?: () => void;
   onOpenHistory?: () => void;
+  tvRoomId?: string;
+  defaultTvRoomId?: string;
+  tvOnAir?: boolean;
+  tvWsStatus?: 'connecting' | 'connected' | 'reconnecting' | 'offline';
+  tvBroadcastMode?: TvBroadcastMode;
+  tvBitrateKbps?: number;
+  tvViewers?: number;
+  tvFramesPerSec?: number;
+  tvCaptureError?: string | null;
+  tvAudioToRadio?: boolean;
+  onUpdateTvStreamId?: (nextId: string) => void;
+  onUpdateTvChannel?: (patch: { bitrateKbps?: number }) => void;
+  onChangeTvMode?: (mode: TvBroadcastMode) => void;
+  onStartTvProgram?: () => void;
+  onStopTv?: () => void;
+  onToggleTvAudioToRadio?: (enabled: boolean) => void;
+  onOpenTvModal?: () => void;
   onResetStudio: () => void;
   onClose: () => void;
 }
@@ -65,6 +91,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenLayout,
   onOpenPerformance,
   onOpenHistory,
+  tvRoomId,
+  defaultTvRoomId,
+  tvOnAir = false,
+  tvWsStatus = 'offline',
+  tvBroadcastMode = 'program',
+  tvBitrateKbps = 1500,
+  tvViewers = 0,
+  tvFramesPerSec = 0,
+  tvCaptureError = null,
+  tvAudioToRadio = false,
+  onUpdateTvStreamId,
+  onUpdateTvChannel,
+  onChangeTvMode,
+  onStartTvProgram,
+  onStopTv,
+  onToggleTvAudioToRadio,
+  onOpenTvModal,
   onResetStudio,
   onClose,
 }) => {
@@ -72,6 +115,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const dims = getCanvasDimensions(settings.aspectRatio, settings.resolution);
   const [offlineMsg, setOfflineMsg] = useState<string | null>(null);
   const [cachingOffline, setCachingOffline] = useState(false);
+  const [tvIdDraft, setTvIdDraft] = useState(tvRoomId || '');
+  const [tvLinkCopied, setTvLinkCopied] = useState(false);
+  useEffect(() => {
+    setTvIdDraft(tvRoomId || '');
+  }, [tvRoomId]);
   const [advTab, setAdvTab] = useState<'streaming' | 'recording' | 'audio' | 'network'>('streaming');
   const [relayInfo, setRelayInfo] = useState<RelayCapInfo>({
     checked: false,
@@ -1015,6 +1063,252 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </span>
             </div>
           </div>
+
+          {/* Dedicated TV 24/7 & Direct Régie Settings Section */}
+          {tvRoomId && (
+            <div className="rounded-xl border border-[#3B82F6]/35 bg-[#0F1726] p-3.5 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-bold text-white">
+                  <Tv className="h-4 w-4 text-[#60A5FA]" />
+                  <span>Chaîne TV 24h/24 &amp; Direct Régie</span>
+                </div>
+                <span
+                  className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+                    tvOnAir
+                      ? 'bg-[#E53935] text-white'
+                      : 'bg-[#1E2530] text-[#94A3B8]'
+                  }`}
+                >
+                  {tvOnAir ? 'EN DIRECT' : 'HORS ONDE'}
+                </span>
+              </div>
+
+              {/* Diagnostic strip */}
+              <div className="grid grid-cols-3 gap-2 rounded-lg border border-[#232830] bg-[#0B0F17] p-2.5 text-[10px]">
+                <div>
+                  <div className="text-[#64748B]">Connexion</div>
+                  <div
+                    className={`font-semibold ${
+                      !tvOnAir
+                        ? 'text-[#94A3B8]'
+                        : tvWsStatus === 'connected'
+                          ? 'text-[#4ADE80]'
+                          : 'text-amber-300'
+                    }`}
+                  >
+                    {!tvOnAir
+                      ? 'En attente'
+                      : tvWsStatus === 'connected'
+                        ? 'Connectée'
+                        : 'Reconnexion…'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[#64748B]">Images/s</div>
+                  <div className="font-mono font-bold text-[#93C5FD]">
+                    {tvOnAir ? `${tvFramesPerSec} ips` : '—'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[#64748B]">Spectateurs</div>
+                  <div className="flex items-center gap-1 font-mono font-bold text-white">
+                    <Users className="h-3 w-3 text-[#60A5FA]" />
+                    <span>{tvViewers}</span>
+                  </div>
+                </div>
+              </div>
+
+              {tvCaptureError && (
+                <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/40 px-2.5 py-2 text-[11px] text-amber-200">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <span>{tvCaptureError}</span>
+                </div>
+              )}
+
+              {/* Stream ID & Public Link */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[#CBD5E1]">Identifiant du flux TV</span>
+                  {defaultTvRoomId && tvRoomId !== defaultTvRoomId && onUpdateTvStreamId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTvIdDraft(defaultTvRoomId);
+                        onUpdateTvStreamId(defaultTvRoomId);
+                      }}
+                      className="text-[10px] text-[#60A5FA] hover:underline"
+                    >
+                      Par défaut
+                    </button>
+                  )}
+                </div>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={tvIdDraft}
+                    onChange={(e) =>
+                      setTvIdDraft(e.target.value.replace(/[^a-zA-Z0-9_-]/g, ''))
+                    }
+                    maxLength={40}
+                    placeholder="ex. majetv-live"
+                    className="min-w-0 flex-1 rounded-md border border-[#2C333F] bg-[#0B0F17] px-2.5 py-1.5 font-mono text-[11px] text-white outline-none focus:border-[#3B82F6]"
+                  />
+                  {onUpdateTvStreamId && (
+                    <button
+                      type="button"
+                      disabled={tvIdDraft.trim().length < 3 || tvIdDraft.trim() === tvRoomId}
+                      onClick={() => onUpdateTvStreamId(tvIdDraft.trim())}
+                      className="shrink-0 rounded-md bg-[#2563EB] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-40"
+                    >
+                      Valider
+                    </button>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const url = `${window.location.origin}/?tv=${encodeURIComponent(tvRoomId)}`;
+                      void navigator.clipboard?.writeText(url).then(() => {
+                        setTvLinkCopied(true);
+                        setTimeout(() => setTvLinkCopied(false), 1800);
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-[#2C333F] bg-[#161B23] px-2.5 py-1 text-[10px] font-medium text-[#CBD5E1] hover:text-white"
+                  >
+                    {tvLinkCopied ? (
+                      <Check className="h-3 w-3 text-[#4ADE80]" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    <span>{tvLinkCopied ? 'Lien copié' : 'Copier le lien TV'}</span>
+                  </button>
+                  <a
+                    href={`${window.location.origin}/?tv=${encodeURIComponent(tvRoomId)}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 rounded-md border border-[#2C333F] bg-[#161B23] px-2.5 py-1 text-[10px] font-medium text-[#CBD5E1] hover:text-white"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    <span>Ouvrir la TV</span>
+                  </a>
+                </div>
+              </div>
+
+              {/* Mode & Bitrate presets */}
+              {onChangeTvMode && (
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onChangeTvMode('program')}
+                    className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                      tvBroadcastMode === 'program'
+                        ? 'border-[#3B82F6] bg-[#3B82F6]/20 text-white'
+                        : 'border-[#2C333F] bg-[#0B0F17] text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    Écran Direct (Régie)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onChangeTvMode('playlist')}
+                    className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                      tvBroadcastMode === 'playlist'
+                        ? 'border-[#22C55E] bg-[#22C55E]/15 text-white'
+                        : 'border-[#2C333F] bg-[#0B0F17] text-[#94A3B8] hover:text-white'
+                    }`}
+                  >
+                    Programme Vidéo
+                  </button>
+                </div>
+              )}
+
+              {onUpdateTvChannel && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-[#94A3B8]">Qualité TV :</span>
+                  <div className="flex flex-wrap gap-1">
+                    {[
+                      { kbps: 800, label: '800k' },
+                      { kbps: 1500, label: '1.5M' },
+                      { kbps: 3500, label: '3.5M' },
+                      { kbps: 8000, label: '8M' },
+                    ].map((p) => (
+                      <button
+                        key={p.kbps}
+                        type="button"
+                        onClick={() => onUpdateTvChannel({ bitrateKbps: p.kbps })}
+                        className={`rounded border px-2 py-0.5 text-[10px] font-mono ${
+                          tvBitrateKbps === p.kbps
+                            ? 'border-[#3B82F6] bg-[#3B82F6]/25 text-white'
+                            : 'border-[#2C333F] bg-[#0B0F17] text-[#94A3B8] hover:text-white'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {onToggleTvAudioToRadio && (
+                <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-[#232830] bg-[#0B0F17] px-3 py-2 text-[11px]">
+                  <span className="flex items-center gap-1.5 text-[#CBD5E1]">
+                    <Radio className="h-3.5 w-3.5 text-pink-400" />
+                    Envoyer le son TV sur la Radio
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={tvAudioToRadio}
+                    onChange={(e) => onToggleTvAudioToRadio(e.target.checked)}
+                    className="h-4 w-4 accent-pink-500"
+                  />
+                </label>
+              )}
+
+              <div className="flex flex-wrap gap-2 pt-0.5">
+                {!tvOnAir ? (
+                  onStartTvProgram && (
+                    <button
+                      type="button"
+                      onClick={onStartTvProgram}
+                      className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#2563EB] px-3 py-2 text-[11px] font-bold text-white hover:bg-[#1D4ED8]"
+                    >
+                      <Monitor className="h-3.5 w-3.5" />
+                      <span>Diffuser l’Écran Direct</span>
+                    </button>
+                  )
+                ) : (
+                  onStopTv && (
+                    <button
+                      type="button"
+                      onClick={onStopTv}
+                      className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#E53935] px-3 py-2 text-[11px] font-bold text-white hover:bg-[#DC2626]"
+                    >
+                      <Square className="h-3.5 w-3.5" />
+                      <span>Arrêter la TV</span>
+                    </button>
+                  )
+                )}
+                {onOpenTvModal && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenTvModal();
+                    }}
+                    className="flex items-center justify-center gap-1.5 rounded-lg border border-[#2C333F] bg-[#161B23] px-3 py-2 text-[11px] font-semibold text-[#E2E8F0] hover:text-white"
+                  >
+                    <Tv className="h-3.5 w-3.5" />
+                    <span>Gérer la TV</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="text-[10px] text-[#64748B]">
+                Maintien d’écran actif (24h/24) : la régie empêche la mise en veille automatique pendant la diffusion.
+              </div>
+            </div>
+          )}
 
           {/* Device capabilities summary */}
           <div className="rounded-lg border border-[#262B34] bg-[#181C22] p-3.5 text-xs">

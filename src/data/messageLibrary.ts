@@ -10,11 +10,24 @@ export interface MessageDocument {
   officialUrl: string;
   paragraphs: string[];
   imported?: boolean;
+  audioUrl?: string;
+  audioFileName?: string;
+  audioMediaKey?: string;
+}
+
+export interface MessageAudioOverride {
+  docId: string;
+  audioUrl?: string;
+  audioFileName?: string;
+  audioMediaKey?: string;
+  updatedAt: number;
 }
 
 const DB_NAME = 'jtstudio-messages-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_DOCS = 'documents';
+const STORE_AUDIO_BLOBS = 'audioBlobs';
+const STORE_AUDIO_OVERRIDES = 'audioOverrides';
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -28,6 +41,12 @@ function openMessagesDb(): Promise<IDBDatabase | null> {
         const db = req.result;
         if (!db.objectStoreNames.contains(STORE_DOCS)) {
           db.createObjectStore(STORE_DOCS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_AUDIO_BLOBS)) {
+          db.createObjectStore(STORE_AUDIO_BLOBS);
+        }
+        if (!db.objectStoreNames.contains(STORE_AUDIO_OVERRIDES)) {
+          db.createObjectStore(STORE_AUDIO_OVERRIDES, { keyPath: 'docId' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -82,6 +101,110 @@ export async function deleteImportedMessageDoc(id: string): Promise<boolean> {
     try {
       const tx = db.transaction(STORE_DOCS, 'readwrite');
       tx.objectStore(STORE_DOCS).delete(id);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+export async function loadMessageAudioOverrides(): Promise<
+  Record<string, MessageAudioOverride>
+> {
+  const db = await openMessagesDb();
+  if (!db) return {};
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_AUDIO_OVERRIDES, 'readonly');
+      const req = tx.objectStore(STORE_AUDIO_OVERRIDES).getAll();
+      req.onsuccess = () => {
+        const rows = (req.result || []) as MessageAudioOverride[];
+        const map: Record<string, MessageAudioOverride> = {};
+        for (const r of rows) {
+          if (r && r.docId) map[r.docId] = r;
+        }
+        resolve(map);
+      };
+      req.onerror = () => resolve({});
+    } catch {
+      resolve({});
+    }
+  });
+}
+
+export async function saveMessageAudioOverride(
+  override: MessageAudioOverride
+): Promise<boolean> {
+  const db = await openMessagesDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_AUDIO_OVERRIDES, 'readwrite');
+      tx.objectStore(STORE_AUDIO_OVERRIDES).put(override);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+export async function deleteMessageAudioOverride(docId: string): Promise<boolean> {
+  const db = await openMessagesDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_AUDIO_OVERRIDES, 'readwrite');
+      tx.objectStore(STORE_AUDIO_OVERRIDES).delete(docId);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+export async function saveMessageAudioBlob(
+  key: string,
+  blob: Blob
+): Promise<boolean> {
+  const db = await openMessagesDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_AUDIO_BLOBS, 'readwrite');
+      tx.objectStore(STORE_AUDIO_BLOBS).put(blob, key);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+export async function loadMessageAudioBlob(key: string): Promise<Blob | null> {
+  const db = await openMessagesDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_AUDIO_BLOBS, 'readonly');
+      const req = tx.objectStore(STORE_AUDIO_BLOBS).get(key);
+      req.onsuccess = () => resolve((req.result as Blob) || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function deleteMessageAudioBlob(key: string): Promise<boolean> {
+  const db = await openMessagesDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_AUDIO_BLOBS, 'readwrite');
+      tx.objectStore(STORE_AUDIO_BLOBS).delete(key);
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => resolve(false);
     } catch {

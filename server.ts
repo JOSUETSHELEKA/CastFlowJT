@@ -772,12 +772,17 @@ async function startServer() {
           ws.sessionEmail = payload.email;
           ws.sessionRole = payload.role;
           ws.sessionVer = payload.ver;
+          const isOwner =
+            payload.role === 'owner' && payload.email === OWNER_EMAIL;
           sendJson(ws, {
             type: 'auth:ok',
-            role: payload.role,
-            sessionVersion: ownerAuthState.sessionVersion,
-            activeSessionsCount:
-              payload.role === 'owner' ? activeOwnerSessions.size : 1,
+            role: isOwner ? 'owner' : 'member',
+            ...(isOwner
+              ? {
+                  sessionVersion: ownerAuthState.sessionVersion,
+                  activeSessionsCount: activeOwnerSessions.size,
+                }
+              : {}),
           });
         }
       } catch {
@@ -912,6 +917,14 @@ async function startServer() {
     const email = sanitizeText(body.email, 160).toLowerCase();
     const passcode =
       typeof body.passcode === 'string' ? body.passcode.trim() : '';
+    if (email === OWNER_EMAIL) {
+      res.status(403).json({
+        ok: false,
+        error:
+          'Action non autorisée pour ce compte.',
+      });
+      return;
+    }
     const member = findMemberByEmail(email);
     if (!member || !member.active) {
       recordFailedLogin(req);
@@ -960,9 +973,7 @@ async function startServer() {
       ownerEmail: member.email,
       role: 'member',
       sessionId: session.sid,
-      sessionVersion: member.sessionVersion,
       expiresAt,
-      activeSessionsCount: 1,
       offlinePass: {
         email: member.email.toLowerCase(),
         role: 'member',
@@ -1115,9 +1126,7 @@ async function startServer() {
       ownerEmail: member.email,
       role: 'member',
       sessionId: session.sid,
-      sessionVersion: member.sessionVersion,
       expiresAt,
-      activeSessionsCount: 1,
       offlinePass: {
         email: member.email.toLowerCase(),
         role: 'member',
@@ -1136,16 +1145,21 @@ async function startServer() {
     const ownerSession = (
       req as express.Request & { ownerSession: OwnerTokenPayload }
     ).ownerSession;
+    const isOwner =
+      ownerSession.role === 'owner' && ownerSession.email === OWNER_EMAIL;
     res.json({
       ok: true,
       userEmail: ownerSession.email,
       ownerEmail: ownerSession.email,
-      role: ownerSession.role,
+      role: isOwner ? 'owner' : 'member',
       sessionId: ownerSession.sid,
-      sessionVersion: ownerSession.ver,
       expiresAt: ownerSession.exp,
-      activeSessionsCount:
-        ownerSession.role === 'owner' ? activeOwnerSessions.size : 1,
+      ...(isOwner
+        ? {
+            sessionVersion: ownerSession.ver,
+            activeSessionsCount: activeOwnerSessions.size,
+          }
+        : {}),
     });
   });
 
@@ -4121,6 +4135,8 @@ async function startServer() {
       nowPlaying: room.nowPlaying,
       programSchedule: room.programSchedule,
       streamOverlay: room.onAir ? room.streamOverlay : null,
+      hasFrame: Boolean(room.lastFrame),
+      bitrateKbps: room.bitrateKbps,
       viewers: room.viewers.size,
     });
   });
@@ -4201,7 +4217,10 @@ async function startServer() {
         const broadcastMode: 'program' | 'playlist' =
           msg.broadcastMode === 'playlist' ? 'playlist' : 'program';
         const programSchedule = sanitizeSchedule(msg.programSchedule);
-        const streamOverlay = sanitizeStreamOverlay(msg.streamOverlay);
+        const streamOverlay =
+          broadcastMode === 'playlist'
+            ? null
+            : sanitizeStreamOverlay(msg.streamOverlay);
         let room = tvRooms.get(rid);
         if (!room) {
           room = {
@@ -4231,7 +4250,9 @@ async function startServer() {
           room.onAir = true;
           room.broadcastMode = broadcastMode;
           room.programSchedule = programSchedule;
-          if ('streamOverlay' in msg) {
+          if (broadcastMode === 'playlist') {
+            room.streamOverlay = null;
+          } else if ('streamOverlay' in msg) {
             room.streamOverlay = streamOverlay;
           }
           room.lastFrame = null;
@@ -4252,11 +4273,16 @@ async function startServer() {
         if (msg.nowPlaying) room.nowPlaying = sanitizeText(msg.nowPlaying, 120);
         if (msg.broadcastMode === 'program' || msg.broadcastMode === 'playlist') {
           room.broadcastMode = msg.broadcastMode;
+          if (msg.broadcastMode === 'playlist') {
+            room.streamOverlay = null;
+          }
         }
         if (Array.isArray(msg.programSchedule)) {
           room.programSchedule = sanitizeSchedule(msg.programSchedule);
         }
-        if ('streamOverlay' in msg) {
+        if (room.broadcastMode === 'playlist') {
+          room.streamOverlay = null;
+        } else if ('streamOverlay' in msg) {
           room.streamOverlay = sanitizeStreamOverlay(msg.streamOverlay);
         }
         if (typeof msg.bitrateKbps === 'number' && Number.isFinite(msg.bitrateKbps)) {
@@ -4329,7 +4355,7 @@ async function startServer() {
           if (!r.hostWs && r.viewers.size === 0) {
             tvRooms.delete(targetRid);
           }
-        }, 6000);
+        }, 15000);
       } else if (role === 'viewer') {
         room.viewers.delete(ws);
         broadcastTvMeta(room);

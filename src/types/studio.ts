@@ -486,7 +486,7 @@ export type ScriptureLayoutMode =
   | 'goldClassic';
 
 export interface ScriptureOverlayState {
-  mode: 'bible' | 'hymn';
+  mode: 'bible' | 'hymn' | 'brochure' | 'letter';
   title: string; // e.g. "Jean 3:16" or "Cantique #1 — À Toi la gloire"
   subtitle: string; // e.g. "Louis Segond (1910)" or "Refrain"
   body: string;
@@ -495,6 +495,8 @@ export interface ScriptureOverlayState {
   fontSize: number; // logical canvas px scale hint
   bgOpacity: number;
   accentColor: string;
+  backgroundId?: string;
+  backgroundImageUrl?: string;
   highlightText?: string;
   highlightColor?: string;
   /** Optional list of verses/strophes enabling direct scrolling from the preview monitor */

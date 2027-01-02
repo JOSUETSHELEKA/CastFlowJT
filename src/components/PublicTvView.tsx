@@ -5,6 +5,7 @@ import {
   MessageCircle,
   Minimize2,
   Play,
+  RefreshCw,
   Share2,
   Tv,
   Users,
@@ -34,6 +35,7 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
   const [programSchedule, setProgramSchedule] = useState<string[]>([]);
   const [streamOverlay, setStreamOverlay] = useState<BroadcastStreamOverlay | null>(null);
   const [playTrigger, setPlayTrigger] = useState(0);
+  const [reloadTick, setReloadTick] = useState(0);
 
   const playerWrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -134,6 +136,10 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
     };
 
     let pingTimer: number | null = null;
+    let pollTimer: number | null = null;
+    let liveSeen = false;
+    let frameSeen = false;
+    let overlaySeen = false;
 
     const pollStatus = async () => {
       try {
@@ -147,6 +153,7 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
           nowPlaying?: string;
           programSchedule?: string[];
           streamOverlay?: BroadcastStreamOverlay | null;
+          hasFrame?: boolean;
           viewers?: number;
         };
         if (data.channelName) setChannelName(data.channelName);
@@ -157,10 +164,19 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
         }
         if (Array.isArray(data.programSchedule)) setProgramSchedule(data.programSchedule);
         if ('streamOverlay' in data) {
+          overlaySeen = Boolean(data.onAir && data.streamOverlay);
           setStreamOverlay(data.onAir ? data.streamOverlay || null : null);
         }
+        if (typeof data.hasFrame === 'boolean' && data.hasFrame) {
+          frameSeen = true;
+        }
         if (typeof data.viewers === 'number') setViewers(data.viewers);
-        if (data.onAir) setStatus('live');
+        if (data.onAir) {
+          liveSeen = true;
+          setStatus('live');
+        } else {
+          liveSeen = false;
+        }
       } catch {
         // ignore
       }
@@ -193,6 +209,8 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
           if (tag === 0x01) {
             schedulePcm(payload);
           } else if (tag === 0x02) {
+            frameSeen = true;
+            liveSeen = true;
             drawJpegFrame(payload);
             setStatus('live');
           }
@@ -210,14 +228,18 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
             }
             if (Array.isArray(msg.programSchedule)) setProgramSchedule(msg.programSchedule);
             if ('streamOverlay' in msg) {
+              overlaySeen = Boolean(msg.onAir && msg.streamOverlay);
               setStreamOverlay(msg.onAir ? (msg.streamOverlay as BroadcastStreamOverlay | null) : null);
             }
             if (typeof msg.sampleRate === 'number' && msg.sampleRate >= 8000) {
               sampleRateRef.current = msg.sampleRate;
             }
             if (typeof msg.viewers === 'number') setViewers(msg.viewers);
+            liveSeen = Boolean(msg.onAir);
             setStatus(msg.onAir ? 'live' : 'offline');
             if (!msg.onAir) {
+              frameSeen = false;
+              overlaySeen = false;
               setHasFrame(false);
               setStreamOverlay(null);
             }
@@ -233,6 +255,7 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
           pingTimer = null;
         }
         if (disposed) return;
+        liveSeen = false;
         setStatus('offline');
         reconnectTimer = window.setTimeout(connect, 2000);
       };
@@ -243,10 +266,16 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
     };
 
     connect();
+    pollTimer = window.setInterval(() => {
+      if (!liveSeen || (!frameSeen && !overlaySeen)) {
+        void pollStatus();
+      }
+    }, 4000);
 
     return () => {
       disposed = true;
       if (pingTimer) window.clearInterval(pingTimer);
+      if (pollTimer) window.clearInterval(pollTimer);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
       ws?.close();
@@ -255,7 +284,7 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
         audioCtxRef.current = null;
       }
     };
-  }, [roomId]);
+  }, [roomId, reloadTick]);
 
   useEffect(() => {
     if (gainNodeRef.current && audioCtxRef.current) {
@@ -423,6 +452,14 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
                 <p className="mt-1 max-w-md text-xs text-[#94A3B8]">
                   Dès que le direct démarre, l’image et le son apparaîtront automatiquement ici.
                 </p>
+                <button
+                  type="button"
+                  onClick={() => setReloadTick((n) => n + 1)}
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-4 py-2 text-xs font-semibold text-white hover:bg-white/20"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Recharger le direct</span>
+                </button>
               </div>
             )}
 
@@ -432,6 +469,14 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
                 <p className="mt-3 text-sm font-semibold text-white">
                   Réception de la vidéo en direct…
                 </p>
+                <button
+                  type="button"
+                  onClick={() => setReloadTick((n) => n + 1)}
+                  className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-medium text-[#CBD5E1] hover:text-white"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  <span>Recharger</span>
+                </button>
               </div>
             )}
 

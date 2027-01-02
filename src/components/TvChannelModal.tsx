@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Check,
@@ -15,6 +16,7 @@ import {
   Pencil,
   Play,
   Radio,
+  RotateCcw,
   Share2,
   Square,
   Trash2,
@@ -29,6 +31,11 @@ import { AudioBusSettings, TvBroadcastMode, TvVideoItem } from '../types/studio'
 
 interface TvChannelModalProps {
   roomId: string;
+  defaultRoomId?: string;
+  onUpdateStreamId?: (nextId: string) => void;
+  framesPerSec?: number;
+  captureError?: string | null;
+  onForceStartProgram?: () => void;
   isOnAir: boolean;
   wsStatus?: 'connecting' | 'connected' | 'reconnecting' | 'offline';
   audioLevel?: number;
@@ -80,6 +87,11 @@ const TV_BITRATE_PRESETS = [
 
 export const TvChannelModal: React.FC<TvChannelModalProps> = ({
   roomId,
+  defaultRoomId,
+  onUpdateStreamId,
+  framesPerSec = 0,
+  captureError = null,
+  onForceStartProgram,
   isOnAir,
   wsStatus = 'offline',
   audioLevel = 0,
@@ -122,7 +134,12 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
   const [editingVideoId, setEditingVideoId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [dragVideoId, setDragVideoId] = useState<string | null>(null);
+  const [streamDraft, setStreamDraft] = useState(roomId);
   const miniPreviewRef = React.useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    setStreamDraft(roomId);
+  }, [roomId]);
 
   const watchUrl = `${window.location.origin}/?tv=${encodeURIComponent(roomId)}`;
 
@@ -150,7 +167,11 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
       }
       const src = programCanvasRef?.current;
       if (!src || !src.width || !src.height) return;
-      ctx.drawImage(src, 0, 0, dst.width, dst.height);
+      try {
+        ctx.drawImage(src, 0, 0, dst.width, dst.height);
+      } catch {
+        // Ignore CORS preview errors gracefully
+      }
     }, 150);
     return () => window.clearInterval(timer);
   }, [broadcastMode, playlistVideoRef, programCanvasRef]);
@@ -245,6 +266,60 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                     <div className="text-[10px] opacity-80">{videoPlaylist.length} vidéo{videoPlaylist.length > 1 ? 's' : ''} en boucle</div>
                   </div>
                 </button>
+              </div>
+
+              {/* Diagnostic Direct TV */}
+              <div className="rounded-lg border border-[#232830] bg-[#0D1015] p-2.5 space-y-1.5">
+                <div className="grid grid-cols-3 gap-2 text-[10px]">
+                  <div>
+                    <div className="text-[#64748B]">Liaison</div>
+                    <div
+                      className={`font-semibold ${
+                        !isOnAir
+                          ? 'text-[#94A3B8]'
+                          : wsStatus === 'connected'
+                            ? 'text-[#4ADE80]'
+                            : 'text-amber-300'
+                      }`}
+                    >
+                      {!isOnAir
+                        ? 'En pause'
+                        : wsStatus === 'connected'
+                          ? 'Connecté'
+                          : wsStatus === 'reconnecting'
+                            ? 'Reconnexion…'
+                            : 'Connexion…'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[#64748B]">Images/s</div>
+                    <div className="font-mono font-bold text-[#93C5FD]">
+                      {isOnAir ? `${framesPerSec} ips` : '—'}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[#64748B]">Mode actif</div>
+                    <div className="font-semibold text-white">
+                      {broadcastMode === 'program' ? 'Écran Direct' : 'Vidéo'}
+                    </div>
+                  </div>
+                </div>
+                {captureError && (
+                  <div className="flex items-start gap-2 rounded border border-amber-500/40 bg-amber-950/40 px-2 py-1.5 text-[10px] text-amber-200">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                    <span>{captureError}</span>
+                  </div>
+                )}
+                {isOnAir && broadcastMode !== 'program' && onForceStartProgram && (
+                  <button
+                    type="button"
+                    onClick={onForceStartProgram}
+                    className="flex w-full items-center justify-center gap-1.5 rounded bg-[#2563EB]/25 border border-[#3B82F6]/50 px-2.5 py-1.5 text-[10px] font-bold text-[#93C5FD] hover:bg-[#2563EB] hover:text-white transition-colors"
+                  >
+                    <Monitor className="h-3 w-3" />
+                    <span>Basculer immédiatement sur l’Écran Direct</span>
+                  </button>
+                )}
               </div>
 
               {onToggleTvAudioToRadio && (
@@ -453,18 +528,26 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
               )}
 
               {!isOnAir ? (
-                <button
-                  type="button"
-                  onClick={onStartTv}
-                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#2563EB] py-2.5 text-sm font-bold text-white hover:bg-[#1D4ED8]"
-                >
-                  <Tv className="h-4 w-4" />
-                  <span>
-                    {broadcastMode === 'program'
-                      ? 'Diffuser l’Écran Direct sur la TV'
-                      : 'Lancer le Programme Vidéo 24h/24'}
-                  </span>
-                </button>
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    onClick={onForceStartProgram || onStartTv}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#2563EB] py-2.5 text-sm font-bold text-white hover:bg-[#1D4ED8]"
+                  >
+                    <Monitor className="h-4 w-4" />
+                    <span>Diffuser l’Écran Direct sur la TV</span>
+                  </button>
+                  {broadcastMode === 'playlist' && (
+                    <button
+                      type="button"
+                      onClick={onStartTv}
+                      className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#22C55E]/40 bg-[#0F1E15] py-2 text-xs font-semibold text-[#86EFAC] hover:bg-[#16A34A] hover:text-white"
+                    >
+                      <ListVideo className="h-3.5 w-3.5" />
+                      <span>Lancer le Programme Vidéo 24h/24</span>
+                    </button>
+                  )}
+                </div>
               ) : (
                 <button
                   type="button"
@@ -762,6 +845,46 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                   <span>Radio {radioOnAir ? 'ON' : ''}</span>
                 </button>
               </div>
+              {onUpdateStreamId && (
+                <div className="space-y-1 rounded-lg border border-[#2C333F] bg-[#0D1015] p-2.5">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="font-semibold text-[#CBD5E1]">Identifiant du flux TV</span>
+                    {defaultRoomId && roomId !== defaultRoomId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStreamDraft(defaultRoomId);
+                          onUpdateStreamId(defaultRoomId);
+                        }}
+                        className="inline-flex items-center gap-1 text-[#60A5FA] hover:underline"
+                      >
+                        <RotateCcw className="h-2.5 w-2.5" />
+                        <span>Réinitialiser</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={streamDraft}
+                      onChange={(e) =>
+                        setStreamDraft(e.target.value.replace(/[^a-zA-Z0-9_-]/g, ''))
+                      }
+                      placeholder="ex. majetv-live"
+                      maxLength={40}
+                      className="min-w-0 flex-1 rounded border border-[#2C333F] bg-[#11151B] px-2.5 py-1 font-mono text-[11px] text-white outline-none focus:border-[#3B82F6]"
+                    />
+                    <button
+                      type="button"
+                      disabled={streamDraft.trim().length < 3 || streamDraft.trim() === roomId}
+                      onClick={() => onUpdateStreamId(streamDraft.trim())}
+                      className="shrink-0 rounded bg-[#2563EB] px-2.5 py-1 text-[10px] font-bold text-white hover:bg-[#1D4ED8] disabled:opacity-40"
+                    >
+                      Appliquer
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="flex items-center gap-3">
                 {qrDataUrl && (
                   <img

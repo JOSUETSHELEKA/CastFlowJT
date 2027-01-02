@@ -249,13 +249,22 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
+  const PRIMARY_ADMIN_EMAIL = 'josuetsheleka@gmail.com';
+  const isPrimaryAdminEmail = (email: string | null | undefined) =>
+    (email || '').trim().toLowerCase() === PRIMARY_ADMIN_EMAIL;
+
+  const isPrimaryAdmin =
+    userRole === 'owner' && isPrimaryAdminEmail(ownerEmail);
+
   const tokenRef = useRef<string | null>(null);
   tokenRef.current = token;
   const roleRef = useRef<StudioAuthRole>('member');
   roleRef.current = userRole;
+  const ownerEmailRef = useRef<string | null>(null);
+  ownerEmailRef.current = ownerEmail;
+  const isPrimaryAdminRef = useRef<boolean>(false);
+  isPrimaryAdminRef.current = isPrimaryAdmin;
   const wsRef = useRef<WebSocket | null>(null);
-
-  const isPrimaryAdmin = userRole === 'owner';
 
   const loadStatus = useCallback(async () => {
     setStatusLoading(true);
@@ -333,7 +342,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
 
   const refreshSessions = useCallback(async () => {
     const current = tokenRef.current;
-    if (!current || roleRef.current !== 'owner') return;
+    if (!current || !isPrimaryAdminRef.current) return;
     try {
       const res = await fetch('/api/studio-auth/sessions', {
         cache: 'no-store',
@@ -366,7 +375,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
 
   const refreshMembers = useCallback(async () => {
     const current = tokenRef.current;
-    if (!current || roleRef.current !== 'owner') return;
+    if (!current || !isPrimaryAdminRef.current) return;
     try {
       const res = await fetch('/api/studio-auth/members', {
         cache: 'no-store',
@@ -424,11 +433,13 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
               'Votre session a été déconnectée par l’administrateur principal.'
           );
         } else if (msg.type === 'auth:ok') {
-          if (typeof msg.activeSessionsCount === 'number') {
-            setActiveSessionsCount(msg.activeSessionsCount);
-          }
-          if (typeof msg.sessionVersion === 'number') {
-            setSessionVersion(msg.sessionVersion);
+          if (isPrimaryAdminRef.current) {
+            if (typeof msg.activeSessionsCount === 'number') {
+              setActiveSessionsCount(msg.activeSessionsCount);
+            }
+            if (typeof msg.sessionVersion === 'number') {
+              setSessionVersion(msg.sessionVersion);
+            }
           }
         }
       } catch {
@@ -455,11 +466,13 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
             activeSessionsCount?: number;
             sessionVersion?: number;
           };
-          if (typeof data.activeSessionsCount === 'number') {
-            setActiveSessionsCount(data.activeSessionsCount);
-          }
-          if (typeof data.sessionVersion === 'number') {
-            setSessionVersion(data.sessionVersion);
+          if (isPrimaryAdminRef.current) {
+            if (typeof data.activeSessionsCount === 'number') {
+              setActiveSessionsCount(data.activeSessionsCount);
+            }
+            if (typeof data.sessionVersion === 'number') {
+              setSessionVersion(data.sessionVersion);
+            }
           }
         }
       } catch {
@@ -533,12 +546,21 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
           setErrorMsg('Mot de passe incorrect.');
           return;
         }
+        const offlineRole: StudioAuthRole =
+          match.role === 'owner' && isPrimaryAdminEmail(match.email)
+            ? 'owner'
+            : 'member';
         setOfflineMode(true);
         setToken(`offline:${match.email}:${Date.now()}`);
-        setUserRole(match.role);
+        setUserRole(offlineRole);
         setOwnerEmail(match.email);
-        if (match.role === 'owner') {
+        if (offlineRole === 'owner') {
           setPrimaryAdminEmail(match.email);
+        } else {
+          setPrimaryAdminEmail(null);
+          setSessions([]);
+          setMembers([]);
+          setActiveSessionsCount(0);
         }
         setPasswordInput('');
         setConfirmPasswordInput('');
@@ -599,18 +621,29 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
         saveOfflinePass(data.offlinePass);
         setOfflinePassesCount(loadOfflinePasses().length);
       }
-      const nextRole: StudioAuthRole = data.role === 'owner' ? 'owner' : 'member';
+      const resolvedEmail = (data.userEmail || data.ownerEmail || cleanEmail)
+        .trim()
+        .toLowerCase();
+      const nextRole: StudioAuthRole =
+        data.role === 'owner' && isPrimaryAdminEmail(resolvedEmail)
+          ? 'owner'
+          : 'member';
       setOfflineMode(false);
       setRequiresSetup(false);
       setMemberSetupMode(false);
       setToken(data.token);
       setUserRole(nextRole);
-      setOwnerEmail(data.userEmail || data.ownerEmail || cleanEmail);
+      setOwnerEmail(resolvedEmail);
       if (nextRole === 'owner') {
-        setPrimaryAdminEmail(data.userEmail || data.ownerEmail || cleanEmail);
+        setPrimaryAdminEmail(resolvedEmail);
+        setSessionVersion(data.sessionVersion || 1);
+        setActiveSessionsCount(data.activeSessionsCount || 1);
+      } else {
+        setPrimaryAdminEmail(null);
+        setSessions([]);
+        setMembers([]);
+        setActiveSessionsCount(0);
       }
-      setSessionVersion(data.sessionVersion || 1);
-      setActiveSessionsCount(data.activeSessionsCount || 1);
       setPasswordInput('');
       setConfirmPasswordInput('');
     } catch {
@@ -620,12 +653,21 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
       if (match) {
         const ok = await verifyOfflinePasscode(cleanPass, match);
         if (ok) {
+          const offlineRole: StudioAuthRole =
+            match.role === 'owner' && isPrimaryAdminEmail(match.email)
+              ? 'owner'
+              : 'member';
           setOfflineMode(true);
           setToken(`offline:${match.email}:${Date.now()}`);
-          setUserRole(match.role);
+          setUserRole(offlineRole);
           setOwnerEmail(match.email);
-          if (match.role === 'owner') {
+          if (offlineRole === 'owner') {
             setPrimaryAdminEmail(match.email);
+          } else {
+            setPrimaryAdminEmail(null);
+            setSessions([]);
+            setMembers([]);
+            setActiveSessionsCount(0);
           }
           setPasswordInput('');
           setConfirmPasswordInput('');
@@ -645,7 +687,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
       passcode: string
     ): Promise<ActionResult> => {
       const current = tokenRef.current;
-      if (!current || roleRef.current !== 'owner') {
+      if (!current || !isPrimaryAdminRef.current) {
         return { ok: false, error: 'Action réservée à l’administrateur principal.' };
       }
       try {
@@ -682,7 +724,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
   const setMemberActive = useCallback(
     async (email: string, active: boolean): Promise<ActionResult> => {
       const current = tokenRef.current;
-      if (!current || roleRef.current !== 'owner') {
+      if (!current || !isPrimaryAdminRef.current) {
         return { ok: false, error: 'Action réservée à l’administrateur principal.' };
       }
       try {
@@ -720,7 +762,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
   const resetMemberPassword = useCallback(
     async (email: string, passcode: string): Promise<ActionResult> => {
       const current = tokenRef.current;
-      if (!current || roleRef.current !== 'owner') {
+      if (!current || !isPrimaryAdminRef.current) {
         return { ok: false, error: 'Action réservée à l’administrateur principal.' };
       }
       try {
@@ -758,7 +800,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
   const disconnectMember = useCallback(
     async (email: string, suspend = false): Promise<ActionResult> => {
       const current = tokenRef.current;
-      if (!current || roleRef.current !== 'owner') {
+      if (!current || !isPrimaryAdminRef.current) {
         return { ok: false, error: 'Action réservée à l’administrateur principal.' };
       }
       try {
@@ -796,7 +838,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
   const removeMember = useCallback(
     async (email: string): Promise<ActionResult> => {
       const current = tokenRef.current;
-      if (!current || roleRef.current !== 'owner') {
+      if (!current || !isPrimaryAdminRef.current) {
         return { ok: false, error: 'Action réservée à l’administrateur principal.' };
       }
       try {
@@ -834,7 +876,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
   const revokeSessionById = useCallback(
     async (sid: string): Promise<boolean> => {
       const current = tokenRef.current;
-      if (!current || roleRef.current !== 'owner') return false;
+      if (!current || !isPrimaryAdminRef.current) return false;
       try {
         const res = await fetch(
           `/api/studio-auth/sessions/${encodeURIComponent(sid)}/revoke`,
@@ -858,7 +900,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
 
   const revokeAllOtherDevices = useCallback(async (): Promise<boolean> => {
     const current = tokenRef.current;
-    if (!current || roleRef.current !== 'owner') return false;
+    if (!current || !isPrimaryAdminRef.current) return false;
     try {
       const res = await fetch('/api/studio-auth/revoke-all', {
         method: 'POST',
@@ -901,7 +943,7 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
       const current = tokenRef.current;
       if (current) {
         try {
-          if (revokeEveryone && roleRef.current === 'owner') {
+          if (revokeEveryone && isPrimaryAdminRef.current) {
             await fetch('/api/studio-auth/revoke-all', {
               method: 'POST',
               cache: 'no-store',
@@ -933,11 +975,11 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
   );
 
   useEffect(() => {
-    if (token && userRole === 'owner') {
+    if (token && isPrimaryAdmin) {
       void refreshSessions();
       void refreshMembers();
     }
-  }, [token, userRole, refreshSessions, refreshMembers]);
+  }, [token, isPrimaryAdmin, refreshSessions, refreshMembers]);
 
   if (token) {
     return (
@@ -945,13 +987,13 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
         value={{
           token,
           ownerEmail,
-          userRole,
+          userRole: isPrimaryAdmin ? 'owner' : 'member',
           isPrimaryAdmin,
-          primaryAdminEmail,
-          sessionVersion,
-          activeSessionsCount,
-          sessions,
-          members,
+          primaryAdminEmail: isPrimaryAdmin ? primaryAdminEmail : null,
+          sessionVersion: isPrimaryAdmin ? sessionVersion : 1,
+          activeSessionsCount: isPrimaryAdmin ? activeSessionsCount : 0,
+          sessions: isPrimaryAdmin ? sessions : [],
+          members: isPrimaryAdmin ? members : [],
           refreshSessions,
           refreshMembers,
           grantMemberAccess,

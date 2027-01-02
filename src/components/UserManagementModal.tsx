@@ -75,8 +75,10 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
     if (auth.isPrimaryAdmin) {
       void auth.refreshMembers();
       void auth.refreshSessions();
+    } else {
+      onClose();
     }
-  }, [auth.isPrimaryAdmin, auth.refreshMembers, auth.refreshSessions]);
+  }, [auth.isPrimaryAdmin, auth.refreshMembers, auth.refreshSessions, onClose]);
 
   const filteredMembers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -173,6 +175,10 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
       onNotify(res.error || 'Échec de la réinitialisation', 'error');
     }
   };
+
+  if (!auth.isPrimaryAdmin) {
+    return null;
+  }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-5 backdrop-blur-xs">
