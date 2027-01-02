@@ -26,6 +26,9 @@ interface DestinationsModalProps {
   onStopAll: () => void;
   onAddCustom: () => void;
   onDeleteDestination: (id: string) => void;
+  externalStreamTitle?: string | null;
+  tabCaptureActive?: boolean;
+  onToggleTabCapture?: () => void;
   onClose: () => void;
 }
 
@@ -70,6 +73,9 @@ export const DestinationsModal: React.FC<DestinationsModalProps> = ({
   onStopAll,
   onAddCustom,
   onDeleteDestination,
+  externalStreamTitle = null,
+  tabCaptureActive = false,
+  onToggleTabCapture,
   onClose,
 }) => {
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
@@ -193,6 +199,39 @@ export const DestinationsModal: React.FC<DestinationsModalProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          {(externalStreamTitle || tabCaptureActive) && onToggleTabCapture && (
+            <div
+              className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3.5 ${
+                tabCaptureActive
+                  ? 'border-[#22C55E]/50 bg-[#0D1A12]/80 text-[#BBF7D0]'
+                  : 'border-[#3B82F6]/50 bg-[#1E3A8A]/25 text-[#DBEAFE]'
+              }`}
+            >
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="text-xs font-bold">
+                  {tabCaptureActive
+                    ? 'Capture d’onglet active — YouTube & calques envoyés en Live'
+                    : `Flux externe détecté : ${externalStreamTitle}`}
+                </div>
+                <p className="text-[11px] opacity-85">
+                  {tabCaptureActive
+                    ? 'Les vidéos YouTube, le son et vos textes Bible/Logo passent directement sur vos plateformes RTMP.'
+                    : 'Pour diffuser une vidéo YouTube en direct vers Facebook/YouTube/Twitch/RTMP, activez la capture d’onglet (cochez « Partager l’audio »).'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onToggleTabCapture}
+                className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold text-white transition-colors ${
+                  tabCaptureActive
+                    ? 'bg-[#DC2626] hover:bg-[#B91C1C]'
+                    : 'bg-[#2563EB] hover:bg-[#1D4ED8]'
+                }`}
+              >
+                {tabCaptureActive ? 'Arrêter capture' : 'Inclure YouTube au Live'}
+              </button>
+            </div>
+          )}
           {/* Built-in RTMP/RTMPS relay status + optional custom external override */}
           <div
             className={`rounded-lg border p-4 space-y-2.5 ${

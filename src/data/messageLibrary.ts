@@ -305,6 +305,55 @@ export function parseMessageImportFile(
     }
   }
 
+  if (lower.endsWith('.html') || lower.endsWith('.htm') || /<body[\s>]/i.test(trimmed)) {
+    const cleanHtml = trimmed
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<\/?(p|div|br|h[1-6]|li|tr|blockquote)[^>]*>/gi, '\n\n')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'");
+    const htmlParas = splitTextIntoParagraphs(cleanHtml);
+    if (htmlParas.length > 0) {
+      const baseName = fileName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+      const codeMatch = baseName.match(/\b(\d{2}-\d{4}[A-Z]?)\b/i);
+      const yearMatch = baseName.match(/\b(19[4-9]\d|20[0-3]\d)\b/);
+      const shortYear = codeMatch ? parseInt(codeMatch[1].slice(0, 2), 10) : null;
+      const inferredYear = yearMatch
+        ? parseInt(yearMatch[1], 10)
+        : shortYear !== null
+          ? shortYear >= 40
+            ? 1900 + shortYear
+            : 2000 + shortYear
+          : author === 'branham'
+            ? 1963
+            : new Date().getFullYear();
+      return [
+        {
+          id: `msg-imp-${author}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          author,
+          code: codeMatch ? codeMatch[1].toUpperCase() : String(inferredYear),
+          year: inferredYear,
+          title: baseName || (author === 'branham' ? 'Brochure importée' : 'Lettre circulaire importée'),
+          seriesOrLocation:
+            author === 'branham'
+              ? 'Brochure Fr. W. M. Branham (hors ligne)'
+              : 'Lettre circulaire Fr. Ewald Frank (hors ligne)',
+          officialUrl:
+            author === 'branham'
+              ? 'https://branham.org/fr/MessageAudio'
+              : 'https://www.freie-volksmission.de',
+          paragraphs: htmlParas,
+          imported: true,
+        },
+      ];
+    }
+  }
+
   const baseName = fileName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
   const codeMatch = baseName.match(/\b(\d{2}-\d{4}[A-Z]?)\b/i);
   const yearMatch = baseName.match(/\b(19[4-9]\d|20[0-3]\d)\b/);

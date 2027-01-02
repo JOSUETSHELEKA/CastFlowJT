@@ -55,6 +55,7 @@ interface CanvasViewportProps {
   settings: StudioSettings;
   isLive: boolean;
   isRecording: boolean;
+  tvOnAir?: boolean;
   selectedSourceId: string | null;
   onSelectSource: (id: string | null) => void;
   onUpdateSource: (sourceId: string, patch: Partial<SceneSource>) => void;
@@ -67,6 +68,7 @@ interface CanvasViewportProps {
   allScenes?: Scene[];
   mediaRef: React.MutableRefObject<RenderMediaSources>;
   programCanvasRef: React.MutableRefObject<HTMLCanvasElement | null>;
+  programOverlayCanvasRef?: React.MutableRefObject<HTMLCanvasElement | null>;
   transitionRef: React.MutableRefObject<TransitionState | null>;
   programActivatedAtRef: React.MutableRefObject<number>;
   previewActivatedAtRef: React.MutableRefObject<number>;
@@ -123,6 +125,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   settings,
   isLive,
   isRecording,
+  tvOnAir = false,
   selectedSourceId,
   onSelectSource,
   onUpdateSource,
@@ -135,6 +138,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   allScenes = [],
   mediaRef,
   programCanvasRef,
+  programOverlayCanvasRef,
   transitionRef,
   programActivatedAtRef,
   previewActivatedAtRef,
@@ -158,6 +162,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onContextMenuSource,
 }) => {
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const previewOverlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenARef = useRef<HTMLCanvasElement | null>(null);
   const offscreenBRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -201,6 +206,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const cropModeRef = useRef(cropMode);
   const isLiveRef = useRef(isLive);
   const isRecordingRef = useRef(isRecording);
+  const tvOnAirRef = useRef(tvOnAir);
 
   previewSceneRef.current = previewScene;
   programSceneRef.current = programScene;
@@ -214,6 +220,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   cropModeRef.current = cropMode;
   isLiveRef.current = isLive;
   isRecordingRef.current = isRecording;
+  tvOnAirRef.current = tvOnAir;
 
   const dragStateRef = useRef<{
     sourceId: string;
@@ -276,8 +283,73 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       gpuRenderer = null;
     }
 
+    const containsVisibleEmbed = (
+      sc: Scene,
+      scenesList: Scene[],
+      visited: Set<string>,
+      depth: number
+    ): boolean => {
+      if (depth > 4 || visited.has(sc.id)) return false;
+      visited.add(sc.id);
+      const groupMap = new Map((sc.groups || []).map((g) => [g.id, g]));
+      for (const s of sc.sources) {
+        if (!s.visible) continue;
+        if (s.groupId) {
+          const grp = groupMap.get(s.groupId);
+          if (grp && !grp.visible) continue;
+        }
+        if (s.type === 'streamLink' && s.streamUrl) {
+          const p = parseStreamLink(s.streamUrl);
+          if (p && !p.canvasDirect && p.embedUrl) return true;
+        } else if (s.type === 'scene' && s.nestedSceneId) {
+          const child = scenesList.find((x) => x.id === s.nestedSceneId);
+          if (child && containsVisibleEmbed(child, scenesList, visited, depth + 1)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const getFirstEmbedIdx = (sc: Scene, scenesList: Scene[]): number => {
+      const groupMap = new Map((sc.groups || []).map((g) => [g.id, g]));
+      for (let i = 0; i < sc.sources.length; i++) {
+        const s = sc.sources[i];
+        if (!s.visible) continue;
+        if (s.groupId) {
+          const grp = groupMap.get(s.groupId);
+          if (grp && !grp.visible) continue;
+        }
+        if (s.type === 'streamLink' && s.streamUrl) {
+          const p = parseStreamLink(s.streamUrl);
+          if (p && !p.canvasDirect && p.embedUrl) return i;
+        } else if (s.type === 'scene' && s.nestedSceneId) {
+          const child = scenesList.find((x) => x.id === s.nestedSceneId);
+          if (child && containsVisibleEmbed(child, scenesList, new Set([sc.id]), 1)) {
+            return i;
+          }
+        }
+      }
+      return -1;
+    };
+
+    const clearOverlay = (canvas: HTMLCanvasElement | null | undefined, w: number, h: number) => {
+      if (!canvas) return;
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      const c = canvas.getContext('2d');
+      if (c) c.clearRect(0, 0, w, h);
+    };
+
     const loop = (now: number) => {
-      if (document.hidden && !isLiveRef.current && !isRecordingRef.current) {
+      if (
+        document.hidden &&
+        !isLiveRef.current &&
+        !isRecordingRef.current &&
+        !tvOnAirRef.current
+      ) {
         rafId = requestAnimationFrame(loop);
         return;
       }
@@ -310,7 +382,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       let didWork = false;
       const tStart = performance.now();
 
-      // Render Program Canvas (respecting FPS limiter)
+      // Render Program Canvas (respecting FPS limiter & Sources order relative to YouTube embeds)
       const progCanvas = programCanvasRef.current;
       if (
         progCanvas &&
@@ -324,41 +396,97 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           progCanvas.height = ch;
         }
         const progCtx = progCanvas.getContext('2d');
+        const progOverlayCanvas = programOverlayCanvasRef?.current || null;
         if (progCtx) {
           const activeTransition = transitionRef.current;
-          const stillAnimating = renderWithTransition(
-            progCtx,
-            programSceneRef.current,
-            cw,
-            ch,
-            mediaRef.current,
-            activeTransition,
-            offscreenARef.current!,
-            offscreenBRef.current!,
-            now,
-            programActivatedAtRef.current,
-            programRenderOptions
-          );
-          if (
-            !stillAnimating &&
-            activeTransition &&
-            typeof activeTransition.manualProgress !== 'number'
-          ) {
-            transitionRef.current = null;
-          }
-          const progHasScriptureSource = programSceneRef.current.sources.some(
-            (s) => s.type === 'scripture'
-          );
-          if (liveScriptureRef.current && !progHasScriptureSource) {
-            drawScriptureOverlay(progCtx, liveScriptureRef.current, cw, ch);
-          }
-          if (viewerTickerRef.current?.enabled) {
-            drawViewerTicker(progCtx, viewerTickerRef.current, cw, ch, now);
+          const progFirstEmbed = activeTransition
+            ? -1
+            : getFirstEmbedIdx(programSceneRef.current, allScenesRef.current);
+
+          if (progFirstEmbed >= 0 && progOverlayCanvas) {
+            // 3-layer sandwich: bottom canvas -> DOM YouTube/embeds -> transparent top overlay canvas
+            renderSceneToCanvas(
+              progCtx,
+              programSceneRef.current,
+              cw,
+              ch,
+              mediaRef.current,
+              now,
+              programActivatedAtRef.current,
+              {
+                ...programRenderOptions,
+                sourceStart: 0,
+                sourceEnd: progFirstEmbed,
+                transparentBg: false,
+              }
+            );
+            if (progOverlayCanvas.width !== cw || progOverlayCanvas.height !== ch) {
+              progOverlayCanvas.width = cw;
+              progOverlayCanvas.height = ch;
+            }
+            const oCtx = progOverlayCanvas.getContext('2d');
+            if (oCtx) {
+              renderSceneToCanvas(
+                oCtx,
+                programSceneRef.current,
+                cw,
+                ch,
+                mediaRef.current,
+                now,
+                programActivatedAtRef.current,
+                {
+                  ...programRenderOptions,
+                  sourceStart: progFirstEmbed + 1,
+                  sourceEnd: programSceneRef.current.sources.length,
+                  transparentBg: true,
+                }
+              );
+              const progHasScriptureSource = programSceneRef.current.sources.some(
+                (s) => s.type === 'scripture'
+              );
+              if (liveScriptureRef.current && !progHasScriptureSource) {
+                drawScriptureOverlay(oCtx, liveScriptureRef.current, cw, ch);
+              }
+              if (viewerTickerRef.current?.enabled) {
+                drawViewerTicker(oCtx, viewerTickerRef.current, cw, ch, now);
+              }
+            }
+          } else {
+            const stillAnimating = renderWithTransition(
+              progCtx,
+              programSceneRef.current,
+              cw,
+              ch,
+              mediaRef.current,
+              activeTransition,
+              offscreenARef.current!,
+              offscreenBRef.current!,
+              now,
+              programActivatedAtRef.current,
+              programRenderOptions
+            );
+            if (
+              !stillAnimating &&
+              activeTransition &&
+              typeof activeTransition.manualProgress !== 'number'
+            ) {
+              transitionRef.current = null;
+            }
+            const progHasScriptureSource = programSceneRef.current.sources.some(
+              (s) => s.type === 'scripture'
+            );
+            if (liveScriptureRef.current && !progHasScriptureSource) {
+              drawScriptureOverlay(progCtx, liveScriptureRef.current, cw, ch);
+            }
+            if (viewerTickerRef.current?.enabled) {
+              drawViewerTicker(progCtx, viewerTickerRef.current, cw, ch, now);
+            }
+            clearOverlay(progOverlayCanvas, cw, ch);
           }
         }
       }
 
-      // Render Preview Canvas at capped resolution (max 960px wide saves ~75% fill-rate!)
+      // Render Preview Canvas at capped resolution (respecting Sources order relative to YouTube embeds)
       if (
         cfg.studioMode &&
         !limits.pausePreviewRender &&
@@ -368,6 +496,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         lastPreviewAt = now;
         didWork = true;
         const prevCanvas = previewCanvasRef.current;
+        const prevOverlayCanvas = previewOverlayCanvasRef.current;
         const previewScale = Math.min(1, 960 / Math.max(1, cw));
         const pw = Math.max(320, Math.round(cw * previewScale));
         const ph = Math.max(180, Math.round(ch * previewScale));
@@ -377,34 +506,97 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         }
         const prevCtx = prevCanvas.getContext('2d');
         if (prevCtx) {
-          renderSceneToCanvas(
-            prevCtx,
+          const prevFirstEmbed = getFirstEmbedIdx(
             previewSceneRef.current,
-            pw,
-            ph,
-            mediaRef.current,
-            now,
-            previewActivatedAtRef.current,
-            previewRenderOptions
+            allScenesRef.current
           );
-          const prevHasScriptureSource = previewSceneRef.current.sources.some(
-            (s) => s.type === 'scripture'
-          );
-          if (previewScriptureRef.current && !prevHasScriptureSource) {
-            drawScriptureOverlay(prevCtx, previewScriptureRef.current, pw, ph);
+          if (prevFirstEmbed >= 0 && prevOverlayCanvas) {
+            renderSceneToCanvas(
+              prevCtx,
+              previewSceneRef.current,
+              pw,
+              ph,
+              mediaRef.current,
+              now,
+              previewActivatedAtRef.current,
+              {
+                ...previewRenderOptions,
+                sourceStart: 0,
+                sourceEnd: prevFirstEmbed,
+                transparentBg: false,
+              }
+            );
+            if (prevOverlayCanvas.width !== pw || prevOverlayCanvas.height !== ph) {
+              prevOverlayCanvas.width = pw;
+              prevOverlayCanvas.height = ph;
+            }
+            const poCtx = prevOverlayCanvas.getContext('2d');
+            if (poCtx) {
+              renderSceneToCanvas(
+                poCtx,
+                previewSceneRef.current,
+                pw,
+                ph,
+                mediaRef.current,
+                now,
+                previewActivatedAtRef.current,
+                {
+                  ...previewRenderOptions,
+                  sourceStart: prevFirstEmbed + 1,
+                  sourceEnd: previewSceneRef.current.sources.length,
+                  transparentBg: true,
+                }
+              );
+              const prevHasScriptureSource = previewSceneRef.current.sources.some(
+                (s) => s.type === 'scripture'
+              );
+              if (previewScriptureRef.current && !prevHasScriptureSource) {
+                drawScriptureOverlay(poCtx, previewScriptureRef.current, pw, ph);
+              }
+              if (viewerTickerRef.current?.enabled) {
+                drawViewerTicker(poCtx, viewerTickerRef.current, pw, ph, now);
+              }
+              drawEditorOverlays(
+                poCtx,
+                previewSceneRef.current,
+                selectedIdRef.current,
+                cfg.showGuides,
+                pw,
+                ph,
+                cropModeRef.current
+              );
+            }
+          } else {
+            renderSceneToCanvas(
+              prevCtx,
+              previewSceneRef.current,
+              pw,
+              ph,
+              mediaRef.current,
+              now,
+              previewActivatedAtRef.current,
+              previewRenderOptions
+            );
+            const prevHasScriptureSource = previewSceneRef.current.sources.some(
+              (s) => s.type === 'scripture'
+            );
+            if (previewScriptureRef.current && !prevHasScriptureSource) {
+              drawScriptureOverlay(prevCtx, previewScriptureRef.current, pw, ph);
+            }
+            if (viewerTickerRef.current?.enabled) {
+              drawViewerTicker(prevCtx, viewerTickerRef.current, pw, ph, now);
+            }
+            drawEditorOverlays(
+              prevCtx,
+              previewSceneRef.current,
+              selectedIdRef.current,
+              cfg.showGuides,
+              pw,
+              ph,
+              cropModeRef.current
+            );
+            clearOverlay(prevOverlayCanvas, pw, ph);
           }
-          if (viewerTickerRef.current?.enabled) {
-            drawViewerTicker(prevCtx, viewerTickerRef.current, pw, ph, now);
-          }
-          drawEditorOverlays(
-            prevCtx,
-            previewSceneRef.current,
-            selectedIdRef.current,
-            cfg.showGuides,
-            pw,
-            ph,
-            cropModeRef.current
-          );
         }
       }
 
@@ -495,14 +687,39 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       rafId = requestAnimationFrame(loop);
     };
 
+    // Background tab heartbeat so switching to ?tv= does not freeze Direct canvas rendering
+    let bgWorker: Worker | null = null;
+    try {
+      const code = `setInterval(() => self.postMessage(1), 85);`;
+      const blob = new Blob([code], { type: 'application/javascript' });
+      const u = URL.createObjectURL(blob);
+      bgWorker = new Worker(u);
+      URL.revokeObjectURL(u);
+      bgWorker.onmessage = () => {
+        if (
+          document.hidden &&
+          (isLiveRef.current || isRecordingRef.current || tvOnAirRef.current)
+        ) {
+          cancelAnimationFrame(rafId);
+          loop(performance.now());
+        }
+      };
+    } catch {
+      bgWorker = null;
+    }
+
     rafId = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(rafId);
+    return () => {
+      cancelAnimationFrame(rafId);
+      bgWorker?.terminate();
+    };
   }, [
     mediaRef,
     onFpsSample,
     previewActivatedAtRef,
     programActivatedAtRef,
     programCanvasRef,
+    programOverlayCanvasRef,
     transitionRef,
   ]);
 
@@ -1170,10 +1387,12 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     const collectEmbeds = (
       sc: Scene,
       visited: Set<string>,
-      depth: number
+      depth: number,
+      baseOrder: number
     ): Array<{
       src: SceneSource;
       parsed: NonNullable<ReturnType<typeof parseStreamLink>>;
+      order: number;
     }> => {
       if (depth > 4 || visited.has(sc.id)) return [];
       visited.add(sc.id);
@@ -1181,33 +1400,35 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       const out: Array<{
         src: SceneSource;
         parsed: NonNullable<ReturnType<typeof parseStreamLink>>;
+        order: number;
       }> = [];
-      for (const s of sc.sources) {
-        if (!s.visible) continue;
+      sc.sources.forEach((s, idx) => {
+        if (!s.visible) return;
         if (s.groupId) {
           const grp = groupMap.get(s.groupId);
-          if (grp && !grp.visible) continue;
+          if (grp && !grp.visible) return;
         }
+        const order = depth === 0 ? idx : baseOrder;
         if (s.type === 'streamLink' && s.streamUrl) {
           const parsed = parseStreamLink(s.streamUrl);
           if (parsed && !parsed.canvasDirect && parsed.embedUrl) {
-            out.push({ src: s, parsed });
+            out.push({ src: s, parsed, order });
           }
         } else if (s.type === 'scene' && s.nestedSceneId) {
           const child = allScenes.find((x) => x.id === s.nestedSceneId);
           if (child) {
-            out.push(...collectEmbeds(child, visited, depth + 1));
+            out.push(...collectEmbeds(child, visited, depth + 1, order));
           }
         }
-      }
+      });
       return out;
     };
-    const embeds = collectEmbeds(scene, new Set<string>(), 0);
+    const embeds = collectEmbeds(scene, new Set<string>(), 0, 0);
     if (embeds.length === 0) return null;
 
     return (
       <>
-        {embeds.map(({ src, parsed }) => {
+        {embeds.map(({ src, parsed, order }) => {
           const isPreview = mode === 'preview';
           const isMuted = isPreview ? true : Boolean(src.mediaMuted);
           const radius =
@@ -1226,11 +1447,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 height: `${Math.min(100, Math.max(8, src.height * 100))}%`,
                 opacity: typeof src.opacity === 'number' ? src.opacity : 1,
                 borderRadius: radius,
+                zIndex: 5 + Math.min(12, order),
               }}
               className={`absolute overflow-hidden bg-black ${
-                isPreview
-                  ? 'z-[5] border border-[#3B82F6]/70'
-                  : 'z-[8] border-0'
+                isPreview ? 'border border-[#3B82F6]/70' : 'border-0'
               }`}
               onPointerDown={(e) => {
                 if (isPreview) {
@@ -1413,6 +1633,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                     className="h-full w-full touch-none object-contain"
                   />
                   {renderEmbedOverlays(previewScene, 'preview')}
+                  <canvas
+                    ref={previewOverlayCanvasRef}
+                    className="pointer-events-none absolute inset-0 z-[20] h-full w-full object-contain"
+                  />
                   {activeScrNav && activeScrTotal > 1 && onSelectScriptureIndex && (
                     <div
                       onPointerDown={(e) => e.stopPropagation()}
@@ -1782,6 +2006,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   className="h-full w-full object-contain"
                 />
                 {renderEmbedOverlays(programScene, 'program')}
+                <canvas
+                  ref={programOverlayCanvasRef}
+                  className="pointer-events-none absolute inset-0 z-[20] h-full w-full object-contain"
+                />
               </div>
             </div>
           </div>

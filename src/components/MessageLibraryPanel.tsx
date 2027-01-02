@@ -3,6 +3,7 @@ import {
   ExternalLink,
   FileAudio,
   FileText,
+  FolderOpen,
   Link2,
   Loader2,
   Pause,
@@ -97,6 +98,7 @@ export const MessageLibraryPanel: React.FC<MessageLibraryPanelProps> = ({
   const [savingAudio, setSavingAudio] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const audioFileInputRef = useRef<HTMLInputElement | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const activeObjectUrlRef = useRef<string | null>(null);
@@ -232,22 +234,36 @@ export const MessageLibraryPanel: React.FC<MessageLibraryPanelProps> = ({
   };
 
   const handleImportFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
+    const rawFiles = Array.from(e.target.files || []);
     e.target.value = '';
-    if (files.length === 0) return;
+    const files = rawFiles.filter((f) =>
+      /\.(txt|md|json|html?|text)$/i.test(f.name)
+    );
+    if (files.length === 0) {
+      if (rawFiles.length > 0) {
+        setNotice(
+          'Aucun fichier texte exploitable (.txt, .md, .html, .json) trouvé dans cette sélection.'
+        );
+      }
+      return;
+    }
 
     setImporting(true);
     setNotice(null);
     try {
       const added: MessageDocument[] = [];
+      let totalParas = 0;
       for (const file of files) {
         const raw = await readFileSmartText(file);
         const parsed = parseMessageImportFile(raw, file.name, author);
+        for (const doc of parsed) {
+          totalParas += doc.paragraphs.length;
+        }
         added.push(...parsed);
       }
       if (added.length === 0) {
         setNotice(
-          'Aucun texte exploitable détecté. Formats acceptés : .txt, .md, .json.'
+          'Aucun texte exploitable détecté. Formats acceptés : .txt, .md, .html, .json.'
         );
         return;
       }
@@ -259,7 +275,7 @@ export const MessageLibraryPanel: React.FC<MessageLibraryPanelProps> = ({
         onSelectParagraph(added[0], 0);
       }
       setNotice(
-        `${added.length} document${added.length > 1 ? 's' : ''} enregistré${added.length > 1 ? 's' : ''} hors ligne.`
+        `${added.length} document${added.length > 1 ? 's' : ''} (${totalParas} paragraphes) enregistré${added.length > 1 ? 's' : ''} hors ligne.`
       );
     } catch {
       setNotice('Erreur lors de l’importation des fichiers.');
@@ -455,6 +471,7 @@ export const MessageLibraryPanel: React.FC<MessageLibraryPanelProps> = ({
               onClick={() => fileInputRef.current?.click()}
               disabled={importing}
               className="inline-flex min-h-[30px] items-center gap-1 rounded-md bg-[#2563EB] px-2.5 text-[11px] font-semibold text-white hover:bg-[#1D4ED8] disabled:opacity-50"
+              title="Importer un ou plusieurs fichiers (.txt, .md, .html, .json)"
             >
               {importing ? (
                 <Loader2 className="h-3 w-3 animate-spin" />
@@ -467,7 +484,25 @@ export const MessageLibraryPanel: React.FC<MessageLibraryPanelProps> = ({
               ref={fileInputRef}
               type="file"
               multiple
-              accept=".txt,.md,.json,text/plain,application/json"
+              accept=".txt,.md,.json,.html,.htm,text/plain,text/html,application/json"
+              className="hidden"
+              onChange={(e) => void handleImportFiles(e)}
+            />
+            <button
+              type="button"
+              onClick={() => folderInputRef.current?.click()}
+              disabled={importing}
+              className="inline-flex min-h-[30px] items-center gap-1 rounded-md border border-[#3B82F6]/60 bg-[#1E3A8A]/35 px-2.5 text-[11px] font-semibold text-[#BFDBFE] hover:bg-[#2563EB] hover:text-white disabled:opacity-50"
+              title="Importer tout un dossier de brochures / lettres (tous les paragraphes hors ligne)"
+            >
+              <FolderOpen className="h-3 w-3" />
+              <span>Dossier complet</span>
+            </button>
+            <input
+              ref={folderInputRef}
+              type="file"
+              multiple
+              {...({ webkitdirectory: '', directory: '' } as React.InputHTMLAttributes<HTMLInputElement>)}
               className="hidden"
               onChange={(e) => void handleImportFiles(e)}
             />

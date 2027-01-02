@@ -31,6 +31,9 @@ export interface RenderOptions {
   disableChromaKey?: boolean;
   chromaScale?: number;
   scriptureOverlay?: ScriptureOverlayState | null;
+  sourceStart?: number;
+  sourceEnd?: number;
+  transparentBg?: boolean;
 }
 
 // Reusable offscreen buffers for real-time chroma/luma key & nested scenes
@@ -1372,14 +1375,24 @@ export function renderSceneToCanvas(
 ) {
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'medium';
-  ctx.fillStyle = '#090B0E';
-  ctx.fillRect(0, 0, cw, ch);
+  if (options?.transparentBg) {
+    ctx.clearRect(0, 0, cw, ch);
+  } else {
+    ctx.fillStyle = '#090B0E';
+    ctx.fillRect(0, 0, cw, ch);
+  }
 
   const visited = visitedScenes || new Set<string>([scene.id]);
   const groupMap = new Map(
     (scene.groups || []).map((g) => [g.id, g])
   );
-  for (const src of scene.sources) {
+  const startIdx = Math.max(0, options?.sourceStart ?? 0);
+  const endIdx = Math.min(
+    scene.sources.length,
+    options?.sourceEnd ?? scene.sources.length
+  );
+  for (let i = startIdx; i < endIdx; i++) {
+    const src = scene.sources[i];
     let grpOpacity = 1;
     if (src.groupId) {
       const grp = groupMap.get(src.groupId);

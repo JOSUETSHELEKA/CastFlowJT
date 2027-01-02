@@ -4081,9 +4081,11 @@ async function startServer() {
     nowPlaying: string;
     programSchedule: string[];
     streamOverlay: TvStreamOverlay | null;
+    hasOverlay: boolean;
     bitrateKbps: number;
     sampleRate: number;
     lastFrame: Buffer | null;
+    lastOverlayFrame: Buffer | null;
     initChunk: Buffer | null;
     mimeType: string;
   }
@@ -4103,6 +4105,7 @@ async function startServer() {
       nowPlaying: room.nowPlaying,
       programSchedule: room.programSchedule,
       streamOverlay: room.onAir ? room.streamOverlay : null,
+      hasOverlay: Boolean(room.onAir && room.hasOverlay),
       bitrateKbps: room.bitrateKbps,
       sampleRate: room.sampleRate,
       mimeType: room.mimeType,
@@ -4135,6 +4138,7 @@ async function startServer() {
       nowPlaying: room.nowPlaying,
       programSchedule: room.programSchedule,
       streamOverlay: room.onAir ? room.streamOverlay : null,
+      hasOverlay: Boolean(room.onAir && room.hasOverlay),
       hasFrame: Boolean(room.lastFrame),
       bitrateKbps: room.bitrateKbps,
       viewers: room.viewers.size,
@@ -4166,6 +4170,9 @@ async function startServer() {
         const tag = buf[0];
         if (tag === 0x02) {
           room.lastFrame = buf;
+        } else if (tag === 0x04) {
+          room.lastOverlayFrame = buf;
+          room.hasOverlay = true;
         } else if (tag === 0x03 && !room.initChunk) {
           room.initChunk = buf;
         }
@@ -4234,9 +4241,11 @@ async function startServer() {
             nowPlaying: sanitizeText(msg.nowPlaying, 120) || 'Émission en direct',
             programSchedule,
             streamOverlay,
+            hasOverlay: Boolean(broadcastMode === 'program' && msg.hasOverlay),
             bitrateKbps: bitrate,
             sampleRate,
             lastFrame: null,
+            lastOverlayFrame: null,
             initChunk: null,
             mimeType,
           };
@@ -4252,10 +4261,17 @@ async function startServer() {
           room.programSchedule = programSchedule;
           if (broadcastMode === 'playlist') {
             room.streamOverlay = null;
+            room.hasOverlay = false;
+            room.lastOverlayFrame = null;
           } else if ('streamOverlay' in msg) {
             room.streamOverlay = streamOverlay;
           }
+          if ('hasOverlay' in msg) {
+            room.hasOverlay = Boolean(broadcastMode === 'program' && msg.hasOverlay);
+            if (!room.hasOverlay) room.lastOverlayFrame = null;
+          }
           room.lastFrame = null;
+          room.lastOverlayFrame = null;
           room.initChunk = null;
           room.bitrateKbps = bitrate;
           room.sampleRate = sampleRate;
@@ -4282,8 +4298,22 @@ async function startServer() {
         }
         if (room.broadcastMode === 'playlist') {
           room.streamOverlay = null;
-        } else if ('streamOverlay' in msg) {
-          room.streamOverlay = sanitizeStreamOverlay(msg.streamOverlay);
+          room.hasOverlay = false;
+          room.lastOverlayFrame = null;
+        } else {
+          if ('streamOverlay' in msg) {
+            room.streamOverlay = sanitizeStreamOverlay(msg.streamOverlay);
+            if (!room.streamOverlay) {
+              room.hasOverlay = false;
+              room.lastOverlayFrame = null;
+            }
+          }
+          if ('hasOverlay' in msg) {
+            room.hasOverlay = Boolean(msg.hasOverlay);
+            if (!room.hasOverlay) {
+              room.lastOverlayFrame = null;
+            }
+          }
         }
         if (typeof msg.bitrateKbps === 'number' && Number.isFinite(msg.bitrateKbps)) {
           room.bitrateKbps = Math.max(100, Math.min(100000, Math.round(msg.bitrateKbps)));
@@ -4298,7 +4328,9 @@ async function startServer() {
         }
         room.onAir = false;
         room.streamOverlay = null;
+        room.hasOverlay = false;
         room.lastFrame = null;
+        room.lastOverlayFrame = null;
         room.initChunk = null;
         broadcastTvMeta(room);
       } else if (msg.type === 'tv:watch' && rid) {
@@ -4317,9 +4349,11 @@ async function startServer() {
             nowPlaying: 'En attente du direct...',
             programSchedule: [],
             streamOverlay: null,
+            hasOverlay: false,
             bitrateKbps: 1500,
             sampleRate: 24000,
             lastFrame: null,
+            lastOverlayFrame: null,
             initChunk: null,
             mimeType: 'video/webm;codecs=vp8,opus',
           };
@@ -4329,6 +4363,14 @@ async function startServer() {
         broadcastTvMeta(room);
         if (room.onAir && room.lastFrame && ws.readyState === WebSocket.OPEN) {
           ws.send(room.lastFrame, { binary: true });
+        }
+        if (
+          room.onAir &&
+          room.hasOverlay &&
+          room.lastOverlayFrame &&
+          ws.readyState === WebSocket.OPEN
+        ) {
+          ws.send(room.lastOverlayFrame, { binary: true });
         }
         if (room.onAir && room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
           room.hostWs.send(JSON.stringify({ type: 'tv:viewer-joined', viewers: room.viewers.size }));

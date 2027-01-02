@@ -34,11 +34,13 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
   const [broadcastMode, setBroadcastMode] = useState<'program' | 'playlist'>('program');
   const [programSchedule, setProgramSchedule] = useState<string[]>([]);
   const [streamOverlay, setStreamOverlay] = useState<BroadcastStreamOverlay | null>(null);
+  const [hasOverlay, setHasOverlay] = useState(false);
   const [playTrigger, setPlayTrigger] = useState(0);
   const [reloadTick, setReloadTick] = useState(0);
 
   const playerWrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
   const nextPlayTimeRef = useRef<number>(0);
@@ -109,6 +111,46 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
       img.src = url;
     };
 
+    let overlayDrawing = false;
+    let lastOverlayBlobUrl: string | null = null;
+    const drawOverlayFrame = (bytes: Uint8Array) => {
+      if (overlayDrawing) return;
+      const oCanvas = overlayCanvasRef.current;
+      if (!oCanvas) return;
+      overlayDrawing = true;
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      const blob = new Blob([copy.buffer], { type: 'image/png' });
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        if (lastOverlayBlobUrl) URL.revokeObjectURL(lastOverlayBlobUrl);
+        lastOverlayBlobUrl = url;
+        if (oCanvas.width !== img.naturalWidth || oCanvas.height !== img.naturalHeight) {
+          oCanvas.width = img.naturalWidth || 1280;
+          oCanvas.height = img.naturalHeight || 720;
+        }
+        const ctx = oCanvas.getContext('2d');
+        if (ctx) {
+          ctx.clearRect(0, 0, oCanvas.width, oCanvas.height);
+          ctx.drawImage(img, 0, 0, oCanvas.width, oCanvas.height);
+        }
+        setHasOverlay(true);
+        overlayDrawing = false;
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        overlayDrawing = false;
+      };
+      img.src = url;
+    };
+    const clearOverlayCanvas = () => {
+      const oCanvas = overlayCanvasRef.current;
+      if (!oCanvas) return;
+      const ctx = oCanvas.getContext('2d');
+      if (ctx) ctx.clearRect(0, 0, oCanvas.width, oCanvas.height);
+    };
+
     const schedulePcm = (bytes: Uint8Array) => {
       if (!unlockedRef.current || mutedRef.current) return;
       const ctx = audioCtxRef.current;
@@ -153,6 +195,7 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
           nowPlaying?: string;
           programSchedule?: string[];
           streamOverlay?: BroadcastStreamOverlay | null;
+          hasOverlay?: boolean;
           hasFrame?: boolean;
           viewers?: number;
         };
@@ -166,9 +209,19 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
         if (!data.onAir || data.broadcastMode === 'playlist') {
           overlaySeen = false;
           setStreamOverlay(null);
+          setHasOverlay(false);
+          clearOverlayCanvas();
         } else if ('streamOverlay' in data && data.streamOverlay !== undefined) {
           overlaySeen = Boolean(data.streamOverlay);
           setStreamOverlay(data.streamOverlay || null);
+          if (!data.streamOverlay) {
+            setHasOverlay(false);
+            clearOverlayCanvas();
+          }
+        }
+        if ('hasOverlay' in data && data.hasOverlay === false) {
+          setHasOverlay(false);
+          clearOverlayCanvas();
         }
         if (typeof data.hasFrame === 'boolean' && data.hasFrame) {
           frameSeen = true;
@@ -216,6 +269,8 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
             liveSeen = true;
             drawJpegFrame(payload);
             setStatus('live');
+          } else if (tag === 0x04) {
+            drawOverlayFrame(payload);
           }
           return;
         }
@@ -233,6 +288,15 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
             if ('streamOverlay' in msg) {
               overlaySeen = Boolean(msg.onAir && msg.streamOverlay);
               setStreamOverlay(msg.onAir ? (msg.streamOverlay as BroadcastStreamOverlay | null) : null);
+              if (!msg.onAir || !msg.streamOverlay) {
+                setHasOverlay(false);
+                clearOverlayCanvas();
+              }
+            }
+            if ('hasOverlay' in msg) {
+              const ho = Boolean(msg.onAir && msg.hasOverlay);
+              setHasOverlay(ho);
+              if (!ho) clearOverlayCanvas();
             }
             if (typeof msg.sampleRate === 'number' && msg.sampleRate >= 8000) {
               sampleRateRef.current = msg.sampleRate;
@@ -244,7 +308,9 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
               frameSeen = false;
               overlaySeen = false;
               setHasFrame(false);
+              setHasOverlay(false);
               setStreamOverlay(null);
+              clearOverlayCanvas();
             }
           }
         } catch {
@@ -281,6 +347,7 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
       if (pollTimer) window.clearInterval(pollTimer);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+      if (lastOverlayBlobUrl) URL.revokeObjectURL(lastOverlayBlobUrl);
       ws?.close();
       if (audioCtxRef.current) {
         void audioCtxRef.current.close().catch(() => {});
@@ -452,8 +519,18 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
               </div>
             )}
 
+            {/* Transparent top-layer overlay canvas (Bible, Logo, Text, Camera placed ABOVE YouTube in Sources) */}
+            <canvas
+              ref={overlayCanvasRef}
+              width={1280}
+              height={720}
+              className={`pointer-events-none absolute inset-0 z-[16] h-full w-full object-contain ${
+                status === 'live' && streamOverlay && hasOverlay ? 'opacity-100' : 'opacity-0'
+              }`}
+            />
+
             {status === 'live' && (hasFrame || Boolean(streamOverlay)) && (
-              <div className="pointer-events-none absolute left-3 top-3 z-20 flex items-center gap-2 rounded-md bg-black/65 px-2.5 py-1 text-[11px] font-bold text-white backdrop-blur-sm">
+              <div className="pointer-events-none absolute left-3 top-3 z-[25] flex items-center gap-2 rounded-md bg-black/65 px-2.5 py-1 text-[11px] font-bold text-white backdrop-blur-sm">
                 <span className="h-2 w-2 rounded-full bg-[#E53935] animate-pulse" />
                 <span>DIRECT</span>
               </div>

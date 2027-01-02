@@ -1012,6 +1012,10 @@ export default function App() {
     imageCache: new Map(),
   });
   const programCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const programOverlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const liveCompositeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const liveTabCaptureStreamRef = useRef<MediaStream | null>(null);
+  const [liveTabCaptureActive, setLiveTabCaptureActive] = useState(false);
   const mediaSinkRef = useRef<HTMLDivElement | null>(null);
   const saveDebounceRef = useRef<number | null>(null);
   const transitionRef = useRef<TransitionState | null>(null);
@@ -3343,6 +3347,47 @@ export default function App() {
     []
   );
 
+  const programHasTopOverlay = useCallback(
+    (scene: Scene): boolean => {
+      const groupMap = new Map((scene.groups || []).map((g) => [g.id, g]));
+      let firstEmbedIdx = -1;
+      for (let i = 0; i < scene.sources.length; i++) {
+        const s = scene.sources[i];
+        if (!s.visible) continue;
+        if (s.groupId) {
+          const grp = groupMap.get(s.groupId);
+          if (grp && !grp.visible) continue;
+        }
+        if (s.type === 'streamLink' && s.streamUrl) {
+          const p = parseStreamLink(s.streamUrl);
+          if (p && !p.canvasDirect && p.embedUrl) {
+            firstEmbedIdx = i;
+            break;
+          }
+        }
+      }
+      if (firstEmbedIdx < 0) return false;
+      if (viewerTicker.enabled) return true;
+      for (let i = firstEmbedIdx + 1; i < scene.sources.length; i++) {
+        const s = scene.sources[i];
+        if (!s.visible) continue;
+        if (s.groupId) {
+          const grp = groupMap.get(s.groupId);
+          if (grp && !grp.visible) continue;
+        }
+        if (s.type === 'scripture' && !liveScripture) continue;
+        if (s.type === 'audio') continue;
+        return true;
+      }
+      return Boolean(
+        liveScripture && !scene.sources.some((s) => s.type === 'scripture')
+      );
+    },
+    [liveScripture, viewerTicker.enabled]
+  );
+  const programHasTopOverlayRef = useRef<boolean>(false);
+  programHasTopOverlayRef.current = programHasTopOverlay(programScene);
+
   const programStreamOverlayRef = useRef<BroadcastStreamOverlay | null>(null);
   programStreamOverlayRef.current = getProgramStreamOverlay(programScene);
 
@@ -3356,6 +3401,7 @@ export default function App() {
       broadcastMode?: TvBroadcastMode;
       playlist?: TvVideoItem[];
       streamOverlay?: BroadcastStreamOverlay | null;
+      hasOverlay?: boolean;
     }) => {
       const ws = tvWsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -3373,13 +3419,17 @@ export default function App() {
             overrides && 'streamOverlay' in overrides
               ? overrides.streamOverlay
               : programStreamOverlayRef.current,
+          hasOverlay:
+            overrides && 'hasOverlay' in overrides
+              ? overrides.hasOverlay
+              : programHasTopOverlayRef.current,
         })
       );
     },
     []
   );
 
-  // Keep TV viewers synced immediately whenever Direct switches to/from a YouTube or web stream
+  // Keep TV viewers synced immediately whenever Direct switches to/from a YouTube stream or top overlay layers change
   const lastTvOverlaySigRef = useRef<string>('');
   useEffect(() => {
     if (!tvOnAir) {
@@ -3387,17 +3437,29 @@ export default function App() {
       return;
     }
     const overlay = getProgramStreamOverlay(programScene);
-    const sig = overlay
-      ? `${overlay.url}|${overlay.muted ? 1 : 0}|${overlay.x}|${overlay.y}|${overlay.width}|${overlay.height}|${overlay.opacity}`
-      : 'none';
+    const hasTop = programHasTopOverlay(programScene);
+    const sig = `${
+      overlay
+        ? `${overlay.url}|${overlay.muted ? 1 : 0}|${overlay.x}|${overlay.y}|${overlay.width}|${overlay.height}|${overlay.opacity}`
+        : 'none'
+    }|ov:${hasTop ? 1 : 0}`;
     if (sig !== lastTvOverlaySigRef.current) {
       lastTvOverlaySigRef.current = sig;
-      syncTvMeta({ streamOverlay: overlay });
+      syncTvMeta({ streamOverlay: overlay, hasOverlay: hasTop });
     }
     if (tvBroadcastMode === 'program') {
       tvPushFrameRef.current?.();
     }
-  }, [programScene, liveScripture, tvOnAir, tvBroadcastMode, getProgramStreamOverlay, syncTvMeta]);
+  }, [
+    programScene,
+    liveScripture,
+    viewerTicker.enabled,
+    tvOnAir,
+    tvBroadcastMode,
+    getProgramStreamOverlay,
+    programHasTopOverlay,
+    syncTvMeta,
+  ]);
 
   // Keep broadcast Studio PC awake 24/7 while TV or Radio is ON AIR
   useEffect(() => {
@@ -3774,6 +3836,52 @@ export default function App() {
       tvFpsTickRef.current = performance.now();
       setTvCaptureError(null);
 
+      const overlaySnapCanvas = document.createElement('canvas');
+      let busyOverlayEncoding = false;
+      let lastOverlaySentAt = 0;
+
+      const pushOverlayFrameIfNeeded = () => {
+        if (
+          busyOverlayEncoding ||
+          ws.readyState !== WebSocket.OPEN ||
+          ws.bufferedAmount > 1024 * 1024 ||
+          tvBroadcastModeRef.current !== 'program' ||
+          !programHasTopOverlayRef.current
+        ) {
+          return;
+        }
+        const now = performance.now();
+        if (now - lastOverlaySentAt < 220) return;
+        const ovSrc = programOverlayCanvasRef.current;
+        if (!ovSrc || !ovSrc.width || !ovSrc.height) return;
+        const profile = getTvProfile(tvBitrateKbpsRef.current);
+        const ovH = Math.max(120, Math.round((ovSrc.height / ovSrc.width) * profile.width));
+        if (overlaySnapCanvas.width !== profile.width || overlaySnapCanvas.height !== ovH) {
+          overlaySnapCanvas.width = profile.width;
+          overlaySnapCanvas.height = ovH;
+        }
+        const octx = overlaySnapCanvas.getContext('2d');
+        if (!octx) return;
+        try {
+          octx.clearRect(0, 0, overlaySnapCanvas.width, overlaySnapCanvas.height);
+          octx.drawImage(ovSrc, 0, 0, overlaySnapCanvas.width, overlaySnapCanvas.height);
+          busyOverlayEncoding = true;
+          lastOverlaySentAt = now;
+          overlaySnapCanvas.toBlob(
+            (blob) => {
+              busyOverlayEncoding = false;
+              if (!blob || ws.readyState !== WebSocket.OPEN) return;
+              void blob.arrayBuffer().then((ab) => {
+                sendTaggedBinary(ws, 0x04, new Uint8Array(ab));
+              });
+            },
+            'image/png'
+          );
+        } catch {
+          busyOverlayEncoding = false;
+        }
+      };
+
       const pushFrame = () => {
         if (busyEncoding || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 1024 * 1024) {
           return;
@@ -3810,6 +3918,8 @@ export default function App() {
             const sctx = snapCanvas.getContext('2d');
             if (!sctx) return;
             sctx.drawImage(src, 0, 0, snapCanvas.width, snapCanvas.height);
+            // Send transparent top overlay PNG (layers placed ABOVE YouTube) separately as tag 0x04
+            pushOverlayFrameIfNeeded();
           }
 
           busyEncoding = true;
@@ -3919,6 +4029,7 @@ export default function App() {
             broadcastMode: mode,
             programSchedule: list.map((v) => v.title).slice(0, 30),
             streamOverlay: liveOverlay,
+            hasOverlay: mode === 'program' && programHasTopOverlayRef.current,
           })
         );
 
@@ -3970,6 +4081,7 @@ export default function App() {
               syncTvMeta({
                 broadcastMode: 'program',
                 streamOverlay: getProgramStreamOverlay(programSceneRef.current),
+                hasOverlay: programHasTopOverlayRef.current,
               });
             }
           }
@@ -5315,11 +5427,79 @@ export default function App() {
     }
   };
 
-  // Combine Canvas video stream + filtered Web Audio master bus
+  const handleToggleTabCaptureForLive = useCallback(async () => {
+    if (liveTabCaptureStreamRef.current) {
+      liveTabCaptureStreamRef.current.getTracks().forEach((t) => t.stop());
+      liveTabCaptureStreamRef.current = null;
+      setLiveTabCaptureActive(false);
+      showToast('Capture d’onglet pour le Live arrêtée.', 'info');
+      return;
+    }
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      showToast('La capture d’onglet n’est pas disponible sur ce navigateur.', 'error');
+      return;
+    }
+    try {
+      const displayOpts = {
+        video: { frameRate: settings.fps },
+        audio: true,
+        preferCurrentTab: true,
+      } as DisplayMediaStreamOptions;
+      const stream = await navigator.mediaDevices.getDisplayMedia(displayOpts);
+      liveTabCaptureStreamRef.current = stream;
+      setLiveTabCaptureActive(true);
+      const vTrack = stream.getVideoTracks()[0];
+      if (vTrack) {
+        vTrack.onended = () => {
+          liveTabCaptureStreamRef.current = null;
+          setLiveTabCaptureActive(false);
+        };
+      }
+      showToast(
+        'Capture active ! YouTube, l’audio et vos textes Bible/Logo seront diffusés sur vos plateformes Live.',
+        'success'
+      );
+    } catch {
+      showToast('Capture d’onglet annulée.', 'info');
+    }
+  }, [settings.fps, showToast]);
+
+  // Combine Canvas video stream (or captured tab stream with YouTube) + filtered Web Audio master bus
   const buildCompositeStream = (): MediaStream | null => {
+    const tabStream = liveTabCaptureStreamRef.current;
+    if (tabStream && tabStream.getVideoTracks().some((t) => t.readyState === 'live')) {
+      const tracks: MediaStreamTrack[] = [...tabStream.getVideoTracks()];
+      const tabAudio = tabStream.getAudioTracks().filter((t) => t.readyState === 'live');
+      const studioAudio = audioEngineRef.current?.getMasterAudioStream()?.getAudioTracks() || [];
+      if (tabAudio.length > 0) {
+        tracks.push(...tabAudio);
+      } else if (studioAudio.length > 0) {
+        tracks.push(...studioAudio);
+      }
+      return new MediaStream(tracks);
+    }
     const canvas = programCanvasRef.current;
     if (!canvas) return null;
-    const videoStream = canvas.captureStream(settings.fps);
+    const ovCanvas = programOverlayCanvasRef.current;
+    const hasTop = programHasTopOverlayRef.current && ovCanvas && ovCanvas.width > 0;
+    let sourceCanvas: HTMLCanvasElement = canvas;
+    if (hasTop && ovCanvas) {
+      if (!liveCompositeCanvasRef.current) {
+        liveCompositeCanvasRef.current = document.createElement('canvas');
+      }
+      const comp = liveCompositeCanvasRef.current;
+      if (comp.width !== canvas.width || comp.height !== canvas.height) {
+        comp.width = canvas.width || 1280;
+        comp.height = canvas.height || 720;
+      }
+      const cctx = comp.getContext('2d');
+      if (cctx) {
+        cctx.drawImage(canvas, 0, 0, comp.width, comp.height);
+        cctx.drawImage(ovCanvas, 0, 0, comp.width, comp.height);
+      }
+      sourceCanvas = comp;
+    }
+    const videoStream = sourceCanvas.captureStream(settings.fps);
     const tracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
     const audioStream = audioEngineRef.current?.getMasterAudioStream();
     if (audioStream) {
@@ -10568,6 +10748,7 @@ export default function App() {
         settings={settings}
         isLive={isLive}
         isRecording={isRecording}
+        tvOnAir={tvOnAir}
         selectedSourceId={selectedSourceId}
         onSelectSource={setSelectedSourceId}
         onUpdateSource={handleUpdateSource}
@@ -10584,6 +10765,7 @@ export default function App() {
         allScenes={scenes}
         mediaRef={mediaRef}
         programCanvasRef={programCanvasRef}
+        programOverlayCanvasRef={programOverlayCanvasRef}
         transitionRef={transitionRef}
         programActivatedAtRef={programActivatedAtRef}
         previewActivatedAtRef={previewActivatedAtRef}
@@ -12547,6 +12729,9 @@ export default function App() {
             stopDestinationInternal(id);
             setDestinations((prev) => prev.filter((d) => d.id !== id));
           }}
+          externalStreamTitle={programStreamOverlayRef.current?.title || null}
+          tabCaptureActive={liveTabCaptureActive}
+          onToggleTabCapture={() => void handleToggleTabCaptureForLive()}
           onClose={() => setShowDestinations(false)}
         />
       )}
