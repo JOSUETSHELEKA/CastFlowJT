@@ -1,3 +1,8 @@
+import {
+  EXTENDED_BRANHAM_CATALOG,
+  EXTENDED_FRANK_CATALOG,
+} from './messageCatalogExtended';
+
 export type MessageAuthor = 'branham' | 'frank';
 
 export interface MessageDocument {
@@ -342,11 +347,27 @@ export const BRANHAM_OFFICIAL_ARCHIVE_URL = 'https://branham.org/fr/MessageAudio
 export const BRANHAM_FR_PORTAL_URL = 'https://branham.fr';
 export const FRANK_OFFICIAL_ARCHIVE_URL = 'https://www.freie-volksmission.de';
 
+function mergeCatalogs(
+  primary: MessageDocument[],
+  secondary: MessageDocument[]
+): MessageDocument[] {
+  const seen = new Set<string>();
+  const out: MessageDocument[] = [];
+  for (const item of [...primary, ...secondary]) {
+    const key = `${item.author}:${item.code.toUpperCase()}:${item.title.toLowerCase()}`;
+    if (seen.has(item.id) || seen.has(key)) continue;
+    seen.add(item.id);
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
 /**
  * Verified chronological index of major official VGR French brochures & sermon series (1947–1965).
  * Full copyrighted texts can be imported locally (.txt / .json / .md) for 100% offline reading & projection.
  */
-export const DEFAULT_BRANHAM_CATALOG: MessageDocument[] = [
+const CORE_BRANHAM_CATALOG: MessageDocument[] = [
   { id: 'wmb-47-0412', author: 'branham', code: '47-0412', year: 1947, title: 'La foi est une ferme assurance', seriesOrLocation: 'Oakland, CA', officialUrl: 'https://branham.org/fr/MessageAudio', paragraphs: [] },
   { id: 'wmb-50-0115', author: 'branham', code: '50-0115', year: 1950, title: 'Crois-tu cela ?', seriesOrLocation: 'Houston, TX', officialUrl: 'https://branham.org/fr/MessageAudio', paragraphs: [] },
   { id: 'wmb-52-0713', author: 'branham', code: '52-0713', year: 1952, title: 'La foi qui a été transmise aux saints une fois pour toutes', seriesOrLocation: 'Hammond, IN', officialUrl: 'https://branham.org/fr/MessageAudio', paragraphs: [] },
@@ -394,11 +415,16 @@ export const DEFAULT_BRANHAM_CATALOG: MessageDocument[] = [
   { id: 'wmb-65-1212', author: 'branham', code: '65-1212', year: 1965, title: 'La communion', seriesOrLocation: 'Tucson, AZ', officialUrl: 'https://branham.org/fr/MessageAudio', paragraphs: [] },
 ];
 
+export const DEFAULT_BRANHAM_CATALOG: MessageDocument[] = mergeCatalogs(
+  EXTENDED_BRANHAM_CATALOG,
+  CORE_BRANHAM_CATALOG
+).sort((a, b) => a.year - b.year || a.code.localeCompare(b.code));
+
 /**
  * Index of official circular letters & key doctrinal publications by Ewald Frank (Freie Volksmission Krefeld).
  * Full letter texts can be imported locally (.txt / .json / .md) for 100% offline reading & live projection.
  */
-export const DEFAULT_FRANK_CATALOG: MessageDocument[] = [
+const CORE_FRANK_CATALOG: MessageDocument[] = [
   { id: 'ef-1969', author: 'frank', code: 'LC-1969', year: 1969, title: 'Premières lettres circulaires — Le commencement de la proclamation en Europe', seriesOrLocation: 'Freie Volksmission · Krefeld', officialUrl: FRANK_OFFICIAL_ARCHIVE_URL, paragraphs: [] },
   { id: 'ef-sp-epouse', author: 'frank', code: 'ED-SP', year: 1975, title: 'À l’Église-Épouse de Jésus-Christ', seriesOrLocation: 'Édition spéciale · Krefeld', officialUrl: FRANK_OFFICIAL_ARCHIVE_URL, paragraphs: [] },
   { id: 'ef-sp-parole', author: 'frank', code: 'ED-SP', year: 1982, title: 'La Parole de Dieu demeure éternellement', seriesOrLocation: 'Enseignement doctrinal · Krefeld', officialUrl: FRANK_OFFICIAL_ARCHIVE_URL, paragraphs: [] },
@@ -412,3 +438,8 @@ export const DEFAULT_FRANK_CATALOG: MessageDocument[] = [
   { id: 'ef-lc-2023', author: 'frank', code: 'LC-2023', year: 2023, title: 'Lettres circulaires 2023 (Éditions en français)', seriesOrLocation: 'Mission Populaire Libre · Krefeld', officialUrl: FRANK_OFFICIAL_ARCHIVE_URL, paragraphs: [] },
   { id: 'ef-lc-2024', author: 'frank', code: 'LC-2024', year: 2024, title: 'Lettres circulaires 2024 (Dernières éditions publiées)', seriesOrLocation: 'Mission Populaire Libre · Krefeld', officialUrl: FRANK_OFFICIAL_ARCHIVE_URL, paragraphs: [] },
 ];
+
+export const DEFAULT_FRANK_CATALOG: MessageDocument[] = mergeCatalogs(
+  EXTENDED_FRANK_CATALOG,
+  CORE_FRANK_CATALOG
+).sort((a, b) => b.year - a.year || a.code.localeCompare(b.code));

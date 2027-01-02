@@ -98,8 +98,10 @@ export const ChannelPlayer: React.FC<ChannelPlayerProps> = ({
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const initialMutedRef = useRef(muted);
   const [error, setError] = useState<string | null>(null);
+  const [embedBlockedError, setEmbedBlockedError] = useState<string | null>(null);
   const [needsInteractionHint, setNeedsInteractionHint] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
+  const nudgeTimersRef = useRef<number[]>([]);
 
   const parsed = parseStreamLink(url);
 
@@ -114,7 +116,10 @@ export const ChannelPlayer: React.FC<ChannelPlayerProps> = ({
   // Sync playback cleanly for direct <video> streams with 24/7 auto-retry on fatal error
   useEffect(() => {
     setError(null);
+    setEmbedBlockedError(null);
     setNeedsInteractionHint(false);
+    nudgeTimersRef.current.forEach((id) => window.clearTimeout(id));
+    nudgeTimersRef.current = [];
     if (!parsed || !parsed.mediaUrl) return;
     const video = videoRef.current;
     if (!video) return;
@@ -232,6 +237,64 @@ export const ChannelPlayer: React.FC<ChannelPlayerProps> = ({
     }
   };
 
+  // Listen to YouTube IFrame API events (onReady triggers immediate play, onError handles blocked embeds)
+  useEffect(() => {
+    if (parsed?.kind !== 'youtube') return;
+    const handleMsg = (ev: MessageEvent) => {
+      if (
+        ev.origin !== 'https://www.youtube.com' &&
+        ev.origin !== 'https://www.youtube-nocookie.com'
+      ) {
+        return;
+      }
+      if (!iframeRef.current || ev.source !== iframeRef.current.contentWindow) {
+        return;
+      }
+      let data: { event?: string; info?: unknown } | null = null;
+      if (typeof ev.data === 'string') {
+        try {
+          data = JSON.parse(ev.data) as { event?: string; info?: unknown };
+        } catch {
+          return;
+        }
+      } else if (ev.data && typeof ev.data === 'object') {
+        data = ev.data as { event?: string; info?: unknown };
+      }
+      if (!data) return;
+      if (data.event === 'onReady' && autoPlay) {
+        setEmbedBlockedError(null);
+        sendYouTubePlayCommands();
+      } else if (data.event === 'onError') {
+        const code = Number(data.info);
+        if (code === 101 || code === 150 || code === 153) {
+          setEmbedBlockedError(
+            broadcastOutput
+              ? 'Ce flux externe n’autorise pas la rediffusion intégrée. Choisissez un autre lien ou un flux direct.'
+              : 'Cette vidéo bloque la lecture intégrée (Erreur ' + code + '). Utilisez un autre lien ou un fichier vidéo direct.'
+          );
+        } else if (code === 100 || code === 2) {
+          setEmbedBlockedError(
+            broadcastOutput
+              ? 'Source vidéo temporairement indisponible.'
+              : 'Vidéo introuvable ou lien invalide.'
+          );
+        }
+      } else if (data.event === 'infoDelivery' && data.info && typeof data.info === 'object') {
+        const state = (data.info as { playerState?: number }).playerState;
+        if (state === 1) {
+          setEmbedBlockedError(null);
+          setNeedsInteractionHint(false);
+        }
+      }
+    };
+    window.addEventListener('message', handleMsg);
+    return () => {
+      window.removeEventListener('message', handleMsg);
+      nudgeTimersRef.current.forEach((id) => window.clearTimeout(id));
+      nudgeTimersRef.current = [];
+    };
+  }, [parsed?.kind, parsed?.originalUrl, autoPlay, broadcastOutput, muted]);
+
   // Triggered synchronously when TV viewer activates sound or Studio nudges live playback
   useEffect(() => {
     if (externalPlayTrigger <= 0) return;
@@ -246,6 +309,7 @@ export const ChannelPlayer: React.FC<ChannelPlayerProps> = ({
 
   const handleForcePlayYouTube = () => {
     setNeedsInteractionHint(false);
+    setEmbedBlockedError(null);
     sendYouTubePlayCommands();
   };
 
@@ -312,8 +376,11 @@ export const ChannelPlayer: React.FC<ChannelPlayerProps> = ({
             tabIndex={broadcastOutput ? -1 : 0}
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
             allowFullScreen={!broadcastOutput}
+            loading="eager"
             referrerPolicy="strict-origin-when-cross-origin"
             onLoad={() => {
+              nudgeTimersRef.current.forEach((id) => window.clearTimeout(id));
+              nudgeTimersRef.current = [];
               if (autoPlay && !broadcastOutput) {
                 setNeedsInteractionHint(true);
               }
@@ -328,10 +395,12 @@ export const ChannelPlayer: React.FC<ChannelPlayerProps> = ({
                   );
                   if (autoPlay) {
                     sendYouTubePlayCommands();
-                    window.setTimeout(() => sendYouTubePlayCommands(), 450);
-                    if (broadcastOutput) {
-                      window.setTimeout(() => sendYouTubePlayCommands(), 1500);
-                    }
+                    const delays = broadcastOutput
+                      ? [400, 1200, 2500, 4500]
+                      : [450, 1400];
+                    nudgeTimersRef.current = delays.map((ms) =>
+                      window.setTimeout(() => sendYouTubePlayCommands(), ms)
+                    );
                   }
                 } catch {
                   // ignore
@@ -339,6 +408,24 @@ export const ChannelPlayer: React.FC<ChannelPlayerProps> = ({
               }
             }}
           />
+          {embedBlockedError && (
+            <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-[#090B0E]/95 p-4 text-center">
+              <p className="max-w-sm text-xs font-medium text-[#E2E8F0]">
+                {embedBlockedError}
+              </p>
+              {!broadcastOutput && (
+                <a
+                  href={parsed.originalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#2C333F] bg-[#181C22] px-3 py-1.5 text-[11px] font-medium text-[#93C5FD] hover:text-white"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>Ouvrir sur YouTube</span>
+                </a>
+              )}
+            </div>
+          )}
           {broadcastOutput && (
             <div
               className="absolute inset-0 z-10 cursor-default bg-transparent select-none"

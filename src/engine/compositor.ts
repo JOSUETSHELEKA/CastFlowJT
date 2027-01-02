@@ -30,6 +30,7 @@ export interface RenderOptions {
   allScenes?: Scene[];
   disableChromaKey?: boolean;
   chromaScale?: number;
+  scriptureOverlay?: ScriptureOverlayState | null;
 }
 
 // Reusable offscreen buffers for real-time chroma/luma key & nested scenes
@@ -1379,26 +1380,40 @@ export function renderSceneToCanvas(
     (scene.groups || []).map((g) => [g.id, g])
   );
   for (const src of scene.sources) {
+    let grpOpacity = 1;
     if (src.groupId) {
       const grp = groupMap.get(src.groupId);
       if (grp) {
         if (!grp.visible) continue;
         if (grp.opacity !== undefined && grp.opacity < 0.999) {
-          drawSource(
-            ctx,
-            { ...src, opacity: Math.max(0, Math.min(1, src.opacity * grp.opacity)) },
-            cw,
-            ch,
-            media,
-            nowMs,
-            sceneActivatedAt,
-            options,
-            visited,
-            depth
-          );
-          continue;
+          grpOpacity = grp.opacity;
         }
       }
+    }
+    if (src.type === 'scripture') {
+      if (!src.visible || !options?.scriptureOverlay) continue;
+      const alpha = Math.max(0, Math.min(1, src.opacity * grpOpacity));
+      if (alpha <= 0.001) continue;
+      ctx.save();
+      if (alpha < 0.999) ctx.globalAlpha = alpha;
+      drawScriptureOverlay(ctx, options.scriptureOverlay, cw, ch);
+      ctx.restore();
+      continue;
+    }
+    if (grpOpacity < 0.999) {
+      drawSource(
+        ctx,
+        { ...src, opacity: Math.max(0, Math.min(1, src.opacity * grpOpacity)) },
+        cw,
+        ch,
+        media,
+        nowMs,
+        sceneActivatedAt,
+        options,
+        visited,
+        depth
+      );
+      continue;
     }
     drawSource(ctx, src, cw, ch, media, nowMs, sceneActivatedAt, options, visited, depth);
   }

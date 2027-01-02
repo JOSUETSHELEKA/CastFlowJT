@@ -163,9 +163,12 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
           setBroadcastMode(data.broadcastMode);
         }
         if (Array.isArray(data.programSchedule)) setProgramSchedule(data.programSchedule);
-        if ('streamOverlay' in data) {
-          overlaySeen = Boolean(data.onAir && data.streamOverlay);
-          setStreamOverlay(data.onAir ? data.streamOverlay || null : null);
+        if (!data.onAir || data.broadcastMode === 'playlist') {
+          overlaySeen = false;
+          setStreamOverlay(null);
+        } else if ('streamOverlay' in data && data.streamOverlay !== undefined) {
+          overlaySeen = Boolean(data.streamOverlay);
+          setStreamOverlay(data.streamOverlay || null);
         }
         if (typeof data.hasFrame === 'boolean' && data.hasFrame) {
           frameSeen = true;
@@ -407,21 +410,36 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
               ref={canvasRef}
               width={1280}
               height={720}
-              className="h-full w-full object-contain bg-black"
+              className={`h-full w-full object-contain bg-black transition-opacity duration-150 ${
+                status === 'live' &&
+                streamOverlay &&
+                streamOverlay.width >= 0.98 &&
+                streamOverlay.height >= 0.98
+                  ? 'opacity-0'
+                  : 'opacity-100'
+              }`}
             />
 
             {status === 'live' && streamOverlay && (
               <div
+                key={streamOverlay.url}
                 style={{
                   left: `${Math.max(0, streamOverlay.x * 100)}%`,
                   top: `${Math.max(0, streamOverlay.y * 100)}%`,
                   width: `${Math.min(100, Math.max(8, streamOverlay.width * 100))}%`,
                   height: `${Math.min(100, Math.max(8, streamOverlay.height * 100))}%`,
                   opacity: streamOverlay.opacity ?? 1,
+                  borderRadius:
+                    streamOverlay.maskShape === 'circle'
+                      ? '9999px'
+                      : streamOverlay.maskShape === 'rounded'
+                        ? '10px'
+                        : '0px',
                 }}
-                className="absolute z-[6] overflow-hidden bg-black"
+                className="absolute z-[12] overflow-hidden bg-black"
               >
                 <ChannelPlayer
+                  key={streamOverlay.url}
                   url={streamOverlay.url}
                   title={channelName}
                   muted={muted || streamOverlay.muted}

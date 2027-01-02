@@ -35,6 +35,7 @@ interface TvChannelModalProps {
   onUpdateStreamId?: (nextId: string) => void;
   framesPerSec?: number;
   captureError?: string | null;
+  activeRelayStreamTitle?: string | null;
   onForceStartProgram?: () => void;
   isOnAir: boolean;
   wsStatus?: 'connecting' | 'connected' | 'reconnecting' | 'offline';
@@ -91,6 +92,7 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
   onUpdateStreamId,
   framesPerSec = 0,
   captureError = null,
+  activeRelayStreamTitle = null,
   onForceStartProgram,
   isOnAir,
   wsStatus = 'offline',
@@ -304,6 +306,16 @@ export const TvChannelModal: React.FC<TvChannelModalProps> = ({
                     </div>
                   </div>
                 </div>
+                {activeRelayStreamTitle && broadcastMode === 'program' && (
+                  <div className="flex items-center justify-between gap-2 rounded border border-[#3B82F6]/40 bg-[#1E3A8A]/25 px-2 py-1.5 text-[10px] text-[#BFDBFE]">
+                    <span className="truncate font-medium">
+                      Flux externe relayé : {activeRelayStreamTitle}
+                    </span>
+                    <span className="shrink-0 rounded bg-[#2563EB]/40 px-1.5 py-0.5 text-[9px] font-bold text-white">
+                      {isOnAir ? 'EN ONDE' : 'PRÊT'}
+                    </span>
+                  </div>
+                )}
                 {captureError && (
                   <div className="flex items-start gap-2 rounded border border-amber-500/40 bg-amber-950/40 px-2 py-1.5 text-[10px] text-amber-200">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />

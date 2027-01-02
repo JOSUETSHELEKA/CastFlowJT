@@ -394,6 +394,10 @@ export default function App() {
   const [programScene, setProgramScene] = useState<Scene>(() =>
     cloneScene(initialRef.current!.scenes[0] || DEFAULT_SCENES[0])
   );
+  const programSceneRef = useRef<Scene>(programScene);
+  programSceneRef.current = programScene;
+  const scenesRef = useRef<Scene[]>(scenes);
+  scenesRef.current = scenes;
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
 
   const [audioChannels, setAudioChannels] = useState<AudioChannelState[]>(
@@ -2090,6 +2094,68 @@ export default function App() {
     [previewScripture, liveScripture]
   );
 
+  const formatScriptureSourceName = useCallback(
+    (overlay: ScriptureOverlayState): string => {
+      const prefix =
+        overlay.mode === 'hymn'
+          ? 'Cantique'
+          : overlay.mode === 'brochure'
+            ? 'Brochure'
+            : overlay.mode === 'letter'
+              ? 'Lettre'
+              : 'Bible';
+      const title = (overlay.title || '').trim();
+      const shortTitle = title.length > 34 ? `${title.slice(0, 33)}…` : title;
+      return shortTitle ? `${prefix} · ${shortTitle}` : prefix;
+    },
+    []
+  );
+
+  // Create or update a real type='scripture' source in the target scene.
+  // If absent, append it so it appears at the TOP of Sources (frontmost layer).
+  // If already present, preserve its existing index so operator z-order stays intact.
+  const ensureScriptureSourceInScene = useCallback(
+    (targetSceneId: string, overlay: ScriptureOverlayState) => {
+      const nextName = formatScriptureSourceName(overlay);
+      setScenes((prev) => {
+        let changed = false;
+        const next = prev.map((sc) => {
+          if (sc.id !== targetSceneId) return sc;
+          const idx = sc.sources.findIndex((s) => s.type === 'scripture');
+          if (idx >= 0) {
+            const existing = sc.sources[idx];
+            if (existing.visible && existing.name === nextName) return sc;
+            changed = true;
+            const updatedSources = sc.sources.map((s, i) =>
+              i === idx ? { ...s, name: nextName, visible: true } : s
+            );
+            return { ...sc, sources: updatedSources };
+          }
+          changed = true;
+          const scriptureSrc: SceneSource = {
+            id: `src-scripture-${sc.id}`,
+            name: nextName,
+            type: 'scripture',
+            visible: true,
+            locked: false,
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            opacity: 1,
+            flipX: false,
+            maskShape: 'none',
+            borderColor: '#3B82F6',
+            borderWidth: 0,
+          };
+          return { ...sc, sources: [...sc.sources, scriptureSrc] };
+        });
+        return changed ? next : prev;
+      });
+    },
+    [formatScriptureSourceName]
+  );
+
   const handlePushScriptureLive = useCallback(() => {
     if (!previewScripture) return;
     setLiveScripture({ ...previewScripture });
@@ -2145,6 +2211,7 @@ export default function App() {
         accentColor: '#3B82F6',
       };
       setPreviewScripture(overlay);
+      ensureScriptureSourceInScene(previewSceneId, overlay);
       if (goLive) {
         setLiveScripture(overlay);
         showToast(`Verset du jour en direct : ${verse.reference}`, 'success');
@@ -2152,7 +2219,7 @@ export default function App() {
         showToast(`Verset prêt en aperçu : ${verse.reference}`, 'info');
       }
     },
-    [showToast]
+    [ensureScriptureSourceInScene, previewSceneId, showToast]
   );
 
   // Automatic 24/7 broadcast program & daily verse trigger
@@ -3222,29 +3289,59 @@ export default function App() {
   );
 
   // Compute the primary visible non-canvas embedded stream overlay from programScene for TV viewers
-  const getProgramStreamOverlay = useCallback((scene: Scene): BroadcastStreamOverlay | null => {
-    if (tvBroadcastModeRef.current !== 'program') return null;
-    const activeEmbed = [...scene.sources]
-      .reverse()
-      .find((s) => {
-        if (!s.visible || s.type !== 'streamLink' || !s.streamUrl) return false;
-        const parsed = parseStreamLink(s.streamUrl);
-        return Boolean(parsed && !parsed.canvasDirect && parsed.embedUrl);
-      });
-    if (!activeEmbed || !activeEmbed.streamUrl) return null;
-    return {
-      url: activeEmbed.streamUrl,
-      title: activeEmbed.name || tvChannelNameRef.current || 'Diffusion en direct',
-      muted: Boolean(activeEmbed.mediaMuted),
-      x: activeEmbed.x,
-      y: activeEmbed.y,
-      width: activeEmbed.width,
-      height: activeEmbed.height,
-      opacity: typeof activeEmbed.opacity === 'number' ? activeEmbed.opacity : 1,
-      maskShape: activeEmbed.maskShape || 'none',
-      startedAt: Date.now(),
-    };
-  }, []);
+  // Traverses top-to-bottom in Sources order (highest layer first), respecting group visibility and nested scenes.
+  const getProgramStreamOverlay = useCallback(
+    (scene: Scene, ignoreMode = false): BroadcastStreamOverlay | null => {
+      if (!ignoreMode && tvBroadcastModeRef.current !== 'program') return null;
+
+      const findTopEmbed = (
+        sc: Scene,
+        visited: Set<string>,
+        depth: number
+      ): SceneSource | null => {
+        if (depth > 4 || visited.has(sc.id)) return null;
+        visited.add(sc.id);
+        const groupMap = new Map((sc.groups || []).map((g) => [g.id, g]));
+        const topDown = [...sc.sources].reverse();
+        for (const s of topDown) {
+          if (!s.visible) continue;
+          if (s.groupId) {
+            const grp = groupMap.get(s.groupId);
+            if (grp && !grp.visible) continue;
+          }
+          if (s.type === 'streamLink' && s.streamUrl) {
+            const parsed = parseStreamLink(s.streamUrl);
+            if (parsed && !parsed.canvasDirect && parsed.embedUrl) {
+              return s;
+            }
+          } else if (s.type === 'scene' && s.nestedSceneId) {
+            const child = scenesRef.current.find((x) => x.id === s.nestedSceneId);
+            if (child) {
+              const nestedHit = findTopEmbed(child, visited, depth + 1);
+              if (nestedHit) return nestedHit;
+            }
+          }
+        }
+        return null;
+      };
+
+      const activeEmbed = findTopEmbed(scene, new Set<string>(), 0);
+      if (!activeEmbed || !activeEmbed.streamUrl) return null;
+      return {
+        url: activeEmbed.streamUrl,
+        title: activeEmbed.name || tvChannelNameRef.current || 'Diffusion en direct',
+        muted: Boolean(activeEmbed.mediaMuted),
+        x: activeEmbed.x,
+        y: activeEmbed.y,
+        width: Math.max(0.08, Math.min(1, activeEmbed.width)),
+        height: Math.max(0.08, Math.min(1, activeEmbed.height)),
+        opacity: typeof activeEmbed.opacity === 'number' ? activeEmbed.opacity : 1,
+        maskShape: activeEmbed.maskShape || 'none',
+        startedAt: Date.now(),
+      };
+    },
+    []
+  );
 
   const programStreamOverlayRef = useRef<BroadcastStreamOverlay | null>(null);
   programStreamOverlayRef.current = getProgramStreamOverlay(programScene);
@@ -3802,9 +3899,14 @@ export default function App() {
           return;
         }
         setTvWsStatus('connected');
+        lastTvOverlaySigRef.current = '';
         const mode = tvBroadcastModeRef.current;
         const list = tvVideoPlaylistRef.current;
         const targetRoomId = effectiveTvRoomIdRef.current;
+        const liveOverlay =
+          mode === 'program'
+            ? getProgramStreamOverlay(programSceneRef.current)
+            : null;
         ws.send(
           JSON.stringify({
             type: 'tv:host-start',
@@ -3816,7 +3918,7 @@ export default function App() {
             sampleRate: TARGET_RATE,
             broadcastMode: mode,
             programSchedule: list.map((v) => v.title).slice(0, 30),
-            streamOverlay: mode === 'program' ? programStreamOverlayRef.current : null,
+            streamOverlay: liveOverlay,
           })
         );
 
@@ -3864,6 +3966,12 @@ export default function App() {
             setTvViewers(msg.viewers);
           } else if (msg.type === 'tv:viewer-joined') {
             pushFrame();
+            if (tvBroadcastModeRef.current === 'program') {
+              syncTvMeta({
+                broadcastMode: 'program',
+                streamOverlay: getProgramStreamOverlay(programSceneRef.current),
+              });
+            }
           }
         } catch {
           // ignore
@@ -4421,6 +4529,7 @@ export default function App() {
         activeIndex: idx,
       };
       setPreviewScripture(overlay);
+      ensureScriptureSourceInScene(previewSceneId, overlay);
       if (toLive) {
         setLiveScripture(overlay);
         showToast(`Paroles en direct (${idx + 1}/${quickLyricsLines.length})`, 'success');
@@ -4428,7 +4537,7 @@ export default function App() {
         showToast(`Paroles en aperçu (${idx + 1}/${quickLyricsLines.length})`, 'info');
       }
     },
-    [quickLyricsIndex, quickLyricsLines, showToast]
+    [ensureScriptureSourceInScene, previewSceneId, quickLyricsIndex, quickLyricsLines, showToast]
   );
 
   const handleChangeScriptureChapter = useCallback(
@@ -4499,9 +4608,10 @@ export default function App() {
         },
       };
       setPreviewScripture(nextOverlay);
+      ensureScriptureSourceInScene(previewSceneId, nextOverlay);
       showToast(`Aperçu : ${meta.bookName} ${nextChapter}`, 'info');
     },
-    [previewScripture, liveScripture, showToast]
+    [ensureScriptureSourceInScene, previewSceneId, previewScripture, liveScripture, showToast]
   );
 
   const handleSelectHymnById = useCallback(
@@ -4515,7 +4625,7 @@ export default function App() {
         body: s.lines,
       }));
       const first = items[0];
-      setPreviewScripture({
+      const nextHymnOverlay: ScriptureOverlayState = {
         mode: 'hymn',
         title: first.label,
         subtitle: first.subtitle || 'Strophe 1',
@@ -4528,10 +4638,12 @@ export default function App() {
         items,
         activeIndex: 0,
         hymnId: hymn.id,
-      });
+      };
+      setPreviewScripture(nextHymnOverlay);
+      ensureScriptureSourceInScene(previewSceneId, nextHymnOverlay);
       showToast(`Aperçu : Cantique #${hymn.number}`, 'info');
     },
-    [hymns, previewScripture, liveScripture, showToast]
+    [ensureScriptureSourceInScene, hymns, previewSceneId, previewScripture, liveScripture, showToast]
   );
 
   const handleRegenerateDuplexRoom = () => {
@@ -6213,6 +6325,30 @@ export default function App() {
 
     if (scriptureChanged && previewScripture) {
       setLiveScripture({ ...previewScripture });
+      const progWithScripture = sceneChanged ? next : programScene;
+      if (!progWithScripture.sources.some((s) => s.type === 'scripture')) {
+        const sSrc: SceneSource = {
+          id: `src-scripture-${progWithScripture.id}`,
+          name: formatScriptureSourceName(previewScripture),
+          type: 'scripture',
+          visible: true,
+          locked: false,
+          x: 0,
+          y: 0,
+          width: 1,
+          height: 1,
+          opacity: 1,
+          flipX: false,
+          maskShape: 'none',
+          borderColor: '#3B82F6',
+          borderWidth: 0,
+        };
+        setProgramScene((prev) =>
+          prev.sources.some((s) => s.type === 'scripture')
+            ? prev
+            : { ...prev, sources: [...prev.sources, sSrc] }
+        );
+      }
       showToast(`En direct : ${previewScripture.title}`, 'success');
     } else if (sceneChanged) {
       showToast(`En direct : ${next.name}`, 'success');
@@ -6655,12 +6791,30 @@ export default function App() {
 
     if (goLive) {
       triggerTransition(updatedScene);
+      if (tvOnAir) {
+        if (tvBroadcastModeRef.current !== 'program') {
+          tvBroadcastModeRef.current = 'program';
+          setTvBroadcastMode('program');
+        }
+        const liveOverlay = getProgramStreamOverlay(updatedScene, true);
+        const sig = liveOverlay
+          ? `${liveOverlay.url}|${liveOverlay.muted ? 1 : 0}|${liveOverlay.x}|${liveOverlay.y}|${liveOverlay.width}|${liveOverlay.height}|${liveOverlay.opacity}`
+          : 'none';
+        lastTvOverlaySigRef.current = sig;
+        setTvNowPlaying(channel.name);
+        tvNowPlayingRef.current = channel.name;
+        syncTvMeta({
+          broadcastMode: 'program',
+          streamOverlay: liveOverlay,
+          nowPlaying: channel.name,
+        });
+      }
       showToast(`« ${channel.name} » diffusé en Direct !`, 'success');
     } else {
       showToast(
         existingSrc
           ? `« ${channel.name} » réactivé en Aperçu — appuyez sur Transition pour diffuser en Direct.`
-          : `« ${channel.name} » ajouté dans Sources et prêt en Aperçu — appuyez sur Transition pour diffuser en Direct.`,
+          : `« ${channel.name} » ajouté en haut des Sources et prêt en Aperçu — appuyez sur Transition pour diffuser en Direct.`,
         'success'
       );
     }
@@ -6773,13 +6927,24 @@ export default function App() {
   };
 
   const handleDeleteSource = (sourceId: string) => {
+    const targetSrc = editableScene.sources.find((s) => s.id === sourceId);
+    const remaining = editableScene.sources.filter((s) => s.id !== sourceId);
     setScenes((prev) =>
       prev.map((sc) =>
         sc.id === editableScene.id
-          ? { ...sc, sources: sc.sources.filter((s) => s.id !== sourceId) }
+          ? { ...sc, sources: remaining }
           : sc
       )
     );
+    if (
+      targetSrc?.type === 'scripture' &&
+      !remaining.some((s) => s.type === 'scripture')
+    ) {
+      setPreviewScripture(null);
+      if (programScene.id === editableScene.id) {
+        setLiveScripture(null);
+      }
+    }
     if (selectedSourceId === sourceId) setSelectedSourceId(null);
   };
 
@@ -8743,9 +8908,14 @@ export default function App() {
     return (
       <div className="flex h-full flex-col">
         <div className="flex items-center justify-between border-b border-[#232830] px-3 py-2 shrink-0 gap-2">
-          <span className="text-xs font-semibold text-[#CBD5E1] truncate">
-            Sources · {editableScene.name}
-          </span>
+          <div className="min-w-0">
+            <span className="block text-xs font-semibold text-[#CBD5E1] truncate">
+              Sources · {editableScene.name}
+            </span>
+            <span className="block text-[9px] text-[#64748B] truncate">
+              Ordre de lecture : haut = dessus
+            </span>
+          </div>
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
@@ -8803,10 +8973,15 @@ export default function App() {
             const renderedGroups = new Set<string>();
             const nodes: React.ReactNode[] = [];
 
+            const layerOrderMap = new Map(
+              reversed.map((item, idx) => [item.id, idx + 1])
+            );
+
             const renderSourceItem = (src: SceneSource, indented: boolean) => {
               const selected = src.id === selectedSourceId;
               const parentGrp = src.groupId ? groupMap.get(src.groupId) : undefined;
               const effectivelyHidden = !src.visible || (parentGrp && !parentGrp.visible);
+              const layerRank = layerOrderMap.get(src.id) ?? 0;
               return (
                 <div
                   key={src.id}
@@ -8822,7 +8997,7 @@ export default function App() {
                       setSelectedSourceId(src.id);
                     }
                   }}
-                  title="Clic droit : paramètres, rognage, grouper, dupliquer et ordre"
+                  title="Clic droit : paramètres, rognage, grouper, dupliquer et ordre (haut = dessus)"
                   className={`flex min-h-[40px] lg:min-h-[34px] cursor-pointer items-center justify-between gap-1.5 rounded-md border px-2 text-xs transition-colors ${
                     indented ? 'ml-4 border-l-[#3B82F6]/35' : ''
                   } ${
@@ -8836,6 +9011,9 @@ export default function App() {
                       effectivelyHidden ? 'opacity-45 line-through' : ''
                     }`}
                   >
+                    <span className="shrink-0 font-mono text-[9px] text-[#64748B] w-4 text-right">
+                      {layerRank}
+                    </span>
                     {src.type === 'audio' && (
                       <Music className="h-3 w-3 shrink-0 text-[#34D399]" />
                     )}
@@ -8853,6 +9031,9 @@ export default function App() {
                     )}
                     {src.type === 'scene' && (
                       <Layers className="h-3 w-3 shrink-0 text-[#93C5FD]" />
+                    )}
+                    {src.type === 'scripture' && (
+                      <BookOpen className="h-3 w-3 shrink-0 text-[#4ADE80]" />
                     )}
                     <span className="truncate">{src.name}</span>
                     {src.crop &&
@@ -12623,13 +12804,19 @@ export default function App() {
           onSaveHymns={handleSaveHymns}
           liveScripture={liveScripture}
           previewScripture={previewScripture}
-          onSetPreview={setPreviewScripture}
+          onSetPreview={(overlay) => {
+            setPreviewScripture(overlay);
+            if (overlay) {
+              ensureScriptureSourceInScene(previewSceneId, overlay);
+            }
+          }}
           onGoLive={(overlay) => {
             // Strictly stage in PREVIEW only — user must press Transition to send to Direct!
             setPreviewScripture(overlay);
+            ensureScriptureSourceInScene(previewSceneId, overlay);
             setShowBible(false);
             showToast(
-              `« ${overlay.title} » prêt en aperçu. Appuyez sur Transition pour passer en direct.`,
+              `« ${overlay.title} » ajouté en haut des Sources et prêt en aperçu. Appuyez sur Transition pour passer en direct.`,
               'info'
             );
           }}
@@ -12770,6 +12957,7 @@ export default function App() {
           onUpdateStreamId={handleUpdateTvStreamId}
           framesPerSec={tvFramesPerSec}
           captureError={tvCaptureError}
+          activeRelayStreamTitle={programStreamOverlayRef.current?.title || null}
           onForceStartProgram={() => handleStartTvChannel('program')}
           isOnAir={tvOnAir}
           wsStatus={tvWsStatus}

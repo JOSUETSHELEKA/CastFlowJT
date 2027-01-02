@@ -293,10 +293,18 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         cfg.resolution
       );
 
-      const renderOptions: RenderOptions = {
+      const baseRenderOptions: RenderOptions = {
         allScenes: allScenesRef.current,
         disableChromaKey: limits.disableChromaKey,
         chromaScale: limits.chromaScale,
+      };
+      const programRenderOptions: RenderOptions = {
+        ...baseRenderOptions,
+        scriptureOverlay: liveScriptureRef.current,
+      };
+      const previewRenderOptions: RenderOptions = {
+        ...baseRenderOptions,
+        scriptureOverlay: previewScriptureRef.current,
       };
 
       let didWork = false;
@@ -329,7 +337,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             offscreenBRef.current!,
             now,
             programActivatedAtRef.current,
-            renderOptions
+            programRenderOptions
           );
           if (
             !stillAnimating &&
@@ -338,7 +346,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           ) {
             transitionRef.current = null;
           }
-          if (liveScriptureRef.current) {
+          const progHasScriptureSource = programSceneRef.current.sources.some(
+            (s) => s.type === 'scripture'
+          );
+          if (liveScriptureRef.current && !progHasScriptureSource) {
             drawScriptureOverlay(progCtx, liveScriptureRef.current, cw, ch);
           }
           if (viewerTickerRef.current?.enabled) {
@@ -374,9 +385,12 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             mediaRef.current,
             now,
             previewActivatedAtRef.current,
-            renderOptions
+            previewRenderOptions
           );
-          if (previewScriptureRef.current) {
+          const prevHasScriptureSource = previewSceneRef.current.sources.some(
+            (s) => s.type === 'scripture'
+          );
+          if (previewScriptureRef.current && !prevHasScriptureSource) {
             drawScriptureOverlay(prevCtx, previewScriptureRef.current, pw, ph);
           }
           if (viewerTickerRef.current?.enabled) {
@@ -1153,13 +1167,42 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             : 'aspect-video';
 
   const renderEmbedOverlays = (scene: Scene, mode: 'preview' | 'program') => {
-    const embeds = scene.sources
-      .filter((s) => s.visible && s.type === 'streamLink' && s.streamUrl)
-      .map((s) => ({ src: s, parsed: parseStreamLink(s.streamUrl || '') }))
-      .filter(
-        (entry): entry is { src: SceneSource; parsed: NonNullable<ReturnType<typeof parseStreamLink>> } =>
-          Boolean(entry.parsed && !entry.parsed.canvasDirect && entry.parsed.embedUrl)
-      );
+    const collectEmbeds = (
+      sc: Scene,
+      visited: Set<string>,
+      depth: number
+    ): Array<{
+      src: SceneSource;
+      parsed: NonNullable<ReturnType<typeof parseStreamLink>>;
+    }> => {
+      if (depth > 4 || visited.has(sc.id)) return [];
+      visited.add(sc.id);
+      const groupMap = new Map((sc.groups || []).map((g) => [g.id, g]));
+      const out: Array<{
+        src: SceneSource;
+        parsed: NonNullable<ReturnType<typeof parseStreamLink>>;
+      }> = [];
+      for (const s of sc.sources) {
+        if (!s.visible) continue;
+        if (s.groupId) {
+          const grp = groupMap.get(s.groupId);
+          if (grp && !grp.visible) continue;
+        }
+        if (s.type === 'streamLink' && s.streamUrl) {
+          const parsed = parseStreamLink(s.streamUrl);
+          if (parsed && !parsed.canvasDirect && parsed.embedUrl) {
+            out.push({ src: s, parsed });
+          }
+        } else if (s.type === 'scene' && s.nestedSceneId) {
+          const child = allScenes.find((x) => x.id === s.nestedSceneId);
+          if (child) {
+            out.push(...collectEmbeds(child, visited, depth + 1));
+          }
+        }
+      }
+      return out;
+    };
+    const embeds = collectEmbeds(scene, new Set<string>(), 0);
     if (embeds.length === 0) return null;
 
     return (
