@@ -14,7 +14,111 @@ import {
   Radio,
   ShieldCheck,
   Tv,
+  WifiOff,
 } from 'lucide-react';
+
+interface OfflineAuthPass {
+  email: string;
+  role: StudioAuthRole;
+  saltHex: string;
+  hashHex: string;
+  iterations: number;
+  grantedAt: number;
+  expiresAt: number;
+}
+
+const OFFLINE_PASS_STORAGE_KEY = 'jtstudio-offline-auth-v1';
+
+function loadOfflinePasses(): OfflineAuthPass[] {
+  try {
+    const raw = localStorage.getItem(OFFLINE_PASS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const now = Date.now();
+    return (parsed as OfflineAuthPass[]).filter(
+      (p) =>
+        p &&
+        typeof p.email === 'string' &&
+        typeof p.saltHex === 'string' &&
+        typeof p.hashHex === 'string' &&
+        typeof p.expiresAt === 'number' &&
+        p.expiresAt > now
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveOfflinePass(pass: OfflineAuthPass): void {
+  try {
+    const existing = loadOfflinePasses().filter(
+      (p) => p.email.toLowerCase() !== pass.email.toLowerCase()
+    );
+    const next = [pass, ...existing].slice(0, 8);
+    localStorage.setItem(OFFLINE_PASS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function removeOfflinePass(email: string): void {
+  try {
+    const next = loadOfflinePasses().filter(
+      (p) => p.email.toLowerCase() !== email.toLowerCase()
+    );
+    localStorage.setItem(OFFLINE_PASS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.trim();
+  const out = new Uint8Array(Math.floor(clean.length / 2));
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16) || 0;
+  }
+  return out;
+}
+
+async function verifyOfflinePasscode(
+  passcode: string,
+  pass: OfflineAuthPass
+): Promise<boolean> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) return false;
+  try {
+    const enc = new TextEncoder();
+    const keyMaterial = await crypto.subtle.importKey(
+      'raw',
+      enc.encode(passcode),
+      { name: 'PBKDF2' },
+      false,
+      ['deriveBits']
+    );
+    const saltBytes = hexToBytes(pass.saltHex);
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: saltBytes.buffer as ArrayBuffer,
+        iterations: pass.iterations || 100000,
+        hash: 'SHA-256',
+      },
+      keyMaterial,
+      256
+    );
+    const derived = new Uint8Array(bits);
+    const expected = hexToBytes(pass.hashHex);
+    if (derived.length !== expected.length) return false;
+    let diff = 0;
+    for (let i = 0; i < derived.length; i++) {
+      diff |= derived[i] ^ expected[i];
+    }
+    return diff === 0;
+  } catch {
+    return false;
+  }
+}
 
 export type StudioAuthRole = 'owner' | 'member';
 
@@ -125,6 +229,8 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
   const [statusLoading, setStatusLoading] = useState(true);
   const [requiresSetup, setRequiresSetup] = useState(false);
   const [memberSetupMode, setMemberSetupMode] = useState(false);
+  const [offlineMode, setOfflineMode] = useState(false);
+  const [offlinePassesCount, setOfflinePassesCount] = useState(0);
   const [sessionVersion, setSessionVersion] = useState(1);
 
   // Security: session token lives ONLY in React memory (never localStorage/sessionStorage).
@@ -153,19 +259,45 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
 
   const loadStatus = useCallback(async () => {
     setStatusLoading(true);
+    const cachedPasses = loadOfflinePasses();
+    setOfflinePassesCount(cachedPasses.length);
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setOfflineMode(true);
+      setStatusLoading(false);
+      if (cachedPasses.length > 0) {
+        setNoticeMsg(
+          'Mode hors ligne détecté. Connectez-vous avec un compte déjà autorisé sur cet appareil.'
+        );
+      } else {
+        setErrorMsg(
+          'Aucune connexion internet et aucun accès hors ligne enregistré sur cet appareil.'
+        );
+      }
+      return;
+    }
     try {
       const res = await fetch('/api/studio-auth/status', {
         cache: 'no-store',
       });
       if (res.ok) {
+        setOfflineMode(false);
         const data = (await res.json()) as AuthStatusResponse;
         setRequiresSetup(Boolean(data.requiresSetup));
         if (typeof data.sessionVersion === 'number') {
           setSessionVersion(data.sessionVersion);
         }
+      } else {
+        setOfflineMode(true);
       }
     } catch {
-      setErrorMsg('Impossible de joindre le serveur de sécurité.');
+      setOfflineMode(true);
+      if (cachedPasses.length > 0) {
+        setNoticeMsg(
+          'Serveur inaccessible : déverrouillage hors ligne disponible pour les comptes autorisés sur cet appareil.'
+        );
+      } else {
+        setErrorMsg('Impossible de joindre le serveur de sécurité.');
+      }
     } finally {
       setStatusLoading(false);
     }
@@ -263,9 +395,9 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
     }
   }, [clearAuthLocal]);
 
-  // Real-time WebSocket revocation listener + 6s verification fallback
+  // Real-time WebSocket revocation listener + 6s verification fallback (skips WS when unlocked offline)
   useEffect(() => {
-    if (!token) return;
+    if (!token || token.startsWith('offline:')) return;
     let disposed = false;
 
     const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
@@ -386,6 +518,33 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
 
     setSubmitting(true);
     try {
+      // Offline verification path for previously authorized users on this device
+      if (offlineMode || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        const passes = loadOfflinePasses();
+        const match = passes.find((p) => p.email.toLowerCase() === cleanEmail);
+        if (!match) {
+          setErrorMsg(
+            'Hors ligne : cette adresse e-mail n’a pas encore été autorisée sur cet appareil.'
+          );
+          return;
+        }
+        const ok = await verifyOfflinePasscode(cleanPass, match);
+        if (!ok) {
+          setErrorMsg('Mot de passe incorrect.');
+          return;
+        }
+        setOfflineMode(true);
+        setToken(`offline:${match.email}:${Date.now()}`);
+        setUserRole(match.role);
+        setOwnerEmail(match.email);
+        if (match.role === 'owner') {
+          setPrimaryAdminEmail(match.email);
+        }
+        setPasswordInput('');
+        setConfirmPasswordInput('');
+        return;
+      }
+
       const endpoint = requiresSetup
         ? '/api/studio-auth/claim'
         : memberSetupMode
@@ -410,9 +569,13 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
         needsMemberSetup?: boolean;
         sessionVersion?: number;
         activeSessionsCount?: number;
+        offlinePass?: OfflineAuthPass;
         error?: string;
       };
       if (!res.ok || !data.ok || !data.token) {
+        if (res.status === 401 || res.status === 403) {
+          removeOfflinePass(cleanEmail);
+        }
         if (data.needsMemberSetup) {
           setMemberSetupMode(true);
           setPasswordInput('');
@@ -432,7 +595,12 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
         }
         return;
       }
+      if (data.offlinePass && data.offlinePass.hashHex && data.offlinePass.saltHex) {
+        saveOfflinePass(data.offlinePass);
+        setOfflinePassesCount(loadOfflinePasses().length);
+      }
       const nextRole: StudioAuthRole = data.role === 'owner' ? 'owner' : 'member';
+      setOfflineMode(false);
       setRequiresSetup(false);
       setMemberSetupMode(false);
       setToken(data.token);
@@ -446,6 +614,24 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
       setPasswordInput('');
       setConfirmPasswordInput('');
     } catch {
+      // Fallback to offline pass if network dropped mid-submit
+      const passes = loadOfflinePasses();
+      const match = passes.find((p) => p.email.toLowerCase() === cleanEmail);
+      if (match) {
+        const ok = await verifyOfflinePasscode(cleanPass, match);
+        if (ok) {
+          setOfflineMode(true);
+          setToken(`offline:${match.email}:${Date.now()}`);
+          setUserRole(match.role);
+          setOwnerEmail(match.email);
+          if (match.role === 'owner') {
+            setPrimaryAdminEmail(match.email);
+          }
+          setPasswordInput('');
+          setConfirmPasswordInput('');
+          return;
+        }
+      }
       setErrorMsg('Erreur réseau lors de la vérification.');
     } finally {
       setSubmitting(false);
@@ -812,6 +998,18 @@ export const StudioOwnerGate: React.FC<{ children: React.ReactNode }> = ({
             peuvent ouvrir la régie.
           </p>
         </div>
+
+        {offlineMode && (
+          <div className="mt-4 flex items-center gap-2 rounded-lg border border-sky-500/40 bg-sky-950/35 px-3 py-2 text-xs text-sky-200">
+            <WifiOff className="h-4 w-4 shrink-0 text-sky-400" />
+            <span>
+              Mode hors ligne actif
+              {offlinePassesCount > 0
+                ? ` — ${offlinePassesCount} compte${offlinePassesCount > 1 ? 's' : ''} autorisé${offlinePassesCount > 1 ? 's' : ''} disponible${offlinePassesCount > 1 ? 's' : ''} sur cet appareil.`
+                : ' — connectez-vous une première fois en ligne pour activer l’accès hors ligne.'}
+            </span>
+          </div>
+        )}
 
         {noticeMsg && (
           <div className="mt-4 rounded-lg border border-[#3B82F6]/40 bg-[#1E3A8A]/25 px-3 py-2 text-xs text-[#BFDBFE]">

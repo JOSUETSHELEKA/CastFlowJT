@@ -75,6 +75,7 @@ import Hls from 'hls.js';
 import { AudioFiltersModal } from './components/AudioFiltersModal';
 import { AudioMixer } from './components/AudioMixer';
 import { BibleHymnsModal } from './components/BibleHymnsModal';
+import { MessageLibraryModal } from './components/MessageLibraryModal';
 import { CameraHubModal } from './components/CameraHubModal';
 import { CameraReturnModal } from './components/CameraReturnModal';
 import { CanvasViewport } from './components/CanvasViewport';
@@ -224,7 +225,7 @@ import {
   registerLocalMedia,
 } from './utils/mediaStore';
 import { CastFlowProjectFile } from './utils/projectFile';
-import { parseStreamLink } from './utils/streamLinks';
+import { BroadcastStreamOverlay, parseStreamLink } from './utils/streamLinks';
 
 const PLATFORM_SHORT_LABELS: Record<StreamDestination['platform'], string> = {
   youtube: 'YT',
@@ -436,6 +437,7 @@ export default function App() {
   const [showDevices, setShowDevices] = useState(false);
   const [showMultiview, setShowMultiview] = useState(false);
   const [showBible, setShowBible] = useState(false);
+  const [showMessageLibrary, setShowMessageLibrary] = useState(false);
   const [showLiveChat, setShowLiveChat] = useState(false);
   const [showFeedback, setShowFeedback] = useState(false);
   const [showProject, setShowProject] = useState(false);
@@ -3085,6 +3087,34 @@ export default function App() {
     [duplexRoomId, openRadioSocket, radioOnAir, showToast, teardownRadioConnection]
   );
 
+  // Compute the primary visible non-canvas embedded stream overlay from programScene for TV viewers
+  const getProgramStreamOverlay = useCallback((scene: Scene): BroadcastStreamOverlay | null => {
+    if (tvBroadcastModeRef.current !== 'program') return null;
+    const activeEmbed = [...scene.sources]
+      .reverse()
+      .find((s) => {
+        if (!s.visible || s.type !== 'streamLink' || !s.streamUrl) return false;
+        const parsed = parseStreamLink(s.streamUrl);
+        return Boolean(parsed && !parsed.canvasDirect && parsed.embedUrl);
+      });
+    if (!activeEmbed || !activeEmbed.streamUrl) return null;
+    return {
+      url: activeEmbed.streamUrl,
+      title: activeEmbed.name || tvChannelNameRef.current || 'Diffusion en direct',
+      muted: Boolean(activeEmbed.mediaMuted),
+      x: activeEmbed.x,
+      y: activeEmbed.y,
+      width: activeEmbed.width,
+      height: activeEmbed.height,
+      opacity: typeof activeEmbed.opacity === 'number' ? activeEmbed.opacity : 1,
+      maskShape: activeEmbed.maskShape || 'none',
+      startedAt: Date.now(),
+    };
+  }, []);
+
+  const programStreamOverlayRef = useRef<BroadcastStreamOverlay | null>(null);
+  programStreamOverlayRef.current = getProgramStreamOverlay(programScene);
+
   // JT STUDIO 2026 — 24/7 Online TV Channel broadcaster via /ws/tv (Écran Direct + Programme Vidéo + keepalive/reconnect)
   const syncTvMeta = useCallback(
     (overrides?: {
@@ -3094,6 +3124,7 @@ export default function App() {
       bitrateKbps?: number;
       broadcastMode?: TvBroadcastMode;
       playlist?: TvVideoItem[];
+      streamOverlay?: BroadcastStreamOverlay | null;
     }) => {
       const ws = tvWsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -3107,11 +3138,59 @@ export default function App() {
           bitrateKbps: overrides?.bitrateKbps ?? tvBitrateKbpsRef.current,
           broadcastMode: overrides?.broadcastMode ?? tvBroadcastModeRef.current,
           programSchedule: list.map((v) => v.title).slice(0, 30),
+          streamOverlay:
+            overrides && 'streamOverlay' in overrides
+              ? overrides.streamOverlay
+              : programStreamOverlayRef.current,
         })
       );
     },
     []
   );
+
+  // Keep TV viewers synced immediately whenever Direct switches to/from a YouTube or web stream
+  const lastTvOverlaySigRef = useRef<string>('');
+  useEffect(() => {
+    if (!tvOnAir) {
+      lastTvOverlaySigRef.current = '';
+      return;
+    }
+    const overlay = getProgramStreamOverlay(programScene);
+    const sig = overlay
+      ? `${overlay.url}|${overlay.muted ? 1 : 0}|${overlay.x}|${overlay.y}|${overlay.width}|${overlay.height}|${overlay.opacity}`
+      : 'none';
+    if (sig !== lastTvOverlaySigRef.current) {
+      lastTvOverlaySigRef.current = sig;
+      syncTvMeta({ streamOverlay: overlay });
+    }
+  }, [programScene, tvOnAir, tvBroadcastMode, getProgramStreamOverlay, syncTvMeta]);
+
+  // Keep broadcast Studio PC awake 24/7 while TV or Radio is ON AIR
+  useEffect(() => {
+    if (!tvOnAir && !radioOnAir) return;
+    let sentinel: { release?: () => Promise<void> } | null = null;
+    const lockScreen = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: 'screen') => Promise<{ release?: () => Promise<void> }> };
+        };
+        if (nav.wakeLock && document.visibilityState === 'visible') {
+          sentinel = await nav.wakeLock.request('screen');
+        }
+      } catch {
+        // ignore unsupported
+      }
+    };
+    void lockScreen();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') void lockScreen();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      void sentinel?.release?.().catch(() => {});
+    };
+  }, [tvOnAir, radioOnAir]);
 
   const attachTvAudioTap = useCallback(
     (ws: WebSocket, mode: TvBroadcastMode) => {
@@ -3516,6 +3595,7 @@ export default function App() {
             sampleRate: TARGET_RATE,
             broadcastMode: mode,
             programSchedule: list.map((v) => v.title).slice(0, 30),
+            streamOverlay: programStreamOverlayRef.current,
           })
         );
 
@@ -6234,47 +6314,87 @@ export default function App() {
     [followedChannels, persistFollowedChannels]
   );
 
-  const handleSendChannelToStudio = (channel: FollowedChannel) => {
-    const parsed = parseStreamLink(channel.url);
-    const src: SceneSource = {
-      id: `src-link-${Date.now()}`,
-      name: channel.name,
-      type: 'streamLink',
-      streamUrl: channel.url,
-      visible: true,
-      locked: false,
-      x: 0.05,
-      y: 0.08,
-      width: 0.9,
-      height: 0.8,
-      opacity: 1,
-      flipX: false,
-      maskShape: 'rounded',
-      borderColor: '#3B82F6',
-      borderWidth: 2,
-    };
-    setScenes((prev) =>
-      prev.map((sc) =>
-        sc.id === editableScene.id
-          ? { ...sc, sources: [...sc.sources, src] }
-          : sc
-      )
+  const normalizeStreamUrl = (raw?: string): string => {
+    if (!raw) return '';
+    return parseStreamLink(raw)?.originalUrl || raw.trim();
+  };
+
+  const handleSendChannelToStudio = (
+    channel: FollowedChannel,
+    goLive = false
+  ) => {
+    const targetNorm = normalizeStreamUrl(channel.url);
+    const existingSrc = editableScene.sources.find(
+      (s) =>
+        s.type === 'streamLink' &&
+        normalizeStreamUrl(s.streamUrl) === targetNorm
     );
-    setSelectedSourceId(src.id);
+
+    const targetSrc: SceneSource = existingSrc
+      ? {
+          ...existingSrc,
+          name: channel.name || existingSrc.name,
+          streamUrl: channel.url,
+          visible: true,
+          mediaMuted: false,
+          x: 0,
+          y: 0,
+          width: 1,
+          height: 1,
+          opacity: 1,
+          maskShape: 'none',
+          borderWidth: 0,
+        }
+      : {
+          id: `src-link-${Date.now()}`,
+          name: channel.name,
+          type: 'streamLink',
+          streamUrl: channel.url,
+          visible: true,
+          locked: false,
+          mediaMuted: false,
+          x: 0,
+          y: 0,
+          width: 1,
+          height: 1,
+          opacity: 1,
+          flipX: false,
+          maskShape: 'none',
+          borderColor: '#3B82F6',
+          borderWidth: 0,
+        };
+
+    const nextSources = existingSrc
+      ? editableScene.sources.map((s) =>
+          s.id === existingSrc.id ? targetSrc : s
+        )
+      : [...editableScene.sources, targetSrc];
+
+    const updatedScene: Scene = {
+      ...editableScene,
+      sources: nextSources,
+    };
+
+    setScenes((prev) =>
+      prev.map((sc) => (sc.id === editableScene.id ? updatedScene : sc))
+    );
+    setSelectedSourceId(targetSrc.id);
     setShowMultiview(false);
-    if (parsed && !parsed.canvasDirect) {
-      setActiveEmbedPreview({
-        name: channel.name,
-        url: channel.url,
-        muted: false,
-      });
-      showToast(
-        `Lecteur « ${channel.name} » ouvert. Utilisez la capture d’écran si besoin pour l’inclure au canvas.`,
-        'info'
-      );
+    setActiveEmbedPreview((prev) =>
+      prev &&
+      (prev.url === channel.url || normalizeStreamUrl(prev.url) === targetNorm)
+        ? null
+        : prev
+    );
+
+    if (goLive) {
+      triggerTransition(updatedScene);
+      showToast(`« ${channel.name} » diffusé en Direct !`, 'success');
     } else {
       showToast(
-        `Flux direct « ${channel.name} » ajouté à la scène`,
+        existingSrc
+          ? `« ${channel.name} » réactivé en Aperçu — appuyez sur Transition pour diffuser en Direct.`
+          : `« ${channel.name} » ajouté dans Sources et prêt en Aperçu — appuyez sur Transition pour diffuser en Direct.`,
         'success'
       );
     }
@@ -9843,6 +9963,11 @@ export default function App() {
           hideOnWide: true,
         },
         {
+          label: 'Brochures & Lettres',
+          action: () => setShowMessageLibrary(true),
+          hideOnWide: true,
+        },
+        {
           label: `Chat en direct${unreadChatCount > 0 ? ` (${unreadChatCount})` : ''}`,
           action: () => {
             setLiveChatInitialTab('live');
@@ -11012,21 +11137,64 @@ export default function App() {
           {scenes.map((sc) => {
             const isPrev = sc.id === previewSceneId;
             const isProg = sc.id === programScene.id;
-            const bgSrc = sc.sources.find(
-              (s) => s.visible && (s.type === 'image' || s.type === 'video' || s.type === 'color')
+            const visibleLink = [...sc.sources]
+              .reverse()
+              .find((s) => s.visible && s.type === 'streamLink' && s.streamUrl);
+            const parsedLink = visibleLink?.streamUrl
+              ? parseStreamLink(visibleLink.streamUrl)
+              : null;
+            const ytThumb = parsedLink?.videoId
+              ? `https://img.youtube.com/vi/${parsedLink.videoId}/hqdefault.jpg`
+              : null;
+            const bgImgSrc = sc.sources.find(
+              (s) => s.visible && s.type === 'image' && s.imageUrl
+            );
+            const bgColorSrc = sc.sources.find(
+              (s) => s.visible && s.type === 'color' && s.color
+            );
+            const textSrc = sc.sources.find(
+              (s) => s.visible && s.type === 'text' && s.text?.trim()
             );
             const camCount = sc.sources.filter(
-              (s) => s.visible && (s.type === 'camera' || s.type === 'screen' || s.type === 'phoneCam' || s.type === 'video')
+              (s) =>
+                s.visible &&
+                (s.type === 'camera' ||
+                  s.type === 'screen' ||
+                  s.type === 'phoneCam' ||
+                  s.type === 'video' ||
+                  s.type === 'streamLink')
             ).length;
             const audioOn = sc.sources.some(
-              (s) => s.visible && (s.type === 'video' || s.type === 'audio') && !s.mediaMuted
+              (s) =>
+                s.visible &&
+                (s.type === 'video' ||
+                  s.type === 'audio' ||
+                  s.type === 'streamLink') &&
+                !s.mediaMuted
             );
+            const cardBackground = ytThumb
+              ? `url(${ytThumb}) center/cover no-repeat`
+              : bgImgSrc?.imageUrl
+                ? `url(${bgImgSrc.imageUrl}) center/cover no-repeat`
+                : bgColorSrc?.color ||
+                  (parsedLink?.kind === 'youtube'
+                    ? 'linear-gradient(135deg,#7F1D1D 0%,#18181B 100%)'
+                    : parsedLink?.kind === 'twitch'
+                      ? 'linear-gradient(135deg,#581C87 0%,#0F172A 100%)'
+                      : 'linear-gradient(135deg,#1E293B 0%,#0F172A 100%)');
             return (
-              <button
+              <div
                 key={sc.id}
-                type="button"
+                role="button"
+                tabIndex={0}
                 onClick={() => handleSelectScene(sc.id)}
-                className={`group relative flex shrink-0 flex-col justify-between overflow-hidden rounded-lg border-2 text-left transition-all shadow-md ${
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleSelectScene(sc.id);
+                  }
+                }}
+                className={`group relative flex shrink-0 cursor-pointer flex-col justify-between overflow-hidden rounded-lg border-2 text-left transition-all shadow-md ${
                   bottomStripLarge
                     ? 'h-28 w-52 sm:h-32 sm:w-56'
                     : 'h-20 w-36 sm:h-24 sm:w-44'
@@ -11037,15 +11205,11 @@ export default function App() {
                       ? 'border-[#3B82F6] ring-2 ring-[#3B82F6]/40'
                       : 'border-[#2B313C] hover:border-[#60A5FA]'
                 }`}
-                style={{
-                  background: bgSrc?.imageUrl
-                    ? `url(${bgSrc.imageUrl}) center/cover no-repeat`
-                    : bgSrc?.color || 'linear-gradient(135deg,#1E293B 0%,#0F172A 100%)',
-                }}
+                style={{ background: cardBackground }}
                 title={`Envoyer « ${sc.name} » en aperçu`}
               >
-                <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/25 to-black/30" />
-                <div className="relative z-10 flex items-center justify-between gap-1 px-2 pt-1.5">
+                <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/30 to-black/35" />
+                <div className="relative z-10 flex items-center justify-between gap-1 px-1.5 pt-1.5">
                   {isProg || isPrev ? (
                     <span
                       className={`rounded px-1.5 py-0.5 text-[9px] font-bold tracking-wide leading-none text-white shadow ${
@@ -11055,25 +11219,169 @@ export default function App() {
                       {isProg ? 'DIRECT' : 'APERÇU'}
                     </span>
                   ) : (
-                    <span className="rounded bg-black/55 px-1.5 py-0.5 text-[9px] font-medium text-[#CBD5E1]">
-                      {camCount > 0 ? `${camCount} source${camCount > 1 ? 's' : ''}` : 'Scène'}
+                    <span className="truncate rounded bg-black/60 px-1.5 py-0.5 text-[9px] font-medium text-[#CBD5E1]">
+                      {parsedLink
+                        ? parsedLink.providerLabel
+                        : camCount > 0
+                          ? `${camCount} source${camCount > 1 ? 's' : ''}`
+                          : 'Scène'}
                     </span>
                   )}
-                  {audioOn && (
-                    <span
-                      className="rounded bg-emerald-500/85 px-1 py-0.5 text-[8px] font-bold text-black"
-                      title="Audio actif"
-                    >
-                      SON
-                    </span>
-                  )}
+                  <div className="flex items-center gap-1">
+                    {audioOn && (
+                      <span
+                        className="rounded bg-emerald-500/90 px-1 py-0.5 text-[8px] font-bold text-black leading-none"
+                        title="Audio actif"
+                      >
+                        SON
+                      </span>
+                    )}
+                    {!isProg && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          triggerTransition(sc);
+                        }}
+                        className="inline-flex items-center gap-0.5 rounded bg-[#E53935]/90 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wide text-white shadow transition hover:bg-[#EF4444]"
+                        title={`Envoyer « ${sc.name} » directement en Direct`}
+                      >
+                        <Play className="h-2 w-2 fill-current" />
+                        <span>Direct</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
+                {!ytThumb && !bgImgSrc && textSrc?.text && (
+                  <div className="relative z-10 px-2 text-center">
+                    <span className="line-clamp-2 text-[9px] font-medium text-white/85 drop-shadow">
+                      {textSrc.text.trim()}
+                    </span>
+                  </div>
+                )}
                 <div className="relative z-10 flex items-center justify-between gap-1.5 px-2 pb-1.5">
-                  <span className={`truncate font-semibold text-white drop-shadow ${bottomStripLarge ? 'text-xs' : 'text-[11px]'}`}>
+                  <span
+                    className={`truncate font-semibold text-white drop-shadow ${
+                      bottomStripLarge ? 'text-xs' : 'text-[11px]'
+                    }`}
+                  >
                     {sc.name}
                   </span>
                 </div>
-              </button>
+              </div>
+            );
+          })}
+
+          {followedChannels.length > 0 && (
+            <div
+              className="mx-0.5 h-14 w-px shrink-0 bg-[#2C333F]"
+              aria-hidden="true"
+            />
+          )}
+
+          {followedChannels.map((ch) => {
+            const parsedCh = parseStreamLink(ch.url);
+            const chNorm = normalizeStreamUrl(ch.url);
+            const chOnLive = programScene.sources.some(
+              (s) =>
+                s.visible &&
+                s.type === 'streamLink' &&
+                normalizeStreamUrl(s.streamUrl) === chNorm
+            );
+            const chOnPreview = previewScene.sources.some(
+              (s) =>
+                s.visible &&
+                s.type === 'streamLink' &&
+                normalizeStreamUrl(s.streamUrl) === chNorm
+            );
+            const chThumb = parsedCh?.videoId
+              ? `https://img.youtube.com/vi/${parsedCh.videoId}/hqdefault.jpg`
+              : null;
+            const chBackground = chThumb
+              ? `url(${chThumb}) center/cover no-repeat`
+              : parsedCh?.kind === 'youtube'
+                ? 'linear-gradient(135deg,#991B1B 0%,#111827 100%)'
+                : parsedCh?.kind === 'twitch'
+                  ? 'linear-gradient(135deg,#6B21A8 0%,#111827 100%)'
+                  : parsedCh?.kind === 'kick'
+                    ? 'linear-gradient(135deg,#065F46 0%,#111827 100%)'
+                    : parsedCh?.kind === 'facebook'
+                      ? 'linear-gradient(135deg,#1D4ED8 0%,#111827 100%)'
+                      : 'linear-gradient(135deg,#0F172A 0%,#1E293B 100%)';
+
+            return (
+              <div
+                key={`strip-ch-${ch.id}`}
+                role="button"
+                tabIndex={0}
+                onClick={() => handleSendChannelToStudio(ch, false)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    handleSendChannelToStudio(ch, false);
+                  }
+                }}
+                className={`group relative flex shrink-0 cursor-pointer flex-col justify-between overflow-hidden rounded-lg border-2 text-left transition-all shadow-md ${
+                  bottomStripLarge
+                    ? 'h-28 w-52 sm:h-32 sm:w-56'
+                    : 'h-20 w-36 sm:h-24 sm:w-44'
+                } ${
+                  chOnLive
+                    ? 'border-[#E53935] ring-2 ring-[#E53935]/40'
+                    : chOnPreview
+                      ? 'border-[#3B82F6] ring-2 ring-[#3B82F6]/40'
+                      : 'border-[#2B313C] hover:border-[#60A5FA]'
+                }`}
+                style={{ background: chBackground }}
+                title={`Charger « ${ch.name} » dans Sources et Aperçu`}
+              >
+                <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/25 to-black/35" />
+                <div className="relative z-10 flex items-center justify-between gap-1 px-1.5 pt-1.5">
+                  <span
+                    className={`truncate rounded px-1.5 py-0.5 text-[9px] font-bold tracking-wide leading-none text-white shadow ${
+                      chOnLive
+                        ? 'bg-[#E53935]'
+                        : chOnPreview
+                          ? 'bg-[#3B82F6]'
+                          : 'bg-black/65 text-[#E2E8F0]'
+                    }`}
+                  >
+                    {chOnLive
+                      ? 'DIRECT'
+                      : chOnPreview
+                        ? 'APERÇU'
+                        : parsedCh?.providerLabel || 'Chaîne'}
+                  </span>
+                  {!chOnLive && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleSendChannelToStudio(ch, true);
+                      }}
+                      className="inline-flex items-center gap-0.5 rounded bg-[#E53935]/90 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wide text-white shadow transition hover:bg-[#EF4444]"
+                      title={`Diffuser « ${ch.name} » immédiatement en Direct`}
+                    >
+                      <Play className="h-2 w-2 fill-current" />
+                      <span>Direct</span>
+                    </button>
+                  )}
+                </div>
+                {!chThumb && (
+                  <div className="relative z-10 flex items-center justify-center">
+                    <Tv className="h-5 w-5 text-white/55" />
+                  </div>
+                )}
+                <div className="relative z-10 flex items-center justify-between gap-1.5 px-2 pb-1.5">
+                  <span
+                    className={`truncate font-semibold text-white drop-shadow ${
+                      bottomStripLarge ? 'text-xs' : 'text-[11px]'
+                    }`}
+                  >
+                    {ch.name}
+                  </span>
+                </div>
+              </div>
             );
           })}
         </div>
@@ -11346,6 +11654,16 @@ export default function App() {
           >
             <BookOpen className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Bible</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowMessageLibrary(true)}
+            className="flex min-h-[36px] lg:min-h-[28px] items-center gap-1.5 rounded-md border border-[#262B34] bg-[#181C22] px-2.5 text-xs font-medium text-[#CBD5E1] hover:border-[#3B82F6] hover:text-white transition-colors whitespace-nowrap shrink-0"
+            title="Brochures de Fr. William M. Branham & Lettres circulaires de Fr. Ewald Frank (hors ligne)"
+          >
+            <FileText className="h-3.5 w-3.5 text-[#60A5FA]" />
+            <span className="hidden sm:inline">Brochures</span>
           </button>
 
           <button
@@ -12072,6 +12390,46 @@ export default function App() {
           onClose={() => setShowBible(false)}
         />
       )}
+
+      <MessageLibraryModal
+        isOpen={showMessageLibrary}
+        onClose={() => setShowMessageLibrary(false)}
+        onProjectToPreview={(reference, text) => {
+          setPreviewScripture({
+            mode: 'bible',
+            title: reference,
+            subtitle: 'Extrait hors ligne',
+            body: text,
+            layout: 'lowerThird',
+            fontFamily: 'Plus Jakarta Sans',
+            fontSize: 32,
+            bgOpacity: 0.85,
+            accentColor: '#3B82F6',
+          });
+          setShowMessageLibrary(false);
+          showToast(
+            'Extrait prêt en aperçu. Appuyez sur Transition pour diffuser en direct.',
+            'info'
+          );
+        }}
+        onProjectToLive={(reference, text) => {
+          const overlay = {
+            mode: 'bible' as const,
+            title: reference,
+            subtitle: 'Extrait hors ligne',
+            body: text,
+            layout: 'lowerThird' as const,
+            fontFamily: 'Plus Jakarta Sans' as const,
+            fontSize: 32,
+            bgOpacity: 0.85,
+            accentColor: '#3B82F6',
+          };
+          setPreviewScripture(overlay);
+          setLiveScripture(overlay);
+          setShowMessageLibrary(false);
+          showToast('Extrait affiché en Direct !', 'success');
+        }}
+      />
 
       {showMultiview && (
         <MultiviewWall

@@ -621,9 +621,23 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
       const collected: ReturnType<typeof parseBulkHymnsFile> = [];
       let failed = 0;
 
+      const readFileSmartText = async (file: File): Promise<string> => {
+        const buffer = await file.arrayBuffer();
+        const utf8 = new TextDecoder('utf-8').decode(buffer);
+        // Many French desktop hymnbook .txt exports use Windows-1252 encoding
+        if (utf8.includes('\uFFFD')) {
+          try {
+            return new TextDecoder('windows-1252').decode(buffer);
+          } catch {
+            return utf8;
+          }
+        }
+        return utf8;
+      };
+
       for (const file of files) {
         try {
-          const raw = await file.text();
+          const raw = await readFileSmartText(file);
           const parsed = parseBulkHymnsFile(raw, file.name, nextNum);
           if (parsed.length > 0) {
             collected.push(...parsed);
@@ -1963,14 +1977,28 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                           </div>
 
                           <div className="space-y-1.5 pt-1 border-t border-[#232830]">
-                            <div className="text-[10px] text-[#94A3B8]">
-                              Ou collez directement un recueil complet (séparez les cantiques par <code className="text-[#CBD5E1]">===</code>, <code className="text-[#CBD5E1]">---</code> ou <code className="text-[#CBD5E1]">Cantique 1</code> / <code className="text-[#CBD5E1]">#1</code>) :
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#94A3B8]">
+                              <span>
+                                Ou collez un recueil complet (<code className="text-[#CBD5E1]">===</code>, <code className="text-[#CBD5E1]">---</code>, <code className="text-[#CBD5E1]">1. Titre</code>, <code className="text-[#CBD5E1]">Cantique 1</code> ou <code className="text-[#CBD5E1]">#1</code>) :
+                              </span>
+                              {bulkPasteText.trim() && (
+                                <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-semibold text-emerald-300">
+                                  {(() => {
+                                    try {
+                                      const count = parseBulkHymnsFile(bulkPasteText, 'recueil.txt', 1).length;
+                                      return `${count} cantique${count > 1 ? 's' : ''} détecté${count > 1 ? 's' : ''}`;
+                                    } catch {
+                                      return 'Format en cours de lecture…';
+                                    }
+                                  })()}
+                                </span>
+                              )}
                             </div>
                             <textarea
-                              rows={3}
+                              rows={4}
                               value={bulkPasteText}
                               onChange={(e) => setBulkPasteText(e.target.value)}
-                              placeholder={'#1 À Toi la gloire\n[Couplet 1]\nÀ toi la gloire, ô Ressuscité !\n\n[Refrain]\nÀ toi la gloire !\n===\n#2 Grand Dieu nous te bénissons\n[Couplet 1]\nGrand Dieu...'}
+                              placeholder={'1. À Toi la gloire\n[Couplet 1]\nÀ toi la gloire, ô Ressuscité !\n\n[Refrain]\nÀ toi la gloire !\n\n2. Grand Dieu nous te bénissons\nGrand Dieu, nous te bénissons...'}
                               className="w-full rounded border border-[#2C333F] bg-[#14181F] p-2 font-mono text-[11px] text-white placeholder:text-[#64748B] outline-none focus:border-[#3B82F6]"
                             />
                             <div className="flex justify-end">
@@ -1981,7 +2009,7 @@ export const BibleHymnsModal: React.FC<BibleHymnsModalProps> = ({
                                 className="flex items-center gap-1 rounded bg-[#16A34A] px-3 py-1 text-[11px] font-semibold text-white hover:bg-[#15803D] disabled:opacity-40"
                               >
                                 <Check className="h-3 w-3" />
-                                <span>Importer le texte collé</span>
+                                <span>Importer tous les cantiques</span>
                               </button>
                             </div>
                           </div>

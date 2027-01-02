@@ -16,9 +16,9 @@ export default defineConfig(() => {
         manifest: {
           id: '/',
           name: 'JT STUDIO 2026 — Studio de diffusion en direct',
-          short_name: 'JT STUDIO 2026',
+          short_name: 'JT STUDIO',
           description:
-            'JT STUDIO 2026 : diffusion en direct multiplateforme, radio 24h/24, programmation 7 jours, Bible et cantiques hors ligne, duplex et visioconférence 100 participants.',
+            'JT STUDIO 2026 : diffusion en direct multiplateforme, radio 24h/24, programmation 7 jours, Bible, cantiques, brochures et lettres hors ligne, duplex et visioconférence.',
           lang: 'fr',
           theme_color: '#0D0F12',
           background_color: '#0D0F12',
@@ -91,6 +91,20 @@ export default defineConfig(() => {
                 expiration: {
                   maxEntries: 10,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: /^https:\/\/(bolls\.life|bible-api\.com|api\.getbible\.net|getbible\.net)\/.*/i,
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'bible-offline-cache',
+                expiration: {
+                  maxEntries: 400,
+                  maxAgeSeconds: 60 * 60 * 24 * 90,
                 },
                 cacheableResponse: {
                   statuses: [0, 200],

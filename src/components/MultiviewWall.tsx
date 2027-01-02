@@ -258,7 +258,7 @@ export const MultiviewWall: React.FC<MultiviewWallProps> = ({
                           type="button"
                           onClick={() => onSendToStudio(ch)}
                           className="flex h-7 items-center gap-1 rounded bg-[#E53935]/90 px-2 text-[11px] font-semibold text-white hover:bg-[#DC2626] whitespace-nowrap"
-                          title="Ajouter et diffuser cette chaîne dans la scène active"
+                          title="Ajouter automatiquement dans Sources et charger en Aperçu (prêt pour Transition vers Direct)"
                         >
                           <Radio className="h-3 w-3" />
                           <span>Diffuser</span>

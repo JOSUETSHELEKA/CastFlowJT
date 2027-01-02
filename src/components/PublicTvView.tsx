@@ -11,6 +11,8 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { ChannelPlayer } from './ChannelPlayer';
+import type { BroadcastStreamOverlay } from '../utils/streamLinks';
 
 interface PublicTvViewProps {
   roomId: string;
@@ -28,9 +30,10 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
   const [isFs, setIsFs] = useState(false);
   const [hasFrame, setHasFrame] = useState(false);
   const [audioUnlocked, setAudioUnlocked] = useState(false);
-  const [fpsDisplay, setFpsDisplay] = useState(0);
   const [broadcastMode, setBroadcastMode] = useState<'program' | 'playlist'>('program');
   const [programSchedule, setProgramSchedule] = useState<string[]>([]);
+  const [streamOverlay, setStreamOverlay] = useState<BroadcastStreamOverlay | null>(null);
+  const [playTrigger, setPlayTrigger] = useState(0);
 
   const playerWrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -40,13 +43,17 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
   const sampleRateRef = useRef<number>(24000);
   const mutedRef = useRef<boolean>(true);
   const unlockedRef = useRef<boolean>(false);
-  const frameCountRef = useRef<number>(0);
   const drawingRef = useRef<boolean>(false);
 
   mutedRef.current = muted;
   unlockedRef.current = audioUnlocked;
 
   const unlockAudio = () => {
+    setAudioUnlocked(true);
+    setMuted(false);
+    mutedRef.current = false;
+    unlockedRef.current = true;
+    setPlayTrigger((n) => n + 1);
     if (!audioCtxRef.current) {
       const Ctx =
         window.AudioContext ||
@@ -59,12 +66,7 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
       gainNodeRef.current = gain;
       nextPlayTimeRef.current = ctx.currentTime + 0.15;
     }
-    void audioCtxRef.current.resume().then(() => {
-      setAudioUnlocked(true);
-      setMuted(false);
-      mutedRef.current = false;
-      unlockedRef.current = true;
-    }).catch(() => {});
+    void audioCtxRef.current.resume().catch(() => {});
   };
 
   useEffect(() => {
@@ -72,11 +74,6 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
     let reconnectTimer: number | null = null;
     let ws: WebSocket | null = null;
     let lastBlobUrl: string | null = null;
-
-    const fpsTimer = window.setInterval(() => {
-      setFpsDisplay(frameCountRef.current);
-      frameCountRef.current = 0;
-    }, 1000);
 
     const drawJpegFrame = (bytes: Uint8Array) => {
       if (drawingRef.current) return;
@@ -100,7 +97,6 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
         if (ctx) {
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         }
-        frameCountRef.current += 1;
         setHasFrame(true);
         drawingRef.current = false;
       };
@@ -150,6 +146,7 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
           channelSlogan?: string;
           nowPlaying?: string;
           programSchedule?: string[];
+          streamOverlay?: BroadcastStreamOverlay | null;
           viewers?: number;
         };
         if (data.channelName) setChannelName(data.channelName);
@@ -159,6 +156,9 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
           setBroadcastMode(data.broadcastMode);
         }
         if (Array.isArray(data.programSchedule)) setProgramSchedule(data.programSchedule);
+        if ('streamOverlay' in data) {
+          setStreamOverlay(data.onAir ? data.streamOverlay || null : null);
+        }
         if (typeof data.viewers === 'number') setViewers(data.viewers);
         if (data.onAir) setStatus('live');
       } catch {
@@ -209,12 +209,18 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
               setBroadcastMode(msg.broadcastMode);
             }
             if (Array.isArray(msg.programSchedule)) setProgramSchedule(msg.programSchedule);
+            if ('streamOverlay' in msg) {
+              setStreamOverlay(msg.onAir ? (msg.streamOverlay as BroadcastStreamOverlay | null) : null);
+            }
             if (typeof msg.sampleRate === 'number' && msg.sampleRate >= 8000) {
               sampleRateRef.current = msg.sampleRate;
             }
             if (typeof msg.viewers === 'number') setViewers(msg.viewers);
             setStatus(msg.onAir ? 'live' : 'offline');
-            if (!msg.onAir) setHasFrame(false);
+            if (!msg.onAir) {
+              setHasFrame(false);
+              setStreamOverlay(null);
+            }
           }
         } catch {
           // ignore
@@ -241,7 +247,6 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
     return () => {
       disposed = true;
       if (pingTimer) window.clearInterval(pingTimer);
-      window.clearInterval(fpsTimer);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
       ws?.close();
@@ -266,6 +271,32 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
     const onFsChange = () => setIsFs(Boolean(document.fullscreenElement));
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  // Keep TV display awake for 24/7 uninterrupted viewing
+  useEffect(() => {
+    let sentinel: { release?: () => Promise<void> } | null = null;
+    const requestWakeLock = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: 'screen') => Promise<{ release?: () => Promise<void> }> };
+        };
+        if (nav.wakeLock && document.visibilityState === 'visible') {
+          sentinel = await nav.wakeLock.request('screen');
+        }
+      } catch {
+        // Wake Lock not supported or blocked
+      }
+    };
+    void requestWakeLock();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') void requestWakeLock();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      void sentinel?.release?.().catch(() => {});
+    };
   }, []);
 
   const toggleFullscreen = () => {
@@ -342,7 +373,7 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
           ref={playerWrapRef}
           className="relative w-full max-w-5xl overflow-hidden rounded-2xl border border-white/10 bg-black shadow-2xl"
         >
-          <div className="relative aspect-video w-full bg-black">
+          <div className="relative aspect-video w-full overflow-hidden bg-black">
             <canvas
               ref={canvasRef}
               width={1280}
@@ -350,18 +381,39 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
               className="h-full w-full object-contain bg-black"
             />
 
-            {status === 'live' && hasFrame && (
-              <div className="pointer-events-none absolute left-3 top-3 flex items-center gap-2 rounded-md bg-black/65 px-2.5 py-1 text-[11px] font-bold text-white backdrop-blur-sm">
+            {status === 'live' && streamOverlay && (
+              <div
+                style={{
+                  left: `${Math.max(0, streamOverlay.x * 100)}%`,
+                  top: `${Math.max(0, streamOverlay.y * 100)}%`,
+                  width: `${Math.min(100, Math.max(8, streamOverlay.width * 100))}%`,
+                  height: `${Math.min(100, Math.max(8, streamOverlay.height * 100))}%`,
+                  opacity: streamOverlay.opacity ?? 1,
+                }}
+                className="absolute z-[6] overflow-hidden bg-black"
+              >
+                <ChannelPlayer
+                  url={streamOverlay.url}
+                  title={channelName}
+                  muted={muted || streamOverlay.muted}
+                  autoPlay={true}
+                  compact={true}
+                  broadcastOutput={true}
+                  externalPlayTrigger={playTrigger}
+                  className="h-full w-full"
+                />
+              </div>
+            )}
+
+            {status === 'live' && (hasFrame || Boolean(streamOverlay)) && (
+              <div className="pointer-events-none absolute left-3 top-3 z-20 flex items-center gap-2 rounded-md bg-black/65 px-2.5 py-1 text-[11px] font-bold text-white backdrop-blur-sm">
                 <span className="h-2 w-2 rounded-full bg-[#E53935] animate-pulse" />
                 <span>DIRECT</span>
-                {fpsDisplay > 0 && (
-                  <span className="font-mono text-[10px] text-[#94A3B8]">{fpsDisplay} fps</span>
-                )}
               </div>
             )}
 
             {status !== 'live' && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#090D14]/92 p-6 text-center">
+              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#090D14]/92 p-6 text-center">
                 <Tv className="h-12 w-12 text-[#3B82F6]/60" />
                 <h2 className="mt-3 text-lg font-bold text-white">
                   {status === 'connecting'
@@ -374,8 +426,8 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
               </div>
             )}
 
-            {status === 'live' && !hasFrame && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#090D14]/85 p-6 text-center">
+            {status === 'live' && !hasFrame && !streamOverlay && (
+              <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#090D14]/85 p-6 text-center">
                 <Tv className="h-10 w-10 text-[#60A5FA] animate-pulse" />
                 <p className="mt-3 text-sm font-semibold text-white">
                   Réception de la vidéo en direct…
@@ -383,11 +435,11 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
               </div>
             )}
 
-            {status === 'live' && hasFrame && !audioUnlocked && (
+            {status === 'live' && (hasFrame || Boolean(streamOverlay)) && !audioUnlocked && (
               <button
                 type="button"
                 onClick={unlockAudio}
-                className="absolute bottom-4 right-4 flex items-center gap-2 rounded-full bg-[#2563EB] px-4 py-2 text-xs font-bold text-white shadow-xl hover:bg-[#1D4ED8]"
+                className="absolute bottom-4 right-4 z-30 flex items-center gap-2 rounded-full bg-[#2563EB] px-4 py-2 text-xs font-bold text-white shadow-xl hover:bg-[#1D4ED8]"
               >
                 <Play className="h-3.5 w-3.5" />
                 <span>Activer le son</span>
@@ -414,6 +466,7 @@ export const PublicTvView: React.FC<PublicTvViewProps> = ({ roomId }) => {
                     unlockAudio();
                   } else {
                     setMuted((v) => !v);
+                    setPlayTrigger((n) => n + 1);
                   }
                 }}
                 className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-white/5 text-white hover:bg-white/10"

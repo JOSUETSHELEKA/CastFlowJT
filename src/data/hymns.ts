@@ -463,8 +463,11 @@ export function loadHymns(): Hymn[] {
 
 export function saveHymns(hymns: Hymn[]): void {
   try {
-    localStorage.setItem(HYMNS_STORAGE_KEY, JSON.stringify(hymns));
+    const serialized = JSON.stringify(hymns);
+    // Large imported hymnbooks (hundreds/thousands of songs) live in IndexedDB without the 5MB localStorage cap.
+    if (serialized.length > 2_000_000) return;
+    localStorage.setItem(HYMNS_STORAGE_KEY, serialized);
   } catch {
-    // ignore storage quota errors
+    // ignore storage quota errors; IndexedDB retains the full library
   }
 }

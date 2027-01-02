@@ -855,6 +855,25 @@ async function startServer() {
     saveOwnerAuthState(ownerAuthState);
     clearFailedLogin(req);
 
+    const buildOfflinePass = (
+      userEmail: string,
+      role: 'owner' | 'member',
+      plainPasscode: string
+    ) => {
+      const salt = crypto.randomBytes(16);
+      const iterations = 100000;
+      const hash = crypto.pbkdf2Sync(plainPasscode, salt, iterations, 32, 'sha256');
+      return {
+        email: userEmail.toLowerCase(),
+        role,
+        saltHex: salt.toString('hex'),
+        hashHex: hash.toString('hex'),
+        iterations,
+        grantedAt: Date.now(),
+        expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
+      };
+    };
+
     const { token, session, expiresAt } = issueStudioSession(
       OWNER_EMAIL,
       'owner',
@@ -872,6 +891,7 @@ async function startServer() {
       sessionVersion: ownerAuthState.sessionVersion,
       expiresAt,
       activeSessionsCount: activeOwnerSessions.size,
+      offlinePass: buildOfflinePass(OWNER_EMAIL, 'owner', passcode),
     });
   });
 
@@ -930,6 +950,9 @@ async function startServer() {
       member.sessionVersion,
       deriveDeviceLabel(req, body.deviceLabel)
     );
+    const offlineSalt = crypto.randomBytes(16);
+    const offlineIterations = 100000;
+    const offlineHash = crypto.pbkdf2Sync(passcode, offlineSalt, offlineIterations, 32, 'sha256');
     res.json({
       ok: true,
       token,
@@ -940,6 +963,15 @@ async function startServer() {
       sessionVersion: member.sessionVersion,
       expiresAt,
       activeSessionsCount: 1,
+      offlinePass: {
+        email: member.email.toLowerCase(),
+        role: 'member',
+        saltHex: offlineSalt.toString('hex'),
+        hashHex: offlineHash.toString('hex'),
+        iterations: offlineIterations,
+        grantedAt: Date.now(),
+        expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
+      },
     });
   });
 
@@ -1002,6 +1034,9 @@ async function startServer() {
         ownerAuthState.sessionVersion,
         deriveDeviceLabel(req, body.deviceLabel)
       );
+      const offlineSalt = crypto.randomBytes(16);
+      const offlineIterations = 100000;
+      const offlineHash = crypto.pbkdf2Sync(passcode, offlineSalt, offlineIterations, 32, 'sha256');
       res.json({
         ok: true,
         token,
@@ -1012,6 +1047,15 @@ async function startServer() {
         sessionVersion: ownerAuthState.sessionVersion,
         expiresAt,
         activeSessionsCount: activeOwnerSessions.size,
+        offlinePass: {
+          email: OWNER_EMAIL.toLowerCase(),
+          role: 'owner',
+          saltHex: offlineSalt.toString('hex'),
+          hashHex: offlineHash.toString('hex'),
+          iterations: offlineIterations,
+          grantedAt: Date.now(),
+          expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
+        },
       });
       return;
     }
@@ -1061,6 +1105,9 @@ async function startServer() {
       member.sessionVersion,
       deriveDeviceLabel(req, body.deviceLabel)
     );
+    const offlineSalt = crypto.randomBytes(16);
+    const offlineIterations = 100000;
+    const offlineHash = crypto.pbkdf2Sync(passcode, offlineSalt, offlineIterations, 32, 'sha256');
     res.json({
       ok: true,
       token,
@@ -1071,6 +1118,15 @@ async function startServer() {
       sessionVersion: member.sessionVersion,
       expiresAt,
       activeSessionsCount: 1,
+      offlinePass: {
+        email: member.email.toLowerCase(),
+        role: 'member',
+        saltHex: offlineSalt.toString('hex'),
+        hashHex: offlineHash.toString('hex'),
+        iterations: offlineIterations,
+        grantedAt: Date.now(),
+        expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
+      },
     });
   });
 
@@ -3953,6 +4009,53 @@ async function startServer() {
   //   0x01 + Int16LE PCM audio chunk (24 kHz mono)
   //   0x02 + JPEG video frame snapshot (instant live video, zero MSE/codec failures)
   //   0x03 + WebM/VP8 chunk (optional high-fps stream)
+  interface TvStreamOverlay {
+    url: string;
+    title: string;
+    muted: boolean;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    opacity: number;
+    maskShape?: string;
+    startedAt: number;
+  }
+  const sanitizeStreamOverlay = (raw: unknown): TvStreamOverlay | null => {
+    if (!raw || typeof raw !== 'object') return null;
+    const obj = raw as Record<string, unknown>;
+    const rawUrl = typeof obj.url === 'string' ? obj.url.trim() : '';
+    if (!rawUrl) return null;
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+      const clamp01 = (v: unknown, fallback: number) =>
+        typeof v === 'number' && Number.isFinite(v)
+          ? Math.max(0, Math.min(1, v))
+          : fallback;
+      const allowedShapes = new Set(['none', 'rounded', 'circle', 'oval', 'parallelogram', 'cinema']);
+      const shape = typeof obj.maskShape === 'string' && allowedShapes.has(obj.maskShape)
+        ? obj.maskShape
+        : 'none';
+      return {
+        url: parsed.toString(),
+        title: sanitizeText(obj.title, 120) || 'Diffusion en direct',
+        muted: Boolean(obj.muted),
+        x: clamp01(obj.x, 0),
+        y: clamp01(obj.y, 0),
+        width: Math.max(0.08, clamp01(obj.width, 1)),
+        height: Math.max(0.08, clamp01(obj.height, 1)),
+        opacity: clamp01(obj.opacity, 1),
+        maskShape: shape,
+        startedAt:
+          typeof obj.startedAt === 'number' && Number.isFinite(obj.startedAt)
+            ? obj.startedAt
+            : Date.now(),
+      };
+    } catch {
+      return null;
+    }
+  };
   interface TvRoomState {
     hostWs: WebSocket | null;
     hostDisconnectTimer: ReturnType<typeof setTimeout> | null;
@@ -3963,6 +4066,7 @@ async function startServer() {
     channelSlogan: string;
     nowPlaying: string;
     programSchedule: string[];
+    streamOverlay: TvStreamOverlay | null;
     bitrateKbps: number;
     sampleRate: number;
     lastFrame: Buffer | null;
@@ -3984,6 +4088,7 @@ async function startServer() {
       channelSlogan: room.channelSlogan,
       nowPlaying: room.nowPlaying,
       programSchedule: room.programSchedule,
+      streamOverlay: room.onAir ? room.streamOverlay : null,
       bitrateKbps: room.bitrateKbps,
       sampleRate: room.sampleRate,
       mimeType: room.mimeType,
@@ -4015,6 +4120,7 @@ async function startServer() {
       channelSlogan: room.channelSlogan,
       nowPlaying: room.nowPlaying,
       programSchedule: room.programSchedule,
+      streamOverlay: room.onAir ? room.streamOverlay : null,
       viewers: room.viewers.size,
     });
   });
@@ -4095,6 +4201,7 @@ async function startServer() {
         const broadcastMode: 'program' | 'playlist' =
           msg.broadcastMode === 'playlist' ? 'playlist' : 'program';
         const programSchedule = sanitizeSchedule(msg.programSchedule);
+        const streamOverlay = sanitizeStreamOverlay(msg.streamOverlay);
         let room = tvRooms.get(rid);
         if (!room) {
           room = {
@@ -4107,6 +4214,7 @@ async function startServer() {
             channelSlogan: sanitizeText(msg.channelSlogan, 120) || 'Votre chaîne en direct 24h/24',
             nowPlaying: sanitizeText(msg.nowPlaying, 120) || 'Émission en direct',
             programSchedule,
+            streamOverlay,
             bitrateKbps: bitrate,
             sampleRate,
             lastFrame: null,
@@ -4123,6 +4231,9 @@ async function startServer() {
           room.onAir = true;
           room.broadcastMode = broadcastMode;
           room.programSchedule = programSchedule;
+          if ('streamOverlay' in msg) {
+            room.streamOverlay = streamOverlay;
+          }
           room.lastFrame = null;
           room.initChunk = null;
           room.bitrateKbps = bitrate;
@@ -4145,6 +4256,9 @@ async function startServer() {
         if (Array.isArray(msg.programSchedule)) {
           room.programSchedule = sanitizeSchedule(msg.programSchedule);
         }
+        if ('streamOverlay' in msg) {
+          room.streamOverlay = sanitizeStreamOverlay(msg.streamOverlay);
+        }
         if (typeof msg.bitrateKbps === 'number' && Number.isFinite(msg.bitrateKbps)) {
           room.bitrateKbps = Math.max(100, Math.min(100000, Math.round(msg.bitrateKbps)));
         }
@@ -4157,6 +4271,7 @@ async function startServer() {
           room.hostDisconnectTimer = null;
         }
         room.onAir = false;
+        room.streamOverlay = null;
         room.lastFrame = null;
         room.initChunk = null;
         broadcastTvMeta(room);
@@ -4175,6 +4290,7 @@ async function startServer() {
             channelSlogan: 'Votre chaîne en direct 24h/24',
             nowPlaying: 'En attente du direct...',
             programSchedule: [],
+            streamOverlay: null,
             bitrateKbps: 1500,
             sampleRate: 24000,
             lastFrame: null,

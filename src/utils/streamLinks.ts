@@ -21,6 +21,19 @@ export interface ParsedStreamLink {
   canvasDirect: boolean;
 }
 
+export interface BroadcastStreamOverlay {
+  url: string;
+  title: string;
+  muted: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  opacity: number;
+  maskShape?: 'none' | 'rounded' | 'circle' | 'oval' | 'parallelogram' | 'cinema';
+  startedAt: number;
+}
+
 function getTwitchParentHost(): string {
   if (typeof window === 'undefined') return 'localhost';
   return window.location.hostname || 'localhost';

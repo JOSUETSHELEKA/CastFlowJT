@@ -46,6 +46,8 @@ import {
   TransitionType,
   ViewerTickerState,
 } from '../types/studio';
+import { parseStreamLink } from '../utils/streamLinks';
+import { ChannelPlayer } from './ChannelPlayer';
 
 interface CanvasViewportProps {
   previewScene: Scene;
@@ -1150,6 +1152,74 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             ? 'aspect-[4/3]'
             : 'aspect-video';
 
+  const renderEmbedOverlays = (scene: Scene, mode: 'preview' | 'program') => {
+    const embeds = scene.sources
+      .filter((s) => s.visible && s.type === 'streamLink' && s.streamUrl)
+      .map((s) => ({ src: s, parsed: parseStreamLink(s.streamUrl || '') }))
+      .filter(
+        (entry): entry is { src: SceneSource; parsed: NonNullable<ReturnType<typeof parseStreamLink>> } =>
+          Boolean(entry.parsed && !entry.parsed.canvasDirect && entry.parsed.embedUrl)
+      );
+    if (embeds.length === 0) return null;
+
+    return (
+      <>
+        {embeds.map(({ src, parsed }) => {
+          const isPreview = mode === 'preview';
+          const isMuted = isPreview ? true : Boolean(src.mediaMuted);
+          const radius =
+            src.maskShape === 'circle'
+              ? '9999px'
+              : src.maskShape === 'rounded'
+                ? '10px'
+                : '0px';
+          return (
+            <div
+              key={`${mode}-${src.id}-${src.streamUrl}`}
+              style={{
+                left: `${Math.max(0, src.x * 100)}%`,
+                top: `${Math.max(0, src.y * 100)}%`,
+                width: `${Math.min(100, Math.max(8, src.width * 100))}%`,
+                height: `${Math.min(100, Math.max(8, src.height * 100))}%`,
+                opacity: typeof src.opacity === 'number' ? src.opacity : 1,
+                borderRadius: radius,
+              }}
+              className={`absolute overflow-hidden bg-black ${
+                isPreview
+                  ? 'z-[5] border border-[#3B82F6]/70'
+                  : 'z-[8] border-0'
+              }`}
+              onPointerDown={(e) => {
+                if (isPreview) {
+                  // Allow selecting source cleanly without hijacking resize handles
+                  onSelectSource(src.id);
+                }
+                e.stopPropagation();
+              }}
+            >
+              <ChannelPlayer
+                url={src.streamUrl!}
+                title={src.name}
+                muted={isMuted}
+                autoPlay={!isPreview}
+                compact={true}
+                broadcastOutput={!isPreview}
+                className="h-full w-full"
+              />
+              {isPreview && (
+                <div className="pointer-events-none absolute left-2 top-2 z-10 flex items-center gap-1 rounded bg-black/75 px-1.5 py-0.5 text-[9px] font-semibold text-[#93C5FD] backdrop-blur-xs">
+                  <span>{parsed.providerLabel}</span>
+                  <span>·</span>
+                  <span>Prêt (muet en aperçu)</span>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </>
+    );
+  };
+
   return (
     <div className="studio-canvas-bg relative flex h-full w-full flex-col items-center justify-center overflow-hidden p-2 sm:p-3 lg:p-4">
       {settings.studioMode ? (
@@ -1299,6 +1369,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                     style={{ cursor: hoverCursor }}
                     className="h-full w-full touch-none object-contain"
                   />
+                  {renderEmbedOverlays(previewScene, 'preview')}
                   {activeScrNav && activeScrTotal > 1 && onSelectScriptureIndex && (
                     <div
                       onPointerDown={(e) => e.stopPropagation()}
@@ -1667,6 +1738,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   ref={programCanvasRef}
                   className="h-full w-full object-contain"
                 />
+                {renderEmbedOverlays(programScene, 'program')}
               </div>
             </div>
           </div>
@@ -1860,6 +1932,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 ref={programCanvasRef}
                 className="h-full w-full object-contain"
               />
+              {renderEmbedOverlays(programScene, 'program')}
             </div>
           </div>
           {renderScriptureScroller()}

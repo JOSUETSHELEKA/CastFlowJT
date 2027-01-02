@@ -278,16 +278,27 @@ export function parseBulkHymnsFile(
   if (!trimmed) return [];
   const lowerName = fileName.toLowerCase();
 
-  // 1) JSON
-  if (lowerName.endsWith('.json') || trimmed.startsWith('[') || (trimmed.startsWith('{') && trimmed.includes('"slides"'))) {
+  // 1) JSON (supports slides, stanzas, verses, lyrics, paroles, text, body, content)
+  if (
+    lowerName.endsWith('.json') ||
+    trimmed.startsWith('[') ||
+    (trimmed.startsWith('{') && /"(?:slides|hymns|songs|cantiques|stanzas|verses|paroles|lyrics)"/i.test(trimmed))
+  ) {
     const parsed = JSON.parse(trimmed) as unknown;
+    const objRoot = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
     const list = Array.isArray(parsed)
       ? parsed
-      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { hymns?: unknown[] }).hymns)
-        ? (parsed as { hymns: unknown[] }).hymns
-        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { songs?: unknown[] }).songs)
-          ? (parsed as { songs: unknown[] }).songs
-          : null;
+      : objRoot && Array.isArray(objRoot.hymns)
+        ? objRoot.hymns
+        : objRoot && Array.isArray(objRoot.songs)
+          ? objRoot.songs
+          : objRoot && Array.isArray(objRoot.cantiques)
+            ? objRoot.cantiques
+            : objRoot && Array.isArray(objRoot.items)
+              ? objRoot.items
+              : objRoot && Array.isArray(objRoot.data)
+                ? objRoot.data
+                : null;
     if (!list) {
       throw new Error('Le fichier JSON doit contenir une liste de cantiques.');
     }
@@ -295,30 +306,54 @@ export function parseBulkHymnsFile(
       .map((item, i): ImportedHymnDraft | null => {
         if (!item || typeof item !== 'object') return null;
         const obj = item as Record<string, unknown>;
-        const title = String(obj.title ?? obj.titre ?? '').trim();
+        const rawTitle = String(
+          obj.title ?? obj.titre ?? obj.name ?? obj.nom ?? ''
+        ).trim();
         let slides: Array<{ label: string; lines: string }> = [];
-        if (Array.isArray(obj.slides)) {
-          slides = obj.slides
+        const slideArr = Array.isArray(obj.slides)
+          ? obj.slides
+          : Array.isArray(obj.stanzas)
+            ? obj.stanzas
+            : Array.isArray(obj.verses)
+              ? obj.verses
+              : Array.isArray(obj.couplets)
+                ? obj.couplets
+                : null;
+        if (slideArr) {
+          slides = slideArr
             .map((s, si) => {
+              if (typeof s === 'string') {
+                const lines = s.trim();
+                return lines ? { label: `Couplet ${si + 1}`, lines } : null;
+              }
               if (!s || typeof s !== 'object') return null;
               const sObj = s as Record<string, unknown>;
-              const lines = String(sObj.lines ?? sObj.text ?? '').trim();
+              const lines = String(
+                sObj.lines ?? sObj.text ?? sObj.content ?? sObj.paroles ?? sObj.body ?? ''
+              ).trim();
               if (!lines) return null;
               return {
-                label: String(sObj.label ?? `Couplet ${si + 1}`).trim(),
+                label: String(sObj.label ?? sObj.type ?? `Couplet ${si + 1}`).trim(),
                 lines,
               };
             })
             .filter((x): x is { label: string; lines: string } => x !== null);
-        } else if (typeof obj.lyrics === 'string' && obj.lyrics.trim()) {
-          slides = splitLyricsIntoSlides(obj.lyrics);
+        } else {
+          const textCandidate = String(
+            obj.lyrics ?? obj.paroles ?? obj.text ?? obj.body ?? obj.content ?? ''
+          ).trim();
+          if (textCandidate) {
+            slides = splitLyricsIntoSlides(textCandidate);
+          }
         }
+        const title = rawTitle || (slides[0]?.lines.split('\n')[0]?.slice(0, 60) || '');
         if (!title || slides.length === 0) return null;
+        const rawNum = Number(obj.number ?? obj.num ?? obj.no ?? obj.id_num);
         return {
-          number: Number(obj.number ?? obj.num) || nextStartNumber + i,
+          number: Number.isFinite(rawNum) && rawNum > 0 ? Math.floor(rawNum) : nextStartNumber + i,
           title,
-          author: obj.author ? String(obj.author).trim() : undefined,
-          collection: obj.collection ? String(obj.collection).trim() : undefined,
+          author: obj.author || obj.auteur ? String(obj.author ?? obj.auteur).trim() : undefined,
+          collection: obj.collection || obj.recueil ? String(obj.collection ?? obj.recueil).trim() : undefined,
           slides,
         };
       })
@@ -336,6 +371,7 @@ export function parseBulkHymnsFile(
     roots.forEach((node, i) => {
       const title =
         node.getElementsByTagName('title')[0]?.textContent?.trim() ||
+        node.getElementsByTagName('titles')[0]?.getElementsByTagName('title')[0]?.textContent?.trim() ||
         fileName.replace(/\.[^.]+$/, '') ||
         `Cantique ${nextStartNumber + i}`;
       const author =
@@ -347,7 +383,6 @@ export function parseBulkHymnsFile(
       const parsedNum = parseInt(hymnNumRaw, 10);
       const slides: Array<{ label: string; lines: string }> = [];
 
-      // OpenLP format (<verse name="v1"><lines>...</lines></verse>)
       const verseNodes = Array.from(node.getElementsByTagName('verse'));
       if (verseNodes.length > 0) {
         verseNodes.forEach((vn, vi) => {
@@ -365,7 +400,6 @@ export function parseBulkHymnsFile(
           if (text) slides.push({ label, lines: text });
         });
       } else {
-        // OpenSong format (<lyrics>[V1]\n...</lyrics>)
         const lyricsRaw = node.getElementsByTagName('lyrics')[0]?.textContent || '';
         if (lyricsRaw.trim()) {
           slides.push(...splitLyricsIntoSlides(lyricsRaw.replace(/^\.[A-G][^\n]*$/gm, '')));
@@ -384,11 +418,15 @@ export function parseBulkHymnsFile(
     return results;
   }
 
-  // 3) CSV (number,title,lyrics or number;title;author;lyrics)
-  if (lowerName.endsWith('.csv')) {
+  // 3) CSV / TSV (number,title,author,lyrics or title,lyrics)
+  if (lowerName.endsWith('.csv') || lowerName.endsWith('.tsv')) {
     const lines = trimmed.split('\n').filter(Boolean);
     if (lines.length === 0) return [];
-    const sep = lines[0].includes(';') && !lines[0].includes(',') ? ';' : ',';
+    const sep = lowerName.endsWith('.tsv')
+      ? '\t'
+      : lines[0].includes(';') && !lines[0].includes(',')
+        ? ';'
+        : ',';
     const parseCsvLine = (line: string): string[] => {
       const cells: string[] = [];
       let cur = '';
@@ -415,7 +453,13 @@ export function parseBulkHymnsFile(
 
     const rows = lines.map(parseCsvLine);
     const firstLower = rows[0].join(' ').toLowerCase();
-    const startIdx = firstLower.includes('titre') || firstLower.includes('title') || firstLower.includes('paroles') ? 1 : 0;
+    const startIdx =
+      firstLower.includes('titre') ||
+      firstLower.includes('title') ||
+      firstLower.includes('paroles') ||
+      firstLower.includes('lyrics')
+        ? 1
+        : 0;
     const out: ImportedHymnDraft[] = [];
     for (let i = startIdx; i < rows.length; i++) {
       const r = rows[i];
@@ -423,7 +467,7 @@ export function parseBulkHymnsFile(
       const maybeNum = parseInt(r[0], 10);
       const hasNum = Number.isFinite(maybeNum) && /^\d+$/.test(r[0]);
       const number = hasNum ? maybeNum : nextStartNumber + out.length;
-      const title = hasNum ? r[1] : r[0];
+      const title = (hasNum ? r[1] : r[0]) || `Cantique ${number}`;
       const lyrics = (hasNum ? r[3] || r[2] : r[2] || r[1])?.replace(/\\n|\|\|/g, '\n') || '';
       const author = hasNum && r.length >= 4 ? r[2] : undefined;
       const slides = splitLyricsIntoSlides(lyrics);
@@ -436,7 +480,7 @@ export function parseBulkHymnsFile(
 
   // 4) ChordPro (.cho / .pro / .chopro)
   if (lowerName.endsWith('.cho') || lowerName.endsWith('.pro') || lowerName.endsWith('.chopro') || /\{title:/i.test(trimmed)) {
-    const songs = trimmed.split(/^\s*(?:---+|===+)\s*$/m).map((s) => s.trim()).filter(Boolean);
+    const songs = trimmed.split(/^\s*(?:---+|===+|\*{3,})\s*$/m).map((s) => s.trim()).filter(Boolean);
     return songs
       .map((songText, idx): ImportedHymnDraft | null => {
         const titleMatch = songText.match(/\{(?:title|t)\s*:\s*([^}]+)\}/i);
@@ -457,21 +501,42 @@ export function parseBulkHymnsFile(
       .filter((x): x is ImportedHymnDraft => x !== null);
   }
 
-  // 5) Plain text (.txt or pasted full hymnbook text)
+  // 5) Plain text (.txt or pasted full hymnbook text — supports ALL real-world formats!)
   let sections = trimmed
-    .split(/^\s*(?:={3,}|-{3,})\s*$/m)
+    .split(/(?:^\s*(?:={3,}|-{3,}|\*{3,}|_{3,})\s*$|\f)/m)
     .map((s) => s.trim())
     .filter(Boolean);
 
-  // Smart fallback: if user didn't put === separators, split when lines start with "Cantique 12", "N° 12", or "#12 "
+  // If no explicit separator lines, auto-split on song header markers:
+  // - "Cantique 12", "Hymne 12", "Chant 12", "Wimbo 12", "Song 12", "Hymn 12", "N° 12", "No. 12", "#12"
+  // - Plain numbered song titles after blank line: "12. TITRE", "12) TITRE", "12 - TITRE", "12 — TITRE", "12 : TITRE"
+  // - Standalone song number line followed by a title line
+  const headerSplitRe =
+    /\n(?=(?:(?:cantique|hymne|chant|wimbo|song|hymn)\s*n?[°o.]?\s*\d+|#\d+\s+\S|n[°o.]\s*\d+\s*[-.:—)\]]|\n\s*\d{1,4}\s*[.):—-]\s+[A-ZÀ-ÖØ-Ýa-zà-öø-ÿ0-9"'«»]|\n\s*\d{1,4}\s*\n\s*[A-ZÀ-ÖØ-Ý0-9"'«»][^\n]{2,}))/i;
+
   if (sections.length === 1) {
-    const autoParts = trimmed
-      .split(/\n(?=(?:(?:cantique|hymne|chant|wimbo)\s*n?[°o.]?\s*\d+|#\d+\s+\S|n[°o.]\s*\d+\s*[-.:—]))/i)
+    const autoParts = ('\n\n' + trimmed)
+      .split(headerSplitRe)
       .map((s) => s.trim())
       .filter(Boolean);
     if (autoParts.length > 1) {
       sections = autoParts;
     }
+  } else {
+    // Also split any huge section that contains multiple numbered songs without === between them
+    const expanded: string[] = [];
+    for (const sec of sections) {
+      const subParts = ('\n\n' + sec)
+        .split(headerSplitRe)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (subParts.length > 1) {
+        expanded.push(...subParts);
+      } else {
+        expanded.push(sec);
+      }
+    }
+    sections = expanded;
   }
 
   return sections
@@ -483,40 +548,56 @@ export function parseBulkHymnsFile(
       if (blocks.length === 0) return null;
 
       const firstLines = blocks[0].split('\n').map((l) => l.trim()).filter(Boolean);
-      const header = firstLines[0] || '';
-      const numMatch = header.match(/^(?:(?:cantique|hymne|chant|wimbo)\s*)?(?:#|n[°o.]?\s*)?(\d+)\s*[.:—-]?\s*(.+)$/i);
+      let header = firstLines[0] || '';
+      let consumedLines = 1;
+      // Handle standalone number line followed by title on next line
+      if (/^\d{1,4}$/.test(header) && firstLines[1]) {
+        header = `${header}. ${firstLines[1]}`;
+        consumedLines = 2;
+      }
+
+      const numMatch = header.match(
+        /^(?:(?:cantique|hymne|chant|wimbo|song|hymn)\s*)?(?:#|n[°o.]?\s*)?(\d{1,4})\s*[.):—-]?\s*(.+)$/i
+      );
       const number = numMatch ? parseInt(numMatch[1], 10) : nextStartNumber + idx;
       const title = numMatch
         ? numMatch[2].trim()
         : header || fileName.replace(/\.[^.]+$/, '') || `Cantique ${number}`;
 
       let bodyBlocks: string[];
-      if (blocks.length === 1 && firstLines.length > 1) {
-        bodyBlocks = [firstLines.slice(1).join('\n')];
-      } else if (firstLines.length > 1) {
-        bodyBlocks = [firstLines.slice(1).join('\n'), ...blocks.slice(1)];
+      if (blocks.length === 1 && firstLines.length > consumedLines) {
+        bodyBlocks = [firstLines.slice(consumedLines).join('\n')];
+      } else if (firstLines.length > consumedLines) {
+        bodyBlocks = [firstLines.slice(consumedLines).join('\n'), ...blocks.slice(1)];
       } else {
         bodyBlocks = blocks.slice(1);
       }
 
       const slides = bodyBlocks
-        .map((block, sIdx) => {
+        .flatMap((block, sIdx) => {
           const lines = block.split('\n');
           const labelMatch = lines[0]?.match(/^\[(.+)\]$/);
           if (labelMatch) {
-            return {
-              label: labelMatch[1].trim() || `Couplet ${sIdx + 1}`,
-              lines: lines.slice(1).join('\n').trim(),
-            };
+            const text = lines.slice(1).join('\n').trim();
+            return text ? [{ label: labelMatch[1].trim() || `Couplet ${sIdx + 1}`, lines: text }] : [];
           }
-          const colonLabel = lines[0]?.match(/^(couplet\s*\d*|refrain|chorus|pont|bridge|ubeti\s*\d*|kiitikio)\s*[:.]?$/i);
+          const colonLabel = lines[0]?.match(
+            /^(couplet\s*\d*|refrain|chorus|pont|bridge|ubeti\s*\d*|kiitikio|strophe\s*\d*)\s*[:.]?$/i
+          );
           if (colonLabel && lines.length > 1) {
-            return {
-              label: colonLabel[1].trim(),
-              lines: lines.slice(1).join('\n').trim(),
-            };
+            const text = lines.slice(1).join('\n').trim();
+            return text ? [{ label: colonLabel[1].trim(), lines: text }] : [];
           }
-          return { label: `Couplet ${sIdx + 1}`, lines: block };
+          // Split overly long single blocks into 4-line slides for clean TV projection
+          if (bodyBlocks.length === 1 && lines.length > 8) {
+            const chunks: Array<{ label: string; lines: string }> = [];
+            for (let i = 0; i < lines.length; i += 4) {
+              const chunk = lines.slice(i, i + 4).join('\n').trim();
+              if (chunk) chunks.push({ label: `Couplet ${chunks.length + 1}`, lines: chunk });
+            }
+            return chunks;
+          }
+          return [{ label: `Couplet ${sIdx + 1}`, lines: block }];
         })
         .filter((s) => s.lines.length > 0);
 
@@ -532,6 +613,17 @@ function splitLyricsIntoSlides(raw: string): Array<{ label: string; lines: strin
     .split(/\n{2,}/)
     .map((b) => b.trim())
     .filter(Boolean);
+  if (blocks.length === 1) {
+    const lines = blocks[0].split('\n').map((l) => l.trim()).filter(Boolean);
+    if (lines.length > 8) {
+      const out: Array<{ label: string; lines: string }> = [];
+      for (let i = 0; i < lines.length; i += 4) {
+        const chunk = lines.slice(i, i + 4).join('\n').trim();
+        if (chunk) out.push({ label: `Couplet ${out.length + 1}`, lines: chunk });
+      }
+      return out;
+    }
+  }
   return blocks
     .map((block, idx) => {
       const lines = block.split('\n');
